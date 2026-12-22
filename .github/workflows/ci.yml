@@ -27,6 +27,8 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo test
+        env:
+          REDPYRE_REQUIRE_VULKAN: "1"
         run: cargo test --workspace --locked
       - name: spirv-val vendored shaders
         run: |
@@ -34,6 +36,8 @@ jobs:
             spirv-val "$f"
           done
       - name: lavapipe verify tiny fixtures
+        env:
+          REDPYRE_REQUIRE_VULKAN: "1"
         run: |
           cargo build -p redpyre-cli --locked
           python3 scripts/write_tiny_fixture.py /tmp/tiny-dense.gguf dense

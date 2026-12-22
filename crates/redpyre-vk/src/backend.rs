@@ -24,9 +24,26 @@ const SHADER_MV_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q8_
 const SHADER_MV_Q4K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q4_k.spv"));
 
 struct AllocState {
+    _entry: Entry,
+    instance: Instance,
     device: Device,
+    command_pool: vk::CommandPool,
+    descriptor_pool: vk::DescriptorPool,
     live: AtomicUsize,
     cookies: Mutex<HashMap<usize, vk::Buffer>>,
+}
+
+impl Drop for AllocState {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
+            self.device.destroy_command_pool(self.command_pool, None);
+            self.device.destroy_device(None);
+            self.instance.destroy_instance(None);
+        }
+    }
 }
 
 pub struct VkBuf {
@@ -108,12 +125,14 @@ struct Pipe {
 struct WeightGpu {
     buf: vk::Buffer,
     memory: vk::DeviceMemory,
-    host: Vec<u8>,
+    ptr: *mut u8,
+    nbytes: usize,
 }
 
+unsafe impl Send for WeightGpu {}
+unsafe impl Sync for WeightGpu {}
+
 pub struct VulkanBackend {
-    _entry: Entry,
-    instance: Instance,
     device: Device,
     queue: vk::Queue,
     command_pool: vk::CommandPool,
@@ -316,14 +335,16 @@ impl VulkanBackend {
         };
 
         let alloc = Arc::new(AllocState {
+            _entry: entry,
+            instance,
             device: device.clone(),
+            command_pool,
+            descriptor_pool,
             live: AtomicUsize::new(0),
             cookies: Mutex::new(HashMap::new()),
         });
 
         Ok(Self {
-            _entry: entry,
-            instance,
             device,
             queue,
             command_pool,
@@ -439,7 +460,13 @@ impl VulkanBackend {
             .lock()
             .map_err(|_| HalError::Message("weight mutex poisoned".into()))?
             .get(&handle.0)
-            .map(|w| w.host.clone())
+            .map(|w| {
+                let mut out = vec![0u8; w.nbytes];
+                unsafe {
+                    std::ptr::copy_nonoverlapping(w.ptr, out.as_mut_ptr(), w.nbytes);
+                }
+                out
+            })
             .ok_or_else(|| HalError::Message(format!("unknown weight handle {}", handle.0)))
     }
 
@@ -585,11 +612,6 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.mv_f16);
             destroy_pipe(&self.device, &self.pipelines.mv_q8);
             destroy_pipe(&self.device, &self.pipelines.mv_q4k);
-            self.device
-                .destroy_descriptor_pool(self.descriptor_pool, None);
-            self.device.destroy_command_pool(self.command_pool, None);
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
         }
     }
 }
@@ -753,7 +775,8 @@ impl ComputeBackend for VulkanBackend {
                 WeightGpu {
                     buf,
                     memory,
-                    host: bytes.to_vec(),
+                    ptr,
+                    nbytes: bytes.len(),
                 },
             );
         self.alloc.live.fetch_add(1, Ordering::SeqCst);

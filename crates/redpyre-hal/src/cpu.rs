@@ -2,7 +2,7 @@
 //! model forwards without a Vulkan device.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use redpyre_formats::dequantize_tensor;
@@ -56,6 +56,7 @@ impl Buffer for CpuBuffer {
 pub struct CpuBackend {
     weights: Mutex<HashMap<u64, Vec<u8>>>,
     next: AtomicU64,
+    live: AtomicUsize,
 }
 
 impl Default for CpuBackend {
@@ -69,6 +70,7 @@ impl CpuBackend {
         Self {
             weights: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
+            live: AtomicUsize::new(0),
         }
     }
 
@@ -127,15 +129,25 @@ impl ComputeBackend for CpuBackend {
             .lock()
             .map_err(|_| HalError::Message("cpu weight mutex poisoned".into()))?
             .insert(id, bytes.to_vec());
+        self.live.fetch_add(1, Ordering::SeqCst);
         Ok(WeightHandle(id))
     }
 
     fn release_weight(&self, handle: WeightHandle) -> Result<()> {
-        self.weights
+        let removed = self
+            .weights
             .lock()
             .map_err(|_| HalError::Message("cpu weight mutex poisoned".into()))?
-            .remove(&handle.0);
+            .remove(&handle.0)
+            .is_some();
+        if removed {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
         Ok(())
+    }
+
+    fn live_allocations(&self) -> usize {
+        self.live.load(Ordering::SeqCst)
     }
 
     fn weight_bytes(&self, handle: WeightHandle) -> Result<Vec<u8>> {

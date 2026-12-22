@@ -257,30 +257,55 @@ impl LoadedModel {
     }
 }
 
+/// Backend weight that is released when the owning runtime drops.
+struct BoundWeight {
+    backend: Arc<dyn ComputeBackend>,
+    handle: WeightHandle,
+}
+
+impl BoundWeight {
+    fn bind(backend: &Arc<dyn ComputeBackend>, bytes: &[u8]) -> Result<Self> {
+        Ok(Self {
+            backend: backend.clone(),
+            handle: backend.upload_weight(bytes)?,
+        })
+    }
+
+    fn h(&self) -> WeightHandle {
+        self.handle
+    }
+}
+
+impl Drop for BoundWeight {
+    fn drop(&mut self) {
+        let _ = self.backend.release_weight(self.handle);
+    }
+}
+
 struct BoundLayer {
-    attn_norm: WeightHandle,
-    wq: WeightHandle,
-    wk: WeightHandle,
-    wv: WeightHandle,
-    wo: WeightHandle,
-    ffn_norm: WeightHandle,
-    ffn_gate: Option<WeightHandle>,
-    ffn_up: Option<WeightHandle>,
-    ffn_down: Option<WeightHandle>,
-    router: Option<WeightHandle>,
-    experts_gate: Vec<WeightHandle>,
-    experts_up: Vec<WeightHandle>,
-    experts_down: Vec<WeightHandle>,
-    shared_gate: Option<WeightHandle>,
-    shared_up: Option<WeightHandle>,
-    shared_down: Option<WeightHandle>,
-    shared_gate_inp: Option<WeightHandle>,
+    attn_norm: BoundWeight,
+    wq: BoundWeight,
+    wk: BoundWeight,
+    wv: BoundWeight,
+    wo: BoundWeight,
+    ffn_norm: BoundWeight,
+    ffn_gate: Option<BoundWeight>,
+    ffn_up: Option<BoundWeight>,
+    ffn_down: Option<BoundWeight>,
+    router: Option<BoundWeight>,
+    experts_gate: Vec<BoundWeight>,
+    experts_up: Vec<BoundWeight>,
+    experts_down: Vec<BoundWeight>,
+    shared_gate: Option<BoundWeight>,
+    shared_up: Option<BoundWeight>,
+    shared_down: Option<BoundWeight>,
+    shared_gate_inp: Option<BoundWeight>,
 }
 
 struct BoundModel {
-    embed: WeightHandle,
-    output_norm: WeightHandle,
-    lm_head: WeightHandle,
+    embed: BoundWeight,
+    output_norm: BoundWeight,
+    lm_head: BoundWeight,
     layers: Vec<BoundLayer>,
 }
 
@@ -302,7 +327,7 @@ impl Runtime {
                 "max_seq {max_seq} exceeds Phase 1 attention limit {MAX_ATTN_CTX}"
             )));
         }
-        let bound = bind_model(backend.as_ref(), &model)?;
+        let bound = bind_model(&backend, &model)?;
         let kv = KvCache::new(
             backend.as_ref(),
             model.config.n_layer,
@@ -334,7 +359,7 @@ impl Runtime {
         let x = be.alloc_f32(dim)?;
         be.embed(
             self.model.embed.kind,
-            self.bound.embed,
+            self.bound.embed.h(),
             token,
             x.as_ref(),
             embed_dim(&self.model.embed, cfg.n_vocab, dim),
@@ -350,10 +375,17 @@ impl Runtime {
 
         for (li, layer) in self.model.layers.iter().enumerate() {
             let bw = &self.bound.layers[li];
-            be.rmsnorm(x.as_ref(), bw.attn_norm, xb.as_ref(), 1, dim, cfg.rms_eps)?;
-            matvec_buf(be, &layer.wq, bw.wq, xb.as_ref(), q.as_ref())?;
-            matvec_buf(be, &layer.wk, bw.wk, xb.as_ref(), k.as_ref())?;
-            matvec_buf(be, &layer.wv, bw.wv, xb.as_ref(), v.as_ref())?;
+            be.rmsnorm(
+                x.as_ref(),
+                bw.attn_norm.h(),
+                xb.as_ref(),
+                1,
+                dim,
+                cfg.rms_eps,
+            )?;
+            matvec_buf(be, &layer.wq, bw.wq.h(), xb.as_ref(), q.as_ref())?;
+            matvec_buf(be, &layer.wk, bw.wk.h(), xb.as_ref(), k.as_ref())?;
+            matvec_buf(be, &layer.wv, bw.wv.h(), xb.as_ref(), v.as_ref())?;
             add_bias(q.as_ref(), layer.bq.as_deref())?;
             add_bias(k.as_ref(), layer.bk.as_deref())?;
             add_bias(v.as_ref(), layer.bv.as_deref())?;
@@ -397,10 +429,17 @@ impl Runtime {
                     pos0: pos,
                 },
             )?;
-            matvec_buf(be, &layer.wo, bw.wo, attn.as_ref(), proj.as_ref())?;
+            matvec_buf(be, &layer.wo, bw.wo.h(), attn.as_ref(), proj.as_ref())?;
             be.add(x.as_ref(), proj.as_ref(), x.as_ref(), dim)?;
 
-            be.rmsnorm(x.as_ref(), bw.ffn_norm, xb.as_ref(), 1, dim, cfg.rms_eps)?;
+            be.rmsnorm(
+                x.as_ref(),
+                bw.ffn_norm.h(),
+                xb.as_ref(),
+                1,
+                dim,
+                cfg.rms_eps,
+            )?;
             match cfg.kind {
                 ArchKind::Dense => {
                     dense_ffn(be, layer, bw, xb.as_ref(), proj.as_ref(), dim, cfg.n_ff)?;
@@ -414,7 +453,7 @@ impl Runtime {
 
         be.rmsnorm(
             x.as_ref(),
-            self.bound.output_norm,
+            self.bound.output_norm.h(),
             xb.as_ref(),
             1,
             dim,
@@ -425,7 +464,7 @@ impl Runtime {
         matvec_buf(
             be,
             &self.model.lm_head,
-            self.bound.lm_head,
+            self.bound.lm_head.h(),
             xb.as_ref(),
             logits.as_ref(),
         )?;
@@ -487,92 +526,86 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn upload_weight(be: &dyn ComputeBackend, w: &Weight) -> Result<WeightHandle> {
+fn bind_weight(be: &Arc<dyn ComputeBackend>, w: &Weight) -> Result<BoundWeight> {
     if w.kind == MatvecKind::Bf16 {
         let f = w.f32_vec()?;
-        be.upload_weight(&f32_bytes(&f))
+        BoundWeight::bind(be, &f32_bytes(&f))
     } else {
-        be.upload_weight(&w.bytes)
+        BoundWeight::bind(be, &w.bytes)
     }
 }
 
-fn bind_model(be: &dyn ComputeBackend, model: &LoadedModel) -> Result<BoundModel> {
+fn bind_model(be: &Arc<dyn ComputeBackend>, model: &LoadedModel) -> Result<BoundModel> {
     let mut layers = Vec::with_capacity(model.layers.len());
     for layer in &model.layers {
         layers.push(BoundLayer {
-            attn_norm: be.upload_weight(&f32_bytes(&layer.attn_norm))?,
-            wq: upload_weight(be, &layer.wq)?,
-            wk: upload_weight(be, &layer.wk)?,
-            wv: upload_weight(be, &layer.wv)?,
-            wo: upload_weight(be, &layer.wo)?,
-            ffn_norm: be.upload_weight(&f32_bytes(&layer.ffn_norm))?,
+            attn_norm: BoundWeight::bind(be, &f32_bytes(&layer.attn_norm))?,
+            wq: bind_weight(be, &layer.wq)?,
+            wk: bind_weight(be, &layer.wk)?,
+            wv: bind_weight(be, &layer.wv)?,
+            wo: bind_weight(be, &layer.wo)?,
+            ffn_norm: BoundWeight::bind(be, &f32_bytes(&layer.ffn_norm))?,
             ffn_gate: layer
                 .ffn_gate
                 .as_ref()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .transpose()?,
             ffn_up: layer
                 .ffn_up
                 .as_ref()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .transpose()?,
             ffn_down: layer
                 .ffn_down
                 .as_ref()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .transpose()?,
             router: layer
                 .router
                 .as_ref()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .transpose()?,
             experts_gate: layer
                 .experts_gate
                 .iter()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .collect::<Result<Vec<_>>>()?,
             experts_up: layer
                 .experts_up
                 .iter()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .collect::<Result<Vec<_>>>()?,
             experts_down: layer
                 .experts_down
                 .iter()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .collect::<Result<Vec<_>>>()?,
             shared_gate: layer
                 .shared_gate
                 .as_ref()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .transpose()?,
             shared_up: layer
                 .shared_up
                 .as_ref()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .transpose()?,
             shared_down: layer
                 .shared_down
                 .as_ref()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .transpose()?,
             shared_gate_inp: layer
                 .shared_gate_inp
                 .as_ref()
-                .map(|w| upload_weight(be, w))
+                .map(|w| bind_weight(be, w))
                 .transpose()?,
         });
     }
-    let lm_kind = if model.lm_head.kind == MatvecKind::Bf16 {
-        MatvecKind::F32
-    } else {
-        model.lm_head.kind
-    };
-    let _ = lm_kind;
     Ok(BoundModel {
-        embed: upload_weight(be, &model.embed)?,
-        output_norm: be.upload_weight(&f32_bytes(&model.output_norm))?,
-        lm_head: upload_weight(be, &model.lm_head)?,
+        embed: bind_weight(be, &model.embed)?,
+        output_norm: BoundWeight::bind(be, &f32_bytes(&model.output_norm))?,
+        lm_head: bind_weight(be, &model.lm_head)?,
         layers,
     })
 }
@@ -600,13 +633,19 @@ fn dense_ffn(
         .ok_or_else(|| error_map("missing ffn_down"))?;
     let gate_h = bw
         .ffn_gate
-        .ok_or_else(|| error_map("missing ffn_gate handle"))?;
+        .as_ref()
+        .ok_or_else(|| error_map("missing ffn_gate handle"))?
+        .h();
     let up_h = bw
         .ffn_up
-        .ok_or_else(|| error_map("missing ffn_up handle"))?;
+        .as_ref()
+        .ok_or_else(|| error_map("missing ffn_up handle"))?
+        .h();
     let down_h = bw
         .ffn_down
-        .ok_or_else(|| error_map("missing ffn_down handle"))?;
+        .as_ref()
+        .ok_or_else(|| error_map("missing ffn_down handle"))?
+        .h();
     let gate = be.alloc_f32(n_ff)?;
     let up = be.alloc_f32(n_ff)?;
     let hid = be.alloc_f32(n_ff)?;
@@ -631,7 +670,9 @@ fn moe_ffn(
         .ok_or_else(|| error_map("missing MoE router"))?;
     let router_h = bw
         .router
-        .ok_or_else(|| error_map("missing MoE router handle"))?;
+        .as_ref()
+        .ok_or_else(|| error_map("missing MoE router handle"))?
+        .h();
     let n_expert = cfg.n_expert.max(layer.experts_gate.len());
     let logits_b = be.alloc_f32(n_expert)?;
     matvec_buf(be, router, router_h, x, logits_b.as_ref())?;
@@ -664,11 +705,11 @@ fn moe_ffn(
             be,
             ExpertRef {
                 gate_w: &layer.experts_gate[e],
-                gate_h: bw.experts_gate[e],
+                gate_h: bw.experts_gate[e].h(),
                 up_w: &layer.experts_up[e],
-                up_h: bw.experts_up[e],
+                up_h: bw.experts_up[e].h(),
                 down_w: &layer.experts_down[e],
-                down_h: bw.experts_down[e],
+                down_h: bw.experts_down[e].h(),
             },
             x,
             tmp.as_ref(),
@@ -680,9 +721,9 @@ fn moe_ffn(
         &layer.shared_gate,
         &layer.shared_up,
         &layer.shared_down,
-        bw.shared_gate,
-        bw.shared_up,
-        bw.shared_down,
+        bw.shared_gate.as_ref().map(BoundWeight::h),
+        bw.shared_up.as_ref().map(BoundWeight::h),
+        bw.shared_down.as_ref().map(BoundWeight::h),
     ) {
         expert_ffn(
             be,
@@ -699,9 +740,9 @@ fn moe_ffn(
             cfg.n_ff_shared.max(cfg.n_ff),
         )?;
         let mut gate = 1.0f32;
-        if let (Some(gw), Some(ghnd)) = (&layer.shared_gate_inp, bw.shared_gate_inp) {
+        if let (Some(gw), Some(ghnd)) = (&layer.shared_gate_inp, bw.shared_gate_inp.as_ref()) {
             let gb = be.alloc_f32(gw.rows.max(1))?;
-            matvec_buf(be, gw, ghnd, x, gb.as_ref())?;
+            matvec_buf(be, gw, ghnd.h(), x, gb.as_ref())?;
             let logit = gb.as_f32_slice()?[0];
             gate = 1.0 / (1.0 + (-logit).exp());
         }

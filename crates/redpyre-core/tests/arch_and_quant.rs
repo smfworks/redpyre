@@ -24,23 +24,87 @@ fn llama_and_qwen_select_different_rope() {
     let _ = std::fs::remove_file(moe);
 }
 
+fn with_qkv_bias(src: &std::path::Path, dst: &std::path::Path, spec: &TinySpec) {
+    let g = GgufFile::open(src).unwrap();
+    let mut w = GgufWriter::new();
+    for (k, v) in &g.metadata {
+        w.add_meta(k.clone(), v.clone());
+    }
+    for t in &g.tensors {
+        w.add_tensor(
+            t.name.clone(),
+            t.dims.clone(),
+            t.dtype,
+            g.tensor_data(t).unwrap().to_vec(),
+        );
+    }
+    let hd = spec.n_embd / spec.n_head;
+    let q_n = spec.n_head * hd;
+    let kv_n = spec.n_head_kv * hd;
+    for i in 0..spec.n_layer {
+        w.add_tensor(
+            format!("blk.{i}.attn_q.bias"),
+            vec![q_n as u64],
+            GgmlType::F32,
+            bias_bytes(q_n, 0.35),
+        );
+        w.add_tensor(
+            format!("blk.{i}.attn_k.bias"),
+            vec![kv_n as u64],
+            GgmlType::F32,
+            bias_bytes(kv_n, -0.2),
+        );
+        w.add_tensor(
+            format!("blk.{i}.attn_v.bias"),
+            vec![kv_n as u64],
+            GgmlType::F32,
+            bias_bytes(kv_n, 0.15),
+        );
+    }
+    std::fs::write(dst, w.to_bytes().unwrap()).unwrap();
+}
+
+fn bias_bytes(n: usize, value: f32) -> Vec<u8> {
+    let mut data = Vec::with_capacity(n * 4);
+    for _ in 0..n {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    data
+}
+
 #[test]
 fn qwen_qkv_bias_changes_logits() {
-    let path = temp("bias.gguf");
-    write_tiny_gguf(&path, &TinySpec::moe()).unwrap();
-    let base = LoadedModel::load(&path).unwrap();
-    let be = cpu_backend();
-    let mut rt = Runtime::new(be.clone(), base, 32).unwrap();
-    let without = rt.forward_token(5).unwrap();
+    let spec = TinySpec::moe();
+    let base_path = temp("bias-base.gguf");
+    let biased_path = temp("bias-on.gguf");
+    write_tiny_gguf(&base_path, &spec).unwrap();
+    with_qkv_bias(&base_path, &biased_path, &spec);
 
-    // Rebuild the same fixture and inject Q bias into layer 0 by rewriting is hard;
-    // instead load GGUF, but the fixture has no bias. Write a second file with bias
-    // by copying metadata through the existing writer path is not exposed.
-    // Check that missing bias is accepted and a present bias is loaded.
-    let g = GgufFile::open(&path).unwrap();
-    assert!(g.tensor("blk.0.attn_q.bias").is_none());
-    let _ = without;
-    let _ = std::fs::remove_file(path);
+    let be = cpu_backend();
+    let mut without_rt =
+        Runtime::new(be.clone(), LoadedModel::load(&base_path).unwrap(), 32).unwrap();
+    let without = without_rt.forward_token(5).unwrap();
+    drop(without_rt);
+
+    let biased = LoadedModel::load(&biased_path).unwrap();
+    assert!(biased.layers[0].bq.is_some());
+    assert!(biased.layers[0].bk.is_some());
+    assert!(biased.layers[0].bv.is_some());
+    let mut with_rt = Runtime::new(be, biased, 32).unwrap();
+    let with = with_rt.forward_token(5).unwrap();
+
+    assert_eq!(without.len(), with.len());
+    let max_diff = without
+        .iter()
+        .zip(with.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff > 1e-4,
+        "non-zero Q/K/V bias should change logits, max diff {max_diff}"
+    );
+    let _ = std::fs::remove_file(base_path);
+    let _ = std::fs::remove_file(biased_path);
 }
 
 fn rewrite_f32_as(path: &std::path::Path, dtype: GgmlType) {

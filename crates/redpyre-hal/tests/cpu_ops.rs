@@ -153,5 +153,23 @@ fn neox_rope_differs_from_interleaved() {
         },
     )
     .unwrap();
-    assert_ne!(q1.as_f32_slice().unwrap(), q2.as_f32_slice().unwrap());
+    let interleaved = q1.as_f32_slice().unwrap();
+    let neox = q2.as_f32_slice().unwrap();
+    assert_ne!(interleaved, neox);
+
+    // NeoX pairs (x[i], x[i + head_dim/2]). For head_dim=4, pos=1, theta=10000,
+    // x=[1, 0, 0, 1]:
+    //   i=0: angle=1, pair (1, 0) -> (cos(1), sin(1))
+    //   i=1: angle=0.01, pair (0, 1) -> (-sin(0.01), cos(0.01))
+    let (s0, c0) = 1.0f32.sin_cos();
+    let (s1, c1) = 0.01f32.sin_cos();
+    let expected = [c0, -s1, s0, c1];
+    for i in 0..4 {
+        assert!(
+            (neox[i] - expected[i]).abs() < 1e-5,
+            "neox[{i}]={} expected {}",
+            neox[i],
+            expected[i]
+        );
+    }
 }

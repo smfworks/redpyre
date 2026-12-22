@@ -42,9 +42,21 @@ fn tiny_dense_forward_greedy_and_kld() {
     let _ = std::fs::remove_file(path);
 }
 
+fn vulkan_or_skip() -> Option<std::sync::Arc<dyn redpyre_hal::ComputeBackend>> {
+    match redpyre_core::backend_from_name("vk") {
+        Ok(vk) => Some(vk),
+        Err(err) => {
+            if std::env::var("REDPYRE_REQUIRE_VULKAN").ok().as_deref() == Some("1") {
+                panic!("REDPYRE_REQUIRE_VULKAN=1 but Vulkan is unavailable: {err}");
+            }
+            None
+        }
+    }
+}
+
 #[test]
 fn vulkan_verify_tiny_dense_when_available() {
-    let Ok(vk) = redpyre_core::backend_from_name("vk") else {
+    let Some(vk) = vulkan_or_skip() else {
         return;
     };
     let path = temp_model("dense-vk", &TinySpec::dense());
@@ -86,4 +98,40 @@ fn tiny_moe_forward_and_self_verify() {
     .unwrap();
     assert!(!gen.tokens.is_empty());
     let _ = std::fs::remove_file(path);
+}
+
+fn assert_runtime_drop_releases_weights(
+    be: std::sync::Arc<dyn redpyre_hal::ComputeBackend>,
+    name: &str,
+) {
+    let path = temp_model(name, &TinySpec::dense());
+    let baseline = be.live_allocations();
+    {
+        let model = LoadedModel::load(&path).unwrap();
+        let mut rt = Runtime::new(be.clone(), model, 32).unwrap();
+        let _ = rt.forward_token(3).unwrap();
+        assert!(
+            be.live_allocations() > baseline,
+            "runtime should hold uploaded weights"
+        );
+    }
+    assert_eq!(
+        be.live_allocations(),
+        baseline,
+        "dropping Runtime must release bound weights"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn cpu_runtime_drop_returns_allocations_to_baseline() {
+    assert_runtime_drop_releases_weights(cpu_backend(), "cpu-drop");
+}
+
+#[test]
+fn vulkan_runtime_drop_returns_allocations_to_baseline() {
+    let Some(vk) = vulkan_or_skip() else {
+        return;
+    };
+    assert_runtime_drop_releases_weights(vk, "vk-drop");
 }
