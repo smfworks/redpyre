@@ -24,6 +24,16 @@ pub struct GenerateResult {
     pub decode_s: f64,
 }
 
+impl GenerateResult {
+    pub fn input_ids(&self) -> &[u32] {
+        &self.tokens[..self.prompt_tokens.min(self.tokens.len())]
+    }
+
+    pub fn output_ids(&self) -> &[u32] {
+        &self.tokens[self.prompt_tokens.min(self.tokens.len())..]
+    }
+}
+
 pub fn generate(
     backend: Arc<dyn ComputeBackend>,
     model: LoadedModel,

@@ -179,6 +179,57 @@ pub trait ComputeBackend: Send + Sync {
         cols: usize,
     ) -> Result<()>;
 
+    /// Matrix-vector product against a packed expert (or other) slice.
+    /// `byte_offset` is the start of the `rows × cols` matrix inside `weights`.
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_at(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        byte_offset: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        if byte_offset != 0 {
+            return Err(crate::error::HalError::Message(
+                "matvec_at is not implemented for this backend".into(),
+            ));
+        }
+        self.matvec(kind, weights, x, y, rows, cols)
+    }
+
+    /// `C[n_tokens, rows] = X[n_tokens, cols] × W[rows, cols]^T`.
+    /// Backends may use cooperative-matrix GEMM; the default loops matvec.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        if n_tokens == 1 {
+            return self.matvec(kind, weights, x, y, rows, cols);
+        }
+        let xv = x.as_f32_slice()?;
+        let mut out = vec![0.0f32; n_tokens * rows];
+        for t in 0..n_tokens {
+            let xt = &xv[t * cols..(t + 1) * cols];
+            let xb = self.alloc_f32(cols)?;
+            xb.write_f32(xt)?;
+            let yb = self.alloc_f32(rows)?;
+            self.matvec(kind, weights, xb.as_ref(), yb.as_ref(), rows, cols)?;
+            let yt = yb.as_f32_slice()?;
+            out[t * rows..(t + 1) * rows].copy_from_slice(&yt);
+        }
+        y.write_f32(&out)
+    }
+
     fn add(&self, a: &dyn Buffer, b: &dyn Buffer, out: &dyn Buffer, n: usize) -> Result<()>;
 
     fn mul(&self, a: &dyn Buffer, b: &dyn Buffer, out: &dyn Buffer, n: usize) -> Result<()>;

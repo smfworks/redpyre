@@ -16,6 +16,8 @@ const SHADERS: &[&str] = &[
     "matvec_q5_k",
     "matvec_q6_k",
     "matvec_mxfp4",
+    "gemm_f32",
+    "gemm_f32_fallback",
 ];
 
 fn main() {

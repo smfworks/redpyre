@@ -1,0 +1,45 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+// Scalar fallback GEMM used when VK_KHR_cooperative_matrix is unavailable.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { float w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint rows;
+    uint cols;
+} pc;
+
+shared float partial[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (row >= pc.rows || tok >= pc.n_tokens) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    uint row_off = row * pc.cols;
+    uint x_off = tok * pc.cols;
+    for (uint c = tid; c < pc.cols; c += 32u) {
+        acc += w[row_off + c] * x[x_off + c];
+    }
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) {
+        partial[gl_SubgroupID] = acc;
+    }
+    barrier();
+    if (tid == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            sum += partial[s];
+        }
+        y[tok * pc.rows + row] = sum;
+    }
+}

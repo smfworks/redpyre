@@ -25,6 +25,9 @@ const SHADER_MV_Q4K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q4
 const SHADER_MV_Q5K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q5_k.spv"));
 const SHADER_MV_Q6K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q6_k.spv"));
 const SHADER_MV_MXFP4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_mxfp4.spv"));
+const SHADER_GEMM_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32.spv"));
+const SHADER_GEMM_F32_FALLBACK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32_fallback.spv"));
 
 struct RecordState {
     cmd: vk::CommandBuffer,
@@ -168,6 +171,8 @@ struct Pipelines {
     mv_q5k: Pipe,
     mv_q6k: Pipe,
     mv_mxfp4: Pipe,
+    gemm_f32: Pipe,
+    gemm_coop: bool,
 }
 
 struct Pipe {
@@ -299,9 +304,16 @@ impl VulkanBackend {
 
         let has_f16 = ext_names.iter().any(|e| e == "VK_KHR_shader_float16_int8");
         let has_16bit = ext_names.iter().any(|e| e == "VK_KHR_16bit_storage");
+        let mut coop_query = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+        let mut feat_query = vk::PhysicalDeviceFeatures2::default().push_next(&mut coop_query);
+        instance.get_physical_device_features2(chosen, &mut feat_query);
+        let has_coop = ext_names.iter().any(|e| e == "VK_KHR_cooperative_matrix")
+            && coop_query.cooperative_matrix != 0;
         let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
         let mut s16 =
             vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
+        let mut coop_feat =
+            vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&qci))
             .enabled_extension_names(&enabled_ext_ptrs);
@@ -310,6 +322,9 @@ impl VulkanBackend {
         }
         if has_16bit {
             dci = dci.push_next(&mut s16);
+        }
+        if has_coop {
+            dci = dci.push_next(&mut coop_feat);
         }
 
         let device = instance
@@ -364,13 +379,30 @@ impl VulkanBackend {
             swiglu: create_pipe(&device, SHADER_SWIGLU, 3, 4)?,
             softmax: create_pipe(&device, SHADER_SOFTMAX, 1, 8)?,
             attn: create_pipe(&device, SHADER_ATTN, 4, 24)?,
-            mv_f32: create_pipe(&device, SHADER_MV_F32, 3, 8)?,
-            mv_f16: create_pipe(&device, SHADER_MV_F16, 3, 8)?,
-            mv_q8: create_pipe(&device, SHADER_MV_Q8, 3, 8)?,
-            mv_q4k: create_pipe(&device, SHADER_MV_Q4K, 3, 8)?,
-            mv_q5k: create_pipe(&device, SHADER_MV_Q5K, 3, 8)?,
-            mv_q6k: create_pipe(&device, SHADER_MV_Q6K, 3, 8)?,
-            mv_mxfp4: create_pipe(&device, SHADER_MV_MXFP4, 3, 8)?,
+            mv_f32: create_pipe(&device, SHADER_MV_F32, 3, 12)?,
+            mv_f16: create_pipe(&device, SHADER_MV_F16, 3, 12)?,
+            mv_q8: create_pipe(&device, SHADER_MV_Q8, 3, 12)?,
+            mv_q4k: create_pipe(&device, SHADER_MV_Q4K, 3, 12)?,
+            mv_q5k: create_pipe(&device, SHADER_MV_Q5K, 3, 12)?,
+            mv_q6k: create_pipe(&device, SHADER_MV_Q6K, 3, 12)?,
+            mv_mxfp4: create_pipe(&device, SHADER_MV_MXFP4, 3, 12)?,
+            gemm_f32: create_pipe(&device, SHADER_GEMM_F32_FALLBACK, 3, 12)?,
+            gemm_coop: false,
+        };
+        let pipelines = if has_coop {
+            match create_pipe(&device, SHADER_GEMM_F32, 3, 12) {
+                Ok(coop) => {
+                    destroy_pipe(&device, &pipelines.gemm_f32);
+                    Pipelines {
+                        gemm_f32: coop,
+                        gemm_coop: true,
+                        ..pipelines
+                    }
+                }
+                Err(_) => pipelines,
+            }
+        } else {
+            pipelines
         };
 
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
@@ -686,6 +718,7 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.mv_q5k);
             destroy_pipe(&self.device, &self.pipelines.mv_q6k);
             destroy_pipe(&self.device, &self.pipelines.mv_mxfp4);
+            destroy_pipe(&self.device, &self.pipelines.gemm_f32);
         }
     }
 }
@@ -838,7 +871,8 @@ impl ComputeBackend for VulkanBackend {
     }
 
     fn upload_weight(&self, bytes: &[u8]) -> Result<WeightHandle> {
-        let padded = bytes.len().div_ceil(4) * 4;
+        // Extra 16 bytes so unaligned 32-bit loads at the last quant block stay in-bounds.
+        let padded = bytes.len().div_ceil(4) * 4 + 16;
         let (buf, memory, ptr) = self.alloc_weight_raw(padded.max(4))?;
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
@@ -1021,6 +1055,20 @@ impl ComputeBackend for VulkanBackend {
         rows: usize,
         cols: usize,
     ) -> Result<()> {
+        self.matvec_at(kind, weights, 0, x, y, rows, cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_at(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        byte_offset: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
         let pipe = match kind {
             MatvecKind::F32 => &self.pipelines.mv_f32,
             MatvecKind::F16 => &self.pipelines.mv_f16,
@@ -1039,6 +1087,7 @@ impl ComputeBackend for VulkanBackend {
         let mut pc = Vec::new();
         pc.extend_from_slice(&(rows as u32).to_le_bytes());
         pc.extend_from_slice(&(cols as u32).to_le_bytes());
+        pc.extend_from_slice(&(byte_offset as u32).to_le_bytes());
         self.dispatch(
             pipe,
             &[wb, self.lookup(x)?, self.lookup(y)?],
@@ -1047,6 +1096,62 @@ impl ComputeBackend for VulkanBackend {
             1,
             1,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        if n_tokens <= 1 {
+            return self.matvec(kind, weights, x, y, rows, cols);
+        }
+        let f32_handle;
+        let (gemm_kind, gemm_w) = if kind == MatvecKind::F32 {
+            (kind, weights)
+        } else {
+            let bytes = self.weight_bytes(weights)?;
+            let dtype = kind_dtype(kind);
+            let f = dequantize_tensor(dtype, &bytes, rows * cols)
+                .map_err(|e| HalError::Message(e.to_string()))?;
+            let raw: Vec<u8> = f.iter().flat_map(|v| v.to_le_bytes()).collect();
+            f32_handle = self.upload_weight(&raw)?;
+            (MatvecKind::F32, f32_handle)
+        };
+        let _ = gemm_kind;
+        let wb = self.weight_buf(gemm_w)?;
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n_tokens as u32).to_le_bytes());
+        pc.extend_from_slice(&(rows as u32).to_le_bytes());
+        pc.extend_from_slice(&(cols as u32).to_le_bytes());
+        let gx = if self.pipelines.gemm_coop {
+            rows.div_ceil(16) as u32
+        } else {
+            rows as u32
+        };
+        let gy = if self.pipelines.gemm_coop {
+            n_tokens.div_ceil(16) as u32
+        } else {
+            n_tokens as u32
+        };
+        let result = self.dispatch(
+            &self.pipelines.gemm_f32,
+            &[wb, self.lookup(x)?, self.lookup(y)?],
+            &pc,
+            gx,
+            gy,
+            1,
+        );
+        if kind != MatvecKind::F32 {
+            let _ = self.release_weight(gemm_w);
+        }
+        result
     }
 
     fn add(&self, a: &dyn Buffer, b: &dyn Buffer, out: &dyn Buffer, n: usize) -> Result<()> {

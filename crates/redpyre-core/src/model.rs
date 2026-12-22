@@ -252,6 +252,55 @@ impl LoadedModel {
         })
     }
 
+    /// Release host copies of quantized weights after they have been uploaded.
+    pub fn drop_host_weight_bytes(&mut self) {
+        self.embed.bytes.clear();
+        self.embed.bytes.shrink_to_fit();
+        self.lm_head.bytes.clear();
+        self.lm_head.bytes.shrink_to_fit();
+        for layer in &mut self.layers {
+            layer.wq.bytes.clear();
+            layer.wk.bytes.clear();
+            layer.wv.bytes.clear();
+            layer.wo.bytes.clear();
+            if let Some(w) = &mut layer.ffn_gate {
+                w.bytes.clear();
+            }
+            if let Some(w) = &mut layer.ffn_up {
+                w.bytes.clear();
+            }
+            if let Some(w) = &mut layer.ffn_down {
+                w.bytes.clear();
+            }
+            if let Some(w) = &mut layer.router {
+                w.bytes.clear();
+            }
+            for w in layer
+                .experts_gate
+                .iter_mut()
+                .chain(layer.experts_up.iter_mut())
+                .chain(layer.experts_down.iter_mut())
+            {
+                w.bytes.clear();
+            }
+            if let Some(w) = &mut layer.shared_gate {
+                w.bytes.clear();
+            }
+            if let Some(w) = &mut layer.shared_up {
+                w.bytes.clear();
+            }
+            if let Some(w) = &mut layer.shared_down {
+                w.bytes.clear();
+            }
+            if let Some(w) = &mut layer.shared_gate_inp {
+                w.bytes.clear();
+            }
+        }
+        if let Some(nc) = &mut self.nemochonk {
+            nc.drop_host_weight_bytes();
+        }
+    }
+
     pub fn weight_bytes(&self) -> u64 {
         let mut n = self.embed.bytes.len() + self.lm_head.bytes.len();
         if let Some(nc) = &self.nemochonk {
@@ -430,6 +479,7 @@ impl Runtime {
             )));
         }
         let bound = bind_model(&backend, &model)?;
+        let mut model = model;
         let kv = KvCache::new(
             backend.as_ref(),
             model.config.n_layer,
@@ -450,6 +500,7 @@ impl Runtime {
         } else {
             (None, None)
         };
+        model.drop_host_weight_bytes();
         Ok(Self {
             model,
             kv,

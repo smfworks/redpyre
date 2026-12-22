@@ -11,6 +11,7 @@ layout(set = 0, binding = 2) buffer YBuf { float y[]; };
 layout(push_constant) uniform PC {
     uint rows;
     uint cols;
+    uint w_off;
 } pc;
 
 shared float partial[32];
@@ -23,7 +24,7 @@ void main() {
     }
     uint tid = gl_LocalInvocationID.x;
     float acc = 0.0;
-    uint row_f16 = row * pc.cols; // element index
+    uint row_f16 = (pc.w_off >> 1u) + row * pc.cols; // element index
     // Process 8 columns per thread per step (128-bit).
     for (uint c = tid * 8u; c < pc.cols; c += 32u * 8u) {
         for (uint k = 0u; k < 8u; ++k) {

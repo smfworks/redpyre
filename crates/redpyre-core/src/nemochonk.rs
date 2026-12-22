@@ -326,6 +326,53 @@ pub fn parse_config(g: &GgufFile, n_layer: usize, n_embd: usize) -> Result<NemoC
     })
 }
 
+impl NemoChonkWeights {
+    pub fn drop_host_weight_bytes(&mut self) {
+        for layer in &mut self.layers {
+            if let Some(g) = &mut layer.gdp {
+                for w in [
+                    &mut g.wq, &mut g.wk, &mut g.wv, &mut g.wo, &mut g.wg, &mut g.alpha, &mut g.beta,
+                ] {
+                    w.bytes.clear();
+                    w.bytes.shrink_to_fit();
+                }
+            }
+            if let Some(m) = &mut layer.mqa {
+                for w in [
+                    &mut m.wq,
+                    &mut m.wk,
+                    &mut m.wv,
+                    &mut m.wo,
+                    &mut m.idx_q_b,
+                    &mut m.idx_k,
+                    &mut m.idx_proj,
+                ] {
+                    w.bytes.clear();
+                    w.bytes.shrink_to_fit();
+                }
+            }
+            if let Some(m) = &mut layer.moe {
+                for w in [
+                    &mut m.gate_inp,
+                    &mut m.latent_down,
+                    &mut m.latent_up,
+                    &mut m.up_exps,
+                    &mut m.down_exps,
+                    &mut m.up_shexp,
+                    &mut m.down_shexp,
+                ] {
+                    w.bytes.clear();
+                    w.bytes.shrink_to_fit();
+                }
+            }
+            if let Some(d) = &mut layer.dense {
+                d.up.bytes.clear();
+                d.down.bytes.clear();
+            }
+        }
+    }
+}
+
 pub fn load_weights(g: &GgufFile, n_layer: usize, cfg: &NemoChonkConfig) -> Result<NemoChonkWeights> {
     let hc_head_read = tensor_f32(g, "hc_head_read.weight")?;
     let mut layers = Vec::with_capacity(n_layer);
@@ -580,8 +627,10 @@ pub struct BoundMoe {
     pub gate_inp: WeightHandle,
     pub latent_down: WeightHandle,
     pub latent_up: WeightHandle,
-    pub up_exps: Vec<WeightHandle>,
-    pub down_exps: Vec<WeightHandle>,
+    pub up_exps: WeightHandle,
+    pub down_exps: WeightHandle,
+    pub up_stride: usize,
+    pub down_stride: usize,
     pub up_shexp: WeightHandle,
     pub down_shexp: WeightHandle,
 }
@@ -638,8 +687,10 @@ pub fn bind_weights(backend: &dyn ComputeBackend, weights: &NemoChonkWeights) ->
                         gate_inp: upload(backend, &m.gate_inp)?,
                         latent_down: upload(backend, &m.latent_down)?,
                         latent_up: upload(backend, &m.latent_up)?,
-                        up_exps: upload_experts(backend, &m.up_exps, n_expert)?,
-                        down_exps: upload_experts(backend, &m.down_exps, n_expert)?,
+                        up_exps: upload(backend, &m.up_exps)?,
+                        down_exps: upload(backend, &m.down_exps)?,
+                        up_stride: expert_stride(&m.up_exps, n_expert)?,
+                        down_stride: expert_stride(&m.down_exps, n_expert)?,
                         up_shexp: upload(backend, &m.up_shexp)?,
                         down_shexp: upload(backend, &m.down_shexp)?,
                     })
@@ -673,11 +724,16 @@ pub fn release_bound(backend: &dyn ComputeBackend, bound: &NemoBound) {
             }
         }
         if let Some(m) = &layer.moe {
-            for h in [m.gate_inp, m.latent_down, m.latent_up, m.up_shexp, m.down_shexp] {
+            for h in [
+                m.gate_inp,
+                m.latent_down,
+                m.latent_up,
+                m.up_exps,
+                m.down_exps,
+                m.up_shexp,
+                m.down_shexp,
+            ] {
                 let _ = backend.release_weight(h);
-            }
-            for h in m.up_exps.iter().chain(m.down_exps.iter()) {
-                let _ = backend.release_weight(*h);
             }
         }
         if let Some(d) = &layer.dense {
@@ -687,24 +743,15 @@ pub fn release_bound(backend: &dyn ComputeBackend, bound: &NemoBound) {
     }
 }
 
-fn upload_experts(
-    backend: &dyn ComputeBackend,
-    w: &Weight,
-    n_expert: usize,
-) -> Result<Vec<WeightHandle>> {
-    let nbytes = w.bytes.len() / n_expert.max(1);
-    let mut out = Vec::with_capacity(n_expert);
-    for e in 0..n_expert {
-        let start = e * nbytes;
-        let slice = Weight {
-            kind: w.kind,
-            bytes: w.bytes[start..start + nbytes].to_vec(),
-            rows: w.rows / n_expert.max(1),
-            cols: w.cols,
-        };
-        out.push(upload(backend, &slice)?);
+fn expert_stride(w: &Weight, n_expert: usize) -> Result<usize> {
+    let n_expert = n_expert.max(1);
+    if !w.bytes.len().is_multiple_of(n_expert) {
+        return Err(HalError::Shape(format!(
+            "expert tensor bytes {} not divisible by {n_expert}",
+            w.bytes.len()
+        )));
     }
-    Ok(out)
+    Ok(w.bytes.len() / n_expert)
 }
 
 fn upload(backend: &dyn ComputeBackend, w: &Weight) -> Result<WeightHandle> {
@@ -800,6 +847,14 @@ fn gdp_forward(
             gated[head * v + j] = out_heads[head * d + j] * silu(gate[head * v + j]);
         }
         rmsnorm_inplace(&mut gated[head * v..head * v + v], &vec![1.0; v], cfg.rms_eps);
+    }
+    // Converted GGUF stores ssm_norm as [inner] = [heads * v], matching llama.cpp.
+    if w.norm.len() != h * v {
+        return Err(HalError::Shape(format!(
+            "ssm_norm length {} != inner {}",
+            w.norm.len(),
+            h * v
+        )));
     }
     for i in 0..h * v {
         gated[i] *= w.norm[i];
@@ -931,7 +986,7 @@ fn moe_forward(
             rows: up_rows,
             cols: up_cols,
         };
-        let up = matvec_w(backend, &up_w, b.up_exps[e], &latent)?;
+        let up = matvec_at(backend, &up_w, b.up_exps, e * b.up_stride, &latent)?;
         let mut hid = up;
         relu_sqr_clamp(&mut hid, RELU_CLAMP);
         let down_w = Weight {
@@ -940,7 +995,7 @@ fn moe_forward(
             rows: down_rows,
             cols: down_cols,
         };
-        let down = matvec_w(backend, &down_w, b.down_exps[e], &hid)?;
+        let down = matvec_at(backend, &down_w, b.down_exps, e * b.down_stride, &hid)?;
         for i in 0..cfg.latent {
             acc[i] += expert_w[slot] * down[i];
         }
@@ -971,6 +1026,16 @@ fn dense_ffn(
 }
 
 fn matvec_w(backend: &dyn ComputeBackend, w: &Weight, handle: WeightHandle, x: &[f32]) -> Result<Vec<f32>> {
+    matvec_at(backend, w, handle, 0, x)
+}
+
+fn matvec_at(
+    backend: &dyn ComputeBackend,
+    w: &Weight,
+    handle: WeightHandle,
+    byte_offset: usize,
+    x: &[f32],
+) -> Result<Vec<f32>> {
     let kind = if w.kind == MatvecKind::Bf16 {
         MatvecKind::F32
     } else {
@@ -981,7 +1046,7 @@ fn matvec_w(backend: &dyn ComputeBackend, w: &Weight, handle: WeightHandle, x: &
     xv[..x.len().min(w.cols)].copy_from_slice(&x[..x.len().min(w.cols)]);
     xb.write_f32(&xv)?;
     let yb = backend.alloc_f32(w.rows)?;
-    backend.matvec(kind, handle, xb.as_ref(), yb.as_ref(), w.rows, w.cols)?;
+    backend.matvec_at(kind, handle, byte_offset, xb.as_ref(), yb.as_ref(), w.rows, w.cols)?;
     yb.as_f32_slice()
 }
 
@@ -1207,7 +1272,8 @@ pub fn apply_chat_template(prompt: &str, reasoning_effort: &str) -> String {
         "low" | "high" | "max" => reasoning_effort,
         _ => "high",
     };
+    // Matches the GGUF Jinja template: `tojson` emits a space after ':'.
     format!(
-        "[MODEL_SETTINGS]{{\"reasoning_effort\":\"{effort}\"}}[/MODEL_SETTINGS][INST]{prompt}[/INST]"
+        "[MODEL_SETTINGS]{{\"reasoning_effort\": \"{effort}\"}}[/MODEL_SETTINGS][INST]{prompt}[/INST]"
     )
 }

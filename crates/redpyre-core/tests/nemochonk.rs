@@ -68,6 +68,12 @@ fn tiny_nemochonk_loads_tokenizes_and_generates_several_tokens() {
     )
     .unwrap();
     assert!(result.tokens.len() > result.prompt_tokens);
+    // llama.cpp CPU completion on this fixture emits token 38 ('#') for "ab".
+    assert!(
+        result.output_ids().iter().all(|&t| t == 38),
+        "fixture greedy ids {:?} should match llama.cpp token 38",
+        result.output_ids()
+    );
     let _ = std::fs::remove_file(path);
 }
 
@@ -137,4 +143,55 @@ fn tekken_num3_splits_digit_groups() {
     assert_eq!(ids[0], 1);
     assert!(ids.len() > 2);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn chat_template_matches_llama_cpp_nomtp_baseline() {
+    let factual = redpyre_core::nemochonk::apply_chat_template(
+        "What is the capital of France?",
+        "high",
+    );
+    assert_eq!(
+        factual,
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is the capital of France?[/INST]"
+    );
+    let reasoning = redpyre_core::nemochonk::apply_chat_template(
+        "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost?",
+        "high",
+    );
+    assert_eq!(
+        reasoning,
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost?[/INST]"
+    );
+}
+
+#[test]
+fn tokenizer_split_specials_keeps_utf8() {
+    let path = temp("utf8");
+    let model = LoadedModel::load(&path).unwrap();
+    // Fixture vocab is ASCII-only; UTF-8 must not panic the special-token scanner.
+    let err = model.tokenizer.encode("café 1234 🚀").unwrap_err();
+    assert!(err.to_string().contains("BPE") || err.to_string().contains("vocab") || err.to_string().contains("piece"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn real_gguf_prefix_matches_baseline_input_ids_when_present() {
+    let path = std::env::var("REDPYRE_NEMO_TOKENIZER_GGUF")
+        .unwrap_or_else(|_| "/tmp/nc-tok/prefix64m.gguf".into());
+    if !std::path::Path::new(&path).exists() {
+        return;
+    }
+    let g = redpyre_formats::GgufFile::open(&path).expect("tokenizer prefix");
+    let tok = redpyre_core::Tokenizer::from_gguf(&g).expect("tekken tokenizer");
+    let prompt = redpyre_core::nemochonk::apply_chat_template(
+        "What is the capital of France?",
+        "high",
+    );
+    let ids = tok.encode(&prompt).unwrap();
+    let expect = [
+        1u32, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 14603,
+        1460, 1327, 9056, 1398, 10188, 1063, 4,
+    ];
+    assert_eq!(ids, expect, "factual chat input ids must match llama.cpp b13517");
 }

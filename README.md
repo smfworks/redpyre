@@ -69,18 +69,24 @@ NemoChonk Nano (`general.architecture = nemochonk`) loads from the ggml-org MXFP
 
 ```bash
 # Real checkpoint on Strix Halo
+./target/release/redpyre tokenize \
+  --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --prompt "What is the capital of France?" --chat --reasoning-effort high
+
 ./target/release/redpyre run \
   --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --prompt "Hello" --max-tokens 64 --backend vk --chat --reasoning-effort high
+  --prompt "What is the capital of France?" --max-tokens 64 --backend vk --chat --reasoning-effort high --dump-tokens
 
 ./target/release/redpyre bench \
   --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-  --pp 128 --tg 32 --backend vk
+  --pp 512 --tg 128 --backend vk
 
 ./target/release/redpyre verify \
   --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --prompt "Hello" --backend vk
 ```
+
+Compare `--dump-tokens` output with the llama.cpp b13517 non-MTP greedy references. The factual chat prompt must start with input ids `[1, 36, 3745, 69242, ...]` and the first generated token is `[THINK]` (id 34). llama.cpp Vulkan on that machine measured about 569 tok/s prefill at 512 tokens and 32.3 tok/s decode.
 
 Vulkan decode records successive dispatches into one command buffer and submits when the host reads a buffer or a recorded buffer is dropped. Attention uses online softmax and is not capped at 2048 tokens.
 

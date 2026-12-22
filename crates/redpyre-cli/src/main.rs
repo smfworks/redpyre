@@ -49,6 +49,20 @@ enum Command {
         /// NemoChonk reasoning effort: low, high, or max.
         #[arg(long, default_value = "high")]
         reasoning_effort: String,
+        /// Print input and greedy/sampled output token ids for reference comparison.
+        #[arg(long, default_value_t = false)]
+        dump_tokens: bool,
+    },
+    /// Tokenize a prompt and print token ids.
+    Tokenize {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = false)]
+        chat: bool,
+        #[arg(long, default_value = "high")]
+        reasoning_effort: String,
     },
     /// Prefill / decode roofline microbenchmark.
     Bench {
@@ -86,6 +100,7 @@ fn main() -> Result<()> {
             top_p,
             chat,
             reasoning_effort,
+            dump_tokens,
         } => cmd_run(
             model,
             prompt,
@@ -96,7 +111,14 @@ fn main() -> Result<()> {
             top_p,
             chat,
             reasoning_effort,
+            dump_tokens,
         ),
+        Command::Tokenize {
+            model,
+            prompt,
+            chat,
+            reasoning_effort,
+        } => cmd_tokenize(model, prompt, chat, reasoning_effort),
         Command::Bench {
             model,
             pp,
@@ -215,6 +237,7 @@ fn cmd_run(
     top_p: f32,
     chat: bool,
     reasoning_effort: String,
+    dump_tokens: bool,
 ) -> Result<()> {
     let be = backend_from_name(&backend).with_context(|| format!("backend {backend}"))?;
     let loaded = LoadedModel::load(&model)?;
@@ -239,6 +262,11 @@ fn cmd_run(
         },
     )?;
     println!("{}", result.text);
+    if dump_tokens {
+        println!();
+        println!("input_token_ids  {:?}", result.input_ids());
+        println!("output_token_ids {:?}", result.output_ids());
+    }
     println!();
     println!(
         "prefill  {:>8.2} tok/s   ({:.3}s, {} tokens)",
@@ -293,6 +321,25 @@ fn cmd_bench(model: PathBuf, pp: usize, tg: usize, backend: String) -> Result<()
         "  effective decode  {gbs:.2} GB/s   ({:.1}% of {STRIX_HALO_GBS:.0} GB/s)",
         100.0 * gbs / STRIX_HALO_GBS
     );
+    Ok(())
+}
+
+fn cmd_tokenize(
+    model: PathBuf,
+    prompt: String,
+    chat: bool,
+    reasoning_effort: String,
+) -> Result<()> {
+    let loaded = LoadedModel::load(&model)?;
+    let prompt = if chat {
+        redpyre_core::nemochonk::apply_chat_template(&prompt, &reasoning_effort)
+    } else {
+        prompt
+    };
+    let ids = loaded.tokenizer.encode(&prompt)?;
+    println!("prompt  {prompt}");
+    println!("n       {}", ids.len());
+    println!("ids     {ids:?}");
     Ok(())
 }
 

@@ -599,7 +599,9 @@ impl Tokenizer {
                 i += len;
                 raw_start = i;
             } else {
-                i += 1;
+                // Advance by a full UTF-8 character so Raw slices stay valid.
+                let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+                i += ch_len;
             }
         }
         if raw_start < text.len() {

@@ -429,9 +429,9 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
     let n_layer = 4usize;
     let n_head = 2usize;
     let attn_dim = 32usize;
-    let ssm_heads = 1usize;
+    let ssm_heads = 2usize;
     let ssm_state = 128usize;
-    let ssm_inner = 64usize;
+    let ssm_inner = 128usize;
     let conv_k = 4usize;
     let hc = 3usize;
     let n_expert = 4usize;
@@ -506,6 +506,13 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
     w.add_meta("tokenizer.ggml.model", GgufValue::String("gpt2".into()));
     w.add_meta("tokenizer.ggml.pre", GgufValue::String("tekken-num3".into()));
     w.add_meta("tokenizer.ggml.tokens", GgufValue::Array(tokens));
+    // llama.cpp refuses GPT-2/Tekken vocabs that omit the merges key.
+    w.add_meta("tokenizer.ggml.merges", GgufValue::Array(Vec::new()));
+    let mut token_types = vec![GgufValue::I32(1); n_vocab];
+    token_types[0] = GgufValue::I32(3);
+    token_types[1] = GgufValue::I32(3);
+    token_types[2] = GgufValue::I32(3);
+    w.add_meta("tokenizer.ggml.token_type", GgufValue::Array(token_types));
     w.add_meta("tokenizer.ggml.bos_token_id", GgufValue::U32(1));
     w.add_meta("tokenizer.ggml.eos_token_id", GgufValue::U32(2));
     w.add_meta("tokenizer.ggml.add_bos_token", GgufValue::Bool(true));
@@ -583,8 +590,18 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
                 &mut rng,
                 0.04,
             );
-            add_f32_vals(&mut w, &format!("blk.{i}.ssm_a.weight"), &[ssm_heads as u64], &[-0.5]);
-            add_f32_vals(&mut w, &format!("blk.{i}.ssm_dt.bias"), &[ssm_heads as u64], &[0.1]);
+            add_f32_vals(
+                &mut w,
+                &format!("blk.{i}.ssm_a.weight"),
+                &[ssm_heads as u64],
+                &[-0.5, -0.4],
+            );
+            add_f32_vals(
+                &mut w,
+                &format!("blk.{i}.ssm_dt.bias"),
+                &[ssm_heads as u64],
+                &[0.1, 0.05],
+            );
             add_norm(&mut w, &format!("blk.{i}.ssm_norm.weight"), ssm_inner);
         } else {
             add_q8(

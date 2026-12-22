@@ -9,6 +9,7 @@ layout(set = 0, binding = 2) buffer YBuf { float y[]; };
 layout(push_constant) uniform PC {
     uint rows;
     uint cols;
+    uint w_off;
 } pc;
 
 shared float partial[32];
@@ -44,7 +45,7 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint n_blocks = pc.cols / 256u;
     uint row_bytes = n_blocks * 176u;
-    uint row_off = row * row_bytes;
+    uint row_off = pc.w_off + row * row_bytes;
     float acc = 0.0;
 
     for (uint b = tid; b < n_blocks; b += 32u) {

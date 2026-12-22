@@ -288,12 +288,39 @@ impl ComputeBackend for CpuBackend {
         rows: usize,
         cols: usize,
     ) -> Result<()> {
+        self.matvec_at(kind, weights, 0, x, y, rows, cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_at(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        byte_offset: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
         let xv = read(x)?;
         if xv.len() < cols {
             return Err(HalError::Shape("matvec x too small".into()));
         }
         let wbytes = self.weight(weights)?;
-        let w = dequantize_tensor(kind_to_dtype(kind), &wbytes, rows * cols)?;
+        let dtype = kind_to_dtype(kind);
+        let nbytes = dtype
+            .nbytes(rows * cols)
+            .map_err(|e| HalError::Message(e.to_string()))?;
+        let end = byte_offset
+            .checked_add(nbytes)
+            .ok_or_else(|| HalError::Shape("matvec weight offset overflow".into()))?;
+        if end > wbytes.len() {
+            return Err(HalError::Shape(format!(
+                "matvec slice {byte_offset}..{end} exceeds weight bytes {}",
+                wbytes.len()
+            )));
+        }
+        let w = dequantize_tensor(dtype, &wbytes[byte_offset..end], rows * cols)?;
         let mut out = vec![0.0f32; rows];
         for r in 0..rows {
             let mut acc = 0.0f32;
@@ -302,6 +329,33 @@ impl ComputeBackend for CpuBackend {
                 acc += row[c] * xv[c];
             }
             out[r] = acc;
+        }
+        write(y, &out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let xv = read(x)?;
+        if xv.len() < n_tokens * cols {
+            return Err(HalError::Shape("gemm x too small".into()));
+        }
+        let mut out = vec![0.0f32; n_tokens * rows];
+        for t in 0..n_tokens {
+            let xb = self.alloc_f32(cols)?;
+            xb.write_f32(&xv[t * cols..(t + 1) * cols])?;
+            let yb = self.alloc_f32(rows)?;
+            self.matvec(kind, weights, xb.as_ref(), yb.as_ref(), rows, cols)?;
+            let yt = read(yb.as_ref())?;
+            out[t * rows..(t + 1) * rows].copy_from_slice(&yt);
         }
         write(y, &out)
     }
