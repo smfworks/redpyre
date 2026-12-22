@@ -1,0 +1,268 @@
+use std::path::PathBuf;
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use redpyre_core::backend_from_name;
+use redpyre_core::generate::{generate, GenerateRequest};
+use redpyre_core::model::{LoadedModel, Runtime};
+use redpyre_core::sample::SampleParams;
+use redpyre_core::verify::verify_model;
+use redpyre_vk::probe_report;
+
+const STRIX_HALO_GBS: f64 = 210.0;
+
+#[derive(Parser)]
+#[command(
+    name = "redpyre",
+    version,
+    about = "RedPyre — AMD Strix Halo LLM inference engine"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Print GPU/Vulkan/RADV capabilities and Strix Halo memory summary.
+    Probe,
+    /// Run greedy or sampled generation.
+    Run {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = 32)]
+        max_tokens: usize,
+        #[arg(long, default_value = "cpu")]
+        backend: String,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long, default_value_t = 0)]
+        top_k: usize,
+        #[arg(long, default_value_t = 1.0)]
+        top_p: f32,
+    },
+    /// Prefill / decode roofline microbenchmark.
+    Bench {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value_t = 512)]
+        pp: usize,
+        #[arg(long, default_value_t = 128)]
+        tg: usize,
+        #[arg(long, default_value = "cpu")]
+        backend: String,
+    },
+    /// Compare backend logits against the CPU reference.
+    Verify {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value = "hello")]
+        prompt: String,
+        #[arg(long, default_value = "cpu")]
+        backend: String,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::Probe => cmd_probe(),
+        Command::Run {
+            model,
+            prompt,
+            max_tokens,
+            backend,
+            temperature,
+            top_k,
+            top_p,
+        } => cmd_run(
+            model,
+            prompt,
+            max_tokens,
+            backend,
+            temperature,
+            top_k,
+            top_p,
+        ),
+        Command::Bench {
+            model,
+            pp,
+            tg,
+            backend,
+        } => cmd_bench(model, pp, tg, backend),
+        Command::Verify {
+            model,
+            prompt,
+            backend,
+        } => cmd_verify(model, prompt, backend),
+    }
+}
+
+fn cmd_probe() -> Result<()> {
+    let report = probe_report();
+    println!("RedPyre probe");
+    println!("=============");
+    if let Some(err) = &report.loader_error {
+        println!("Vulkan: unavailable ({err})");
+    } else {
+        println!("Vulkan: loader ok, {} device(s)", report.devices.len());
+    }
+    for (i, d) in report.devices.iter().enumerate() {
+        println!();
+        println!("Device {i}: {}", d.name);
+        println!("  type            {}", d.device_type);
+        println!(
+            "  vendor/device   0x{:04x}/0x{:04x}",
+            d.vendor_id, d.device_id
+        );
+        println!("  API             {}", d.api_version);
+        println!(
+            "  subgroup size   {} (Wave32 native on gfx1151)",
+            d.subgroup_size
+        );
+        println!("  subgroup ops    {}", d.subgroup_ops);
+        println!("  float16/int8    {}/{}", d.shader_float16, d.shader_int8);
+        println!("  coop matrix     {}", d.cooperative_matrix);
+        println!("  ext mem host    {}", d.external_memory_host);
+        println!("  DL+HV heap      {}", d.device_local_host_visible);
+        for h in &d.heaps {
+            println!(
+                "  heap {}         {:.2} GiB device_local={}",
+                h.index,
+                h.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                h.device_local
+            );
+        }
+        for m in &d.memory_types {
+            println!(
+                "  memtype {:>2}     heap={} DL={} HV={} HC={}",
+                m.index, m.heap, m.device_local, m.host_visible, m.host_coherent
+            );
+        }
+        if d.coop_shapes.is_empty() {
+            if d.cooperative_matrix {
+                println!("  coop shapes     (extension present; query returned none)");
+            }
+        } else {
+            println!("  coop shapes:");
+            for s in &d.coop_shapes {
+                println!(
+                    "    {}x{}x{}  A={} B={} C={} R={} scope={}",
+                    s.m, s.n, s.k, s.a_type, s.b_type, s.c_type, s.result_type, s.scope
+                );
+            }
+        }
+    }
+    println!();
+    println!("Host / UMA");
+    for n in &report.uma_notes {
+        println!("  {n}");
+    }
+    println!("  CPU backend     always available");
+    Ok(())
+}
+
+fn cmd_run(
+    model: PathBuf,
+    prompt: String,
+    max_tokens: usize,
+    backend: String,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+) -> Result<()> {
+    let be = backend_from_name(&backend).with_context(|| format!("backend {backend}"))?;
+    let loaded = LoadedModel::load(&model)?;
+    let active = loaded.active_bytes_per_token();
+    let result = generate(
+        be,
+        loaded,
+        &GenerateRequest {
+            prompt,
+            max_tokens,
+            sample: SampleParams {
+                temperature,
+                top_k,
+                top_p,
+                seed: 1,
+            },
+        },
+    )?;
+    println!("{}", result.text);
+    println!();
+    println!(
+        "prefill  {:>8.2} tok/s   ({:.3}s, {} tokens)",
+        result.prefill_tok_s, result.prefill_s, result.prompt_tokens
+    );
+    println!(
+        "decode   {:>8.2} tok/s   ({:.3}s)",
+        result.decode_tok_s, result.decode_s
+    );
+    let gbs = result.decode_tok_s * active as f64 / 1e9;
+    println!(
+        "decode bandwidth  {:.2} GB/s   ({:.1}% of {STRIX_HALO_GBS:.0} GB/s Strix Halo ceiling)",
+        gbs,
+        100.0 * gbs / STRIX_HALO_GBS
+    );
+    Ok(())
+}
+
+fn cmd_bench(model: PathBuf, pp: usize, tg: usize, backend: String) -> Result<()> {
+    let be = backend_from_name(&backend)?;
+    let loaded = LoadedModel::load(&model)?;
+    let active = loaded.active_bytes_per_token();
+    let vocab = loaded.config.n_vocab.max(1);
+    let max_seq = pp + tg + 8;
+    let mut rt = Runtime::new(be, loaded, max_seq)?;
+
+    let t0 = Instant::now();
+    let mut logits = Vec::new();
+    for i in 0..pp {
+        logits = rt.forward_token((i % vocab) as u32)?;
+    }
+    let pp_s = t0.elapsed().as_secs_f64().max(1e-9);
+
+    let t1 = Instant::now();
+    for i in 0..tg {
+        let tok = if logits.is_empty() {
+            0
+        } else {
+            redpyre_core::sample::argmax(&logits)
+        };
+        logits = rt.forward_token(tok.max((i % vocab) as u32) % vocab as u32)?;
+    }
+    let tg_s = t1.elapsed().as_secs_f64().max(1e-9);
+    let pp_toks = pp as f64 / pp_s;
+    let tg_toks = tg as f64 / tg_s;
+    let gbs = tg_toks * active as f64 / 1e9;
+    println!("RedPyre bench");
+    println!("  pp {pp} tokens   {pp_toks:.2} tok/s");
+    println!("  tg {tg} tokens   {tg_toks:.2} tok/s");
+    println!("  active bytes/tok  {active}");
+    println!(
+        "  effective decode  {gbs:.2} GB/s   ({:.1}% of {STRIX_HALO_GBS:.0} GB/s)",
+        100.0 * gbs / STRIX_HALO_GBS
+    );
+    Ok(())
+}
+
+fn cmd_verify(model: PathBuf, prompt: String, backend: String) -> Result<()> {
+    let other = backend_from_name(&backend)?;
+    let report = verify_model(model.to_str().unwrap_or(""), other, &prompt)?;
+    println!("RedPyre verify");
+    println!("  logits          {}", report.n_logits);
+    println!("  max abs diff    {:.6e}", report.max_abs_diff);
+    println!("  cosine          {:.8}", report.cosine);
+    println!("  KL divergence   {:.6e}", report.kl_div);
+    println!(
+        "  greedy match    {}  (cpu={}, other={})",
+        report.greedy_match, report.cpu_token, report.other_token
+    );
+    if backend != "cpu" && (!report.greedy_match || report.cosine < 0.99) {
+        bail!("verification failed");
+    }
+    Ok(())
+}

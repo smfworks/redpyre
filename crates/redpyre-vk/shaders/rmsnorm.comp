@@ -1,0 +1,41 @@
+#version 460
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { float w[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    float eps;
+} pc;
+
+shared float partial[32];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    for (uint i = tid; i < pc.cols; i += 32u) {
+        float v = x[row * pc.cols + i];
+        acc += v * v;
+    }
+    partial[tid] = acc;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            partial[tid] += partial[tid + s];
+        }
+        barrier();
+    }
+    float inv = inversesqrt(partial[0] / float(pc.cols) + pc.eps);
+    for (uint i = tid; i < pc.cols; i += 32u) {
+        uint idx = row * pc.cols + i;
+        y[idx] = x[idx] * inv * w[i];
+    }
+}

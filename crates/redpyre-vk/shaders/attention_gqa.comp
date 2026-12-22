@@ -1,0 +1,113 @@
+#version 460
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KBuf { float kcache[]; };
+layout(set = 0, binding = 2) readonly buffer VBuf { float vcache[]; };
+layout(set = 0, binding = 3) buffer OBuf { float outv[]; };
+
+layout(push_constant) uniform PC {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint n_tokens;
+    uint pos0;
+    uint max_attend;
+} pc;
+
+shared float shared_scores[4096];
+shared float partial[32];
+shared float shared_red;
+
+void reduce_add() {
+    uint tid = gl_LocalInvocationID.x;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            partial[tid] += partial[tid + s];
+        }
+        barrier();
+    }
+}
+
+void reduce_max() {
+    uint tid = gl_LocalInvocationID.x;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            partial[tid] = max(partial[tid], partial[tid + s]);
+        }
+        barrier();
+    }
+}
+
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (head >= pc.n_heads || tok >= pc.n_tokens) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint n_rep = pc.n_heads / max(pc.n_kv_heads, 1u);
+    uint kv_h = head / n_rep;
+    uint qpos = pc.pos0 + tok;
+    uint attend = min(qpos + 1u, 4096u);
+    uint kv_stride = pc.n_kv_heads * pc.head_dim;
+    uint qoff = (tok * pc.n_heads + head) * pc.head_dim;
+    float scale = inversesqrt(float(pc.head_dim));
+
+    for (uint s = 0u; s < attend; ++s) {
+        float acc = 0.0;
+        uint koff = s * kv_stride + kv_h * pc.head_dim;
+        for (uint d = tid; d < pc.head_dim; d += 32u) {
+            acc += q[qoff + d] * kcache[koff + d];
+        }
+        partial[tid] = acc;
+        reduce_add();
+        if (tid == 0u) {
+            shared_scores[s] = partial[0] * scale;
+        }
+        barrier();
+    }
+
+    float local_max = -3.402823e38;
+    for (uint s = tid; s < attend; s += 32u) {
+        local_max = max(local_max, shared_scores[s]);
+    }
+    partial[tid] = local_max;
+    reduce_max();
+    if (tid == 0u) {
+        shared_red = partial[0];
+    }
+    barrier();
+    float m = shared_red;
+    float local_sum = 0.0;
+    for (uint s = tid; s < attend; s += 32u) {
+        float e = exp(shared_scores[s] - m);
+        shared_scores[s] = e;
+        local_sum += e;
+    }
+    barrier();
+    partial[tid] = local_sum;
+    reduce_add();
+    if (tid == 0u) {
+        shared_red = partial[0];
+    }
+    barrier();
+    float inv = shared_red > 0.0 ? 1.0 / shared_red : 0.0;
+    for (uint s = tid; s < attend; s += 32u) {
+        shared_scores[s] *= inv;
+    }
+    barrier();
+
+    uint ooff = (tok * pc.n_heads + head) * pc.head_dim;
+    for (uint d = tid; d < pc.head_dim; d += 32u) {
+        float acc = 0.0;
+        for (uint s = 0u; s < attend; ++s) {
+            uint voff = s * kv_stride + kv_h * pc.head_dim;
+            acc += shared_scores[s] * vcache[voff + d];
+        }
+        outv[ooff + d] = acc;
+    }
+}

@@ -1,0 +1,34 @@
+//! Vulkan / Mesa RADV backend for RedPyre.
+
+pub mod backend;
+pub mod probe;
+
+pub use backend::VulkanBackend;
+pub use probe::{probe_report, ProbeReport};
+
+use std::sync::Arc;
+
+use redpyre_hal::{ComputeBackend, HalError, Result};
+
+/// Try to create the primary Vulkan backend.
+pub fn vulkan_backend() -> Result<Arc<dyn ComputeBackend>> {
+    Ok(Arc::new(VulkanBackend::new()?))
+}
+
+pub fn vulkan_available() -> bool {
+    VulkanBackend::new().is_ok()
+}
+
+pub fn unavailable_reason() -> String {
+    match VulkanBackend::new() {
+        Ok(_) => "available".into(),
+        Err(e) => e.to_string(),
+    }
+}
+
+pub fn require_vulkan() -> Result<VulkanBackend> {
+    VulkanBackend::new().map_err(|e| HalError::Unavailable {
+        backend: "vk".into(),
+        reason: e.to_string(),
+    })
+}

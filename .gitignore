@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+.idea/
+.vscode/
+*.gguf
+*.safetensors
+!crates/**/testdata/**

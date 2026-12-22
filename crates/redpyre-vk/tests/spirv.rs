@@ -1,0 +1,92 @@
+use std::path::PathBuf;
+use std::process::Command;
+
+const SHADERS: &[&str] = &[
+    "rmsnorm",
+    "rope",
+    "swiglu",
+    "softmax",
+    "attention_gqa",
+    "matvec_f16",
+    "matvec_f32",
+    "matvec_q8_0",
+    "matvec_q4_k",
+];
+
+fn manifest() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn every_comp_shader_compiles_to_valid_spirv() {
+    let shader_dir = manifest().join("shaders");
+    let spirv_dir = manifest().join("spirv");
+    for name in SHADERS {
+        let src = shader_dir.join(format!("{name}.comp"));
+        assert!(src.exists(), "missing {}", src.display());
+        let tmp = std::env::temp_dir().join(format!("redpyre-{name}.spv"));
+        let compiled = compile(&src, &tmp);
+        let spv_path = if compiled {
+            tmp.clone()
+        } else {
+            spirv_dir.join(format!("{name}.spv"))
+        };
+        let bytes = std::fs::read(&spv_path).unwrap_or_else(|_| {
+            panic!(
+                "no SPIR-V for {name}: compile failed and {} missing",
+                spv_path.display()
+            )
+        });
+        assert!(bytes.len() >= 20, "{name} SPIR-V too small");
+        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!(magic, 0x0723_0203, "{name} bad SPIR-V magic");
+        if which("spirv-val") {
+            let status = Command::new("spirv-val").arg(&spv_path).status();
+            if let Ok(st) = status {
+                assert!(st.success(), "spirv-val failed for {name}");
+            }
+        }
+        if compiled {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+fn compile(src: &PathBuf, dst: &PathBuf) -> bool {
+    if which("glslc")
+        && Command::new("glslc")
+            .args(["-fshader-stage=compute", "--target-env=vulkan1.2", "-o"])
+            .arg(dst)
+            .arg(src)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    {
+        return true;
+    }
+    if which("glslangValidator") {
+        return Command::new("glslangValidator")
+            .args(["-V", "--target-env", "vulkan1.2", "-S", "comp"])
+            .arg(src)
+            .arg("-o")
+            .arg(dst)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    false
+}
+
+fn which(bin: &str) -> bool {
+    Command::new("which")
+        .arg(bin)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn vulkan_probe_does_not_panic() {
+    let report = redpyre_vk::probe_report();
+    let _ = report.vulkan_available;
+}

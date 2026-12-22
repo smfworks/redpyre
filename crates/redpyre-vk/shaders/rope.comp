@@ -1,0 +1,56 @@
+#version 460
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer QBuf { float q[]; };
+layout(set = 0, binding = 1) buffer KBuf { float k[]; };
+
+layout(push_constant) uniform PC {
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint n_tokens;
+    uint pos0;
+    float theta;
+} pc;
+
+void apply_rope(uint idx, uint n_heads, bool is_q) {
+    uint half_dim = pc.head_dim / 2u;
+    uint pair = idx % half_dim;
+    uint tmp = idx / half_dim;
+    uint head = tmp % n_heads;
+    uint tok = tmp / n_heads;
+    if (tok >= pc.n_tokens || head >= n_heads) {
+        return;
+    }
+    uint pos = pc.pos0 + tok;
+    float freq = 1.0 / pow(pc.theta, float(2u * pair) / float(pc.head_dim));
+    float angle = float(pos) * freq;
+    float s = sin(angle);
+    float c = cos(angle);
+    uint off = (tok * n_heads + head) * pc.head_dim;
+    uint i0 = off + 2u * pair;
+    uint i1 = i0 + 1u;
+    if (is_q) {
+        float x0 = q[i0];
+        float x1 = q[i1];
+        q[i0] = x0 * c - x1 * s;
+        q[i1] = x0 * s + x1 * c;
+    } else {
+        float x0 = k[i0];
+        float x1 = k[i1];
+        k[i0] = x0 * c - x1 * s;
+        k[i1] = x0 * s + x1 * c;
+    }
+}
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint q_pairs = pc.n_tokens * pc.n_heads * (pc.head_dim / 2u);
+    uint k_pairs = pc.n_tokens * pc.n_kv_heads * (pc.head_dim / 2u);
+    if (gid < q_pairs) {
+        apply_rope(gid, pc.n_heads, true);
+    } else if (gid < q_pairs + k_pairs) {
+        apply_rope(gid - q_pairs, pc.n_kv_heads, false);
+    }
+}

@@ -1,0 +1,80 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const SHADERS: &[&str] = &[
+    "rmsnorm",
+    "rope",
+    "swiglu",
+    "softmax",
+    "attention_gqa",
+    "matvec_f16",
+    "matvec_f32",
+    "matvec_q8_0",
+    "matvec_q4_k",
+];
+
+fn main() {
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let shader_dir = manifest.join("shaders");
+    let spirv_dir = manifest.join("spirv");
+
+    for name in SHADERS {
+        let src = shader_dir.join(format!("{name}.comp"));
+        let pre = spirv_dir.join(format!("{name}.spv"));
+        let dst = out_dir.join(format!("{name}.spv"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        println!("cargo:rerun-if-changed={}", pre.display());
+
+        if compile_shader(&src, &dst) {
+            continue;
+        }
+        if pre.exists() {
+            fs::copy(&pre, &dst).unwrap_or_else(|e| {
+                panic!("failed to copy precompiled SPIR-V {}: {e}", pre.display())
+            });
+            continue;
+        }
+        panic!(
+            "could not compile {} and no precompiled SPIR-V at {}",
+            src.display(),
+            pre.display()
+        );
+    }
+}
+
+fn compile_shader(src: &Path, dst: &Path) -> bool {
+    if !src.exists() {
+        return false;
+    }
+    if try_cmd(
+        "glslc",
+        &["-fshader-stage=compute", "--target-env=vulkan1.2", "-O"],
+        src,
+        dst,
+    ) {
+        return true;
+    }
+    if try_cmd(
+        "glslangValidator",
+        &["-V", "--target-env", "vulkan1.2", "-S", "comp"],
+        src,
+        dst,
+    ) {
+        return true;
+    }
+    false
+}
+
+fn try_cmd(bin: &str, args: &[&str], src: &Path, dst: &Path) -> bool {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    if bin == "glslc" {
+        cmd.arg("-o").arg(dst).arg(src);
+    } else {
+        cmd.arg(src).arg("-o").arg(dst);
+    }
+    matches!(cmd.status(), Ok(status) if status.success() && dst.exists())
+}
