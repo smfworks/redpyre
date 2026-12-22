@@ -1,0 +1,90 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Tb { float tokens[]; };
+layout(set = 0, binding = 2) buffer Ob { float outv[]; };
+layout(push_constant) uniform PC { uint n_tokens; uint dim; uint kind; } pc;
+
+// Reuse the same element dequant as embed_row by including the body inline.
+// This file duplicates the element reader so a prompt can be embedded in one dispatch.
+uint load_u8(uint byte_off) {
+    uint word = w[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+uint load_u16(uint byte_off) { return load_u8(byte_off) | (load_u8(byte_off + 1u) << 8u); }
+float f16_at(uint byte_off) { return unpackHalf2x16(load_u16(byte_off)).x; }
+int load_i8(uint byte_off) {
+    uint v = load_u8(byte_off);
+    return v >= 128u ? int(v) - 256 : int(v);
+}
+float e8m0_half(uint e) {
+    uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
+    return uintBitsToFloat(bits);
+}
+const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+void scale_min(uint scales_off, uint j, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = load_u8(scales_off + j) & 63u;
+        mn = load_u8(scales_off + j + 4u) & 63u;
+    } else {
+        uint qjm4 = load_u8(scales_off + j - 4u);
+        uint qj = load_u8(scales_off + j);
+        uint qjp4 = load_u8(scales_off + j + 4u);
+        sc = (qjp4 & 0x0Fu) | ((qjm4 >> 6u) << 4u);
+        mn = (qjp4 >> 4u) | ((qj >> 6u) << 4u);
+    }
+}
+float dequant_at(uint i) {
+    if (pc.kind == 0u) return uintBitsToFloat(w[i]);
+    if (pc.kind == 1u) return f16_at(i * 2u);
+    if (pc.kind == 2u) return uintBitsToFloat(load_u16(i * 2u) << 16u);
+    if (pc.kind == 3u) {
+        uint base = (i / 32u) * 34u;
+        return f16_at(base) * float(load_i8(base + 2u + (i % 32u)));
+    }
+    if (pc.kind == 7u) {
+        uint base = (i / 32u) * 17u;
+        uint within = i % 32u;
+        uint byte = load_u8(base + 1u + (within % 16u));
+        uint nib = within < 16u ? (byte & 15u) : (byte >> 4u);
+        return e8m0_half(load_u8(base)) * float(kvalues[nib]);
+    }
+    if (pc.kind == 4u || pc.kind == 5u) {
+        uint block_bytes = pc.kind == 4u ? 144u : 176u;
+        uint base = (i / 256u) * block_bytes;
+        uint within = i % 256u;
+        uint group = within / 64u;
+        uint lane = within % 64u;
+        uint sc; uint mn;
+        scale_min(base + 4u, group * 2u + (lane >= 32u ? 1u : 0u), sc, mn);
+        uint qs_off = pc.kind == 4u ? base + 16u : base + 48u;
+        uint qbyte = load_u8(qs_off + group * 32u + (lane % 32u));
+        uint q = lane < 32u ? (qbyte & 15u) : (qbyte >> 4u);
+        if (pc.kind == 5u) {
+            uint hbyte = load_u8(base + 16u + (lane % 32u));
+            uint bit = lane < 32u ? (1u << (group * 2u)) : (2u << (group * 2u));
+            if ((hbyte & bit) != 0u) q += 16u;
+        }
+        return f16_at(base) * float(sc) * float(q) - f16_at(base + 2u) * float(mn);
+    }
+    uint base = (i / 256u) * 210u;
+    uint within = i % 256u;
+    uint part = within / 128u;
+    uint rest = within % 128u;
+    uint group = rest / 32u;
+    uint l = rest % 32u;
+    uint ql_byte = load_u8(base + part * 64u + (group % 2u) * 32u + l);
+    uint qh_byte = load_u8(base + 128u + part * 32u + l);
+    uint nibble = group < 2u ? (ql_byte & 15u) : (ql_byte >> 4u);
+    int q = int(nibble | (((qh_byte >> (group * 2u)) & 3u) << 4u)) - 32;
+    int sc = load_i8(base + 192u + part * 8u + (l / 16u) + group * 2u);
+    return f16_at(base + 208u) * float(sc) * float(q);
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n = pc.n_tokens * pc.dim;
+    if (i >= n) return;
+    uint tok = uint(tokens[i / pc.dim]);
+    uint d = i % pc.dim;
+    outv[i] = dequant_at(tok * pc.dim + d);
+}

@@ -38,6 +38,15 @@ const SHADERS: &[&str] = &[
     "copy_slice",
     "add_buf",
     "fill_iota",
+    "embed_row",
+    "fill_zero",
+    "add_scaled_slot",
+    "scale_buf",
+    "silu_buf",
+    "mul_buf",
+    "matvec_id",
+    "pack_heads",
+    "embed_rows",
 ];
 
 fn main() {

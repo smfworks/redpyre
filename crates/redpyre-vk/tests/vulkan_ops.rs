@@ -516,7 +516,28 @@ fn attention_accepts_context_past_2048() {
     )
     .unwrap();
     let got = out.as_f32_slice().unwrap();
-    assert!(got.iter().all(|v| v.is_finite()));
+    let cpu = CpuBackend::new();
+    let cq = cpu.alloc_f32(4).unwrap();
+    let cc = cpu.alloc_f32(seq * 4).unwrap();
+    let co = cpu.alloc_f32(4).unwrap();
+    cq.write_f32(&[1.0, 0.0, 0.0, 1.0]).unwrap();
+    cc.write_f32(&kv).unwrap();
+    cpu.attention_gqa(
+        cq.as_ref(),
+        cc.as_ref(),
+        cc.as_ref(),
+        co.as_ref(),
+        AttentionGqa {
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 4,
+            seq_len: seq,
+            n_tokens: 1,
+            pos0: seq - 1,
+        },
+    )
+    .unwrap();
+    assert_vk_matches_cpu(&co.as_f32_slice().unwrap(), &got);
 }
 
 #[test]
@@ -621,7 +642,17 @@ fn drop_backend_with_unflushed_batch() {
     be.rmsnorm(x.as_ref(), w, y.as_ref(), 1, 4, 1e-6).unwrap();
     drop(be);
     let got = y.as_f32_slice().unwrap();
-    assert!(got.iter().any(|v| v.abs() > 1e-6));
+    let cpu = CpuBackend::new();
+    let cw = cpu
+        .upload_weight(&f32_bytes(&[1.0, 1.0, 1.0, 1.0]))
+        .unwrap();
+    let cx = cpu.alloc_f32(4).unwrap();
+    let cy = cpu.alloc_f32(4).unwrap();
+    cx.write_f32(&[1.0, 0.5, 0.25, 0.125]).unwrap();
+    cpu.rmsnorm(cx.as_ref(), cw, cy.as_ref(), 1, 4, 1e-6)
+        .unwrap();
+    assert_vk_matches_cpu(&cy.as_f32_slice().unwrap(), &got);
+    assert_eq!(got.len(), 4);
 }
 
 #[test]
@@ -853,6 +884,8 @@ fn nemochonk_device_ops_match_cpu() {
         4,
         2,
         false,
+        true,
+        1.0,
     )
     .unwrap();
     let vl = vk.alloc_f32(4).unwrap();
@@ -869,6 +902,8 @@ fn nemochonk_device_ops_match_cpu() {
         4,
         2,
         false,
+        true,
+        1.0,
     )
     .unwrap();
     check(

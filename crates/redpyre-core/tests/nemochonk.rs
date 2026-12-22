@@ -4,6 +4,7 @@ use redpyre_core::model::{LoadedModel, Runtime};
 use redpyre_core::sample::SampleParams;
 use redpyre_core::verify::verify_model;
 use redpyre_hal::cpu_backend;
+use redpyre_hal::ComputeBackend;
 
 fn temp(name: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("redpyre-nc-{}-{name}.gguf", std::process::id()));
@@ -210,6 +211,60 @@ fn decay_min_clamp_changes_gdp_logits() {
     );
     let _ = std::fs::remove_file(path);
     let _ = std::fs::remove_file(clamped_path);
+}
+
+#[test]
+fn vulkan_decode_reads_logits_once() {
+    let Ok(vk) = redpyre_vk::VulkanBackend::new() else {
+        if std::env::var("REDPYRE_REQUIRE_VULKAN").ok().as_deref() == Some("1") {
+            panic!("vulkan required");
+        }
+        return;
+    };
+    let vk = std::sync::Arc::new(vk);
+    let path = temp("sync");
+    let be: std::sync::Arc<dyn redpyre_hal::ComputeBackend> = vk.clone();
+    let mut rt = Runtime::new(be, LoadedModel::load(&path).unwrap(), 16).unwrap();
+    vk.reset_host_sync_count();
+    let logits = rt.prefill(&[1, 100, 101]).unwrap();
+    assert_eq!(logits.len(), 128);
+    // Prefill uploads the prompt token ids once and reads logits once.
+    assert!(
+        vk.host_sync_count() <= 2,
+        "prefill host syncs {} exceed the documented id upload and logits read",
+        vk.host_sync_count()
+    );
+    vk.reset_host_sync_count();
+    let _ = rt.forward_token(38).unwrap();
+    assert!(
+        vk.host_sync_count() <= 1,
+        "decode host syncs {} exceed the documented logits read",
+        vk.host_sync_count()
+    );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn partial_nemochonk_bind_releases_uploaded_weights() {
+    let Ok(vk) = redpyre_vk::VulkanBackend::new() else {
+        if std::env::var("REDPYRE_REQUIRE_VULKAN").ok().as_deref() == Some("1") {
+            panic!("vulkan required");
+        }
+        return;
+    };
+    let vk = std::sync::Arc::new(vk);
+    let path = temp("leak");
+    let mut model = LoadedModel::load(&path).unwrap();
+    let before = vk.live_allocations();
+    if let Some(nc) = model.nemochonk.as_mut() {
+        if let Some(gdp) = nc.layers[0].gdp.as_mut() {
+            gdp.wo.bytes.clear();
+        }
+    }
+    let be: std::sync::Arc<dyn redpyre_hal::ComputeBackend> = vk.clone();
+    assert!(Runtime::new(be, model, 16).is_err());
+    assert_eq!(vk.live_allocations(), before);
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

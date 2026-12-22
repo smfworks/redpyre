@@ -4,11 +4,17 @@ layout(set = 0, binding = 0) readonly buffer Lb { float logits[]; };
 layout(set = 0, binding = 1) readonly buffer Bb { float bias[]; };
 layout(set = 0, binding = 2) buffer Ib { float ids[]; };
 layout(set = 0, binding = 3) buffer Wb { float weights[]; };
-layout(push_constant) uniform PC { uint n_expert; uint n_used; uint bias_on_logits; } pc;
+layout(push_constant) uniform PC {
+    uint n_expert;
+    uint n_used;
+    uint bias_on_logits;
+    uint normalize;
+    float scale;
+} pc;
 void main() {
     float probs[512];
     float sel[512];
-    uint n = min(pc.n_expert, 512u);
+    uint n = pc.n_expert;
     for (uint i = 0u; i < n; ++i) {
         probs[i] = 1.0 / (1.0 + exp(-logits[i]));
         sel[i] = (pc.bias_on_logits != 0u ? logits[i] : probs[i]) + bias[i];
@@ -26,6 +32,11 @@ void main() {
         weights[slot] = probs[best_i];
         sum += probs[best_i];
     }
-    sum = max(sum, 6.1035156e-5);
-    for (uint slot = 0u; slot < pc.n_used; ++slot) weights[slot] /= sum;
+    if (pc.normalize != 0u) {
+        sum = max(sum, 6.1035156e-5);
+        for (uint slot = 0u; slot < pc.n_used; ++slot) weights[slot] /= sum;
+    }
+    if (pc.scale != 0.0 && pc.scale != 1.0) {
+        for (uint slot = 0u; slot < pc.n_used; ++slot) weights[slot] *= pc.scale;
+    }
 }

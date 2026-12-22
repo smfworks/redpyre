@@ -500,14 +500,19 @@ pub fn parse_config(g: &GgufFile, n_layer: usize, n_embd: usize) -> Result<NemoC
     let ssm_state = g.metadata_u64(&key("ssm.state_size")).unwrap_or(0) as usize;
     let ssm_inner = g.metadata_u64(&key("ssm.inner_size")).unwrap_or(0) as usize;
     let ssm_conv = g.metadata_u64(&key("ssm.conv_kernel")).unwrap_or(4) as usize;
-    if ssm_heads == 0
-        || ssm_state == 0
-        || ssm_inner != 64 * ssm_heads && ssm_inner != ssm_heads * (ssm_inner / ssm_heads.max(1))
-    {
-        // Allow tiny fixtures whose v head dim is not 64, but require inner divisible by heads.
+    if ssm_state != 128 {
+        return Err(error_map(format!(
+            "nemochonk ssm.state_size must be 128, got {ssm_state}"
+        )));
     }
     if ssm_heads == 0 || !ssm_inner.is_multiple_of(ssm_heads.max(1)) {
         return Err(error_map("invalid nemochonk SSM geometry"));
+    }
+    let n_expert = g.metadata_u64(&key("expert_count")).unwrap_or(0) as usize;
+    if n_expert > 512 {
+        return Err(error_map(format!(
+            "nemochonk expert_count {n_expert} exceeds the 512-expert router limit"
+        )));
     }
     let bias = g.metadata_str(&key("router_bias_space")).unwrap_or("score");
     if bias != "score" && bias != "logit" {
@@ -517,7 +522,7 @@ pub fn parse_config(g: &GgufFile, n_layer: usize, n_embd: usize) -> Result<NemoC
         n_head_kv,
         n_ff,
         n_ff_exp,
-        n_expert: g.metadata_u64(&key("expert_count")).unwrap_or(0) as usize,
+        n_expert,
         n_expert_used: g.metadata_u64(&key("expert_used_count")).unwrap_or(1) as usize,
         expert_scale: g.metadata_f32(&key("expert_weights_scale")).unwrap_or(1.0),
         expert_norm: g.metadata_bool(&key("expert_weights_norm")).unwrap_or(true),
@@ -792,6 +797,34 @@ pub(crate) fn forward_token_ex(
         backend.fill_streams(dev.streams.as_ref(), dev.scratch.x.as_ref(), n_embd, cfg.hc)?;
     }
 
+    run_layers(
+        backend,
+        lm_head,
+        lm_head_h,
+        weights,
+        bound,
+        cache,
+        n_embd,
+        n_vocab,
+        read_logits,
+        pos,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_layers(
+    backend: &dyn ComputeBackend,
+    lm_head: &Weight,
+    lm_head_h: WeightHandle,
+    weights: &NemoChonkWeights,
+    bound: &NemoBound,
+    cache: &mut NemoCache,
+    n_embd: usize,
+    n_vocab: usize,
+    read_logits: bool,
+    pos: usize,
+) -> Result<Vec<f32>> {
+    let cfg = &weights.cfg;
     for (il, layer) in weights.layers.iter().enumerate() {
         let b = &bound.layers[il];
         {
@@ -911,6 +944,68 @@ pub(crate) fn forward_token_ex(
     Ok(logits.into_iter().take(n_vocab.max(1)).collect())
 }
 
+/// Embed the whole prompt in one dispatch, then run the recurrent graph.
+/// GDP state still advances one token at a time, but the host does not embed
+/// or read activations between prompt tokens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill(
+    backend: &dyn ComputeBackend,
+    embed: &Weight,
+    embed_h: WeightHandle,
+    lm_head: &Weight,
+    lm_head_h: WeightHandle,
+    weights: &NemoChonkWeights,
+    bound: &NemoBound,
+    cache: &mut NemoCache,
+    tokens: &[u32],
+    n_embd: usize,
+    n_vocab: usize,
+) -> Result<Vec<f32>> {
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    cache.ensure_device(backend, weights, n_embd, n_vocab.max(lm_head.rows))?;
+    let ids = backend.alloc_f32(tokens.len())?;
+    let id_f: Vec<f32> = tokens.iter().map(|&t| t as f32).collect();
+    ids.write_f32(&id_f)?;
+    let rows = backend.alloc_f32(tokens.len() * n_embd)?;
+    backend.embed_rows(
+        if embed.kind == MatvecKind::Bf16 {
+            MatvecKind::F32
+        } else {
+            embed.kind
+        },
+        embed_h,
+        ids.as_ref(),
+        rows.as_ref(),
+        tokens.len(),
+        n_embd,
+        n_vocab,
+    )?;
+    let mut logits = Vec::new();
+    for i in 0..tokens.len() {
+        if cache.len >= cache.max_seq {
+            return Err(HalError::Shape("context overflow".into()));
+        }
+        let pos = cache.len;
+        {
+            let dev = cache.dev.as_ref().unwrap();
+            backend.copy_slice(rows.as_ref(), i * n_embd, dev.scratch.x.as_ref(), 0, n_embd)?;
+            backend.fill_streams(
+                dev.streams.as_ref(),
+                dev.scratch.x.as_ref(),
+                n_embd,
+                weights.cfg.hc,
+            )?;
+        }
+        let last = i + 1 == tokens.len();
+        logits = run_layers(
+            backend, lm_head, lm_head_h, weights, bound, cache, n_embd, n_vocab, last, pos,
+        )?;
+    }
+    Ok(logits)
+}
+
 fn kind_of(w: &Weight) -> MatvecKind {
     if w.kind == MatvecKind::Bf16 {
         MatvecKind::F32
@@ -1010,11 +1105,6 @@ fn gdp_device(
         vn,
     )?;
     backend.l2norm_heads(dev.scratch.q.as_ref(), h, d, GDN_L2_EPS)?;
-    for step in 0..r {
-        // l2norm_heads works on contiguous [heads, dim]; each Householder step is that layout.
-        let tmp_off = step * h * d;
-        let _ = tmp_off;
-    }
     // Normalize each rank slice in place by copying to q-sized scratch, normalizing, copying back.
     for step in 0..r {
         backend.copy_slice(
@@ -1075,15 +1165,13 @@ fn gdp_device(
         dev.scratch.cur.as_ref(),
         dev.scratch.gate.as_ref(),
     )?;
-    for head in 0..h {
-        backend.copy_slice(
-            dev.scratch.gdp_out.as_ref(),
-            head * d,
-            dev.scratch.packed.as_ref(),
-            head * v,
-            v,
-        )?;
-    }
+    backend.pack_heads(
+        dev.scratch.gdp_out.as_ref(),
+        dev.scratch.packed.as_ref(),
+        h,
+        d,
+        v,
+    )?;
     backend.gated_rmsnorm(
         dev.scratch.packed.as_ref(),
         dev.scratch.gate.as_ref(),
@@ -1265,58 +1353,46 @@ fn moe_device(
         cfg.n_expert,
         cfg.n_expert_used,
         cfg.router_bias_on_logits,
+        cfg.expert_norm,
+        cfg.expert_scale,
     )?;
-    // Host reads only the selected expert ids. Activations stay on device.
-    let ids = dev.scratch.ids.as_f32_slice()?;
-    let mut ew = dev.scratch.expert_w.as_f32_slice()?;
-    if cfg.expert_scale != 0.0 && cfg.expert_scale != 1.0 {
-        for ww in &mut ew {
-            *ww *= cfg.expert_scale;
-        }
-        dev.scratch.expert_w.write_f32(&ew)?;
-    }
     let n_expert = cfg.n_expert.max(1);
     let up_rows = w.up_exps.rows / n_expert;
     let up_cols = w.up_exps.cols;
     let down_rows = w.down_exps.rows / n_expert;
     let down_cols = w.down_exps.cols;
-    // Zero the accumulator.
-    backend.copy_slice(
-        dev.scratch.latent.as_ref(),
-        0,
-        dev.scratch.acc.as_ref(),
-        0,
-        0,
-    )?;
-    let zeros = vec![0.0f32; cfg.latent];
-    dev.scratch.acc.write_f32(&zeros)?;
+    backend.fill_zero(dev.scratch.acc.as_ref(), cfg.latent)?;
     for slot in 0..cfg.n_expert_used {
-        let e = ids[slot] as usize;
-        backend.matvec_at(
+        backend.matvec_id(
             kind_of(&w.up_exps),
             b.up_exps.h(),
-            e * b.up_stride,
+            dev.scratch.ids.as_ref(),
+            slot,
+            b.up_stride,
             dev.scratch.latent.as_ref(),
             dev.scratch.expert_up.as_ref(),
             up_rows,
             up_cols,
         )?;
         backend.relu_sqr_clamp(dev.scratch.expert_up.as_ref(), up_rows, RELU_CLAMP)?;
-        backend.matvec_at(
+        backend.matvec_id(
             kind_of(&w.down_exps),
             b.down_exps.h(),
-            e * b.down_stride,
+            dev.scratch.ids.as_ref(),
+            slot,
+            b.down_stride,
             dev.scratch.expert_up.as_ref(),
             dev.scratch.expert_down.as_ref(),
             down_rows,
             down_cols,
         )?;
-        backend.add_scaled(
+        backend.add_scaled_slot(
             dev.scratch.acc.as_ref(),
             dev.scratch.expert_down.as_ref(),
+            dev.scratch.expert_w.as_ref(),
+            slot,
             dev.scratch.acc.as_ref(),
             cfg.latent,
-            ew[slot],
         )?;
     }
     backend.rmsnorm_buf(

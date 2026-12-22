@@ -57,13 +57,9 @@ pub fn generate(
     let mut rt = Runtime::new(backend, model, max_seq)?;
     let prompt_tokens = tokens.len();
     let t0 = Instant::now();
-    let mut logits = Vec::new();
-    for (i, &tok) in tokens.iter().enumerate() {
-        // Prefill keeps every prompt token on the device and reads logits only
-        // after the last prompt token. GDP state stays recurrent on the GPU.
-        let last = i + 1 == tokens.len();
-        logits = rt.forward_token_ex(tok, last)?;
-    }
+    // One device sequence for the prompt. GDP recurrence keeps token order,
+    // and logits are read only after the last prompt token.
+    let mut logits = rt.prefill(&tokens)?;
     let prefill_s = t0.elapsed().as_secs_f64().max(1e-9);
     let mut sampler = Sampler::new(req.sample.clone());
     let t1 = Instant::now();

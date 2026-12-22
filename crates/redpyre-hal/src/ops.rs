@@ -479,10 +479,97 @@ pub trait ComputeBackend: Send + Sync {
         n_expert: usize,
         n_used: usize,
         bias_on_logits: bool,
+        normalize: bool,
+        scale: f32,
     ) -> Result<()> {
-        let _ = (logits, bias, ids, weights, n_expert, n_used, bias_on_logits);
+        let _ = (
+            logits,
+            bias,
+            ids,
+            weights,
+            n_expert,
+            n_used,
+            bias_on_logits,
+            normalize,
+            scale,
+        );
         Err(crate::error::HalError::Message(
             "moe_route is not implemented for this backend".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_id(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        ids: &dyn Buffer,
+        slot: usize,
+        stride: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let _ = (kind, weights, ids, slot, stride, x, y, rows, cols);
+        Err(crate::error::HalError::Message(
+            "matvec_id is not implemented for this backend".into(),
+        ))
+    }
+
+    fn add_scaled_slot(
+        &self,
+        a: &dyn Buffer,
+        b: &dyn Buffer,
+        weights: &dyn Buffer,
+        slot: usize,
+        out: &dyn Buffer,
+        n: usize,
+    ) -> Result<()> {
+        let _ = (a, b, weights, slot, out, n);
+        Err(crate::error::HalError::Message(
+            "add_scaled_slot is not implemented for this backend".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn embed_rows(
+        &self,
+        kind: MatvecKind,
+        table: WeightHandle,
+        tokens: &dyn Buffer,
+        out: &dyn Buffer,
+        n_tokens: usize,
+        dim: usize,
+        vocab: usize,
+    ) -> Result<()> {
+        let ids = tokens.as_f32_slice()?;
+        for (t, id) in ids.iter().copied().enumerate().take(n_tokens) {
+            let row = self.alloc_f32(dim)?;
+            self.embed(kind, table, id as u32, row.as_ref(), dim, vocab)?;
+            self.copy_slice(row.as_ref(), 0, out, t * dim, dim)?;
+        }
+        Ok(())
+    }
+
+    fn pack_heads(
+        &self,
+        src: &dyn Buffer,
+        dst: &dyn Buffer,
+        heads: usize,
+        src_dim: usize,
+        dst_dim: usize,
+    ) -> Result<()> {
+        let _ = (src, dst, heads, src_dim, dst_dim);
+        Err(crate::error::HalError::Message(
+            "pack_heads is not implemented for this backend".into(),
+        ))
+    }
+
+    fn fill_zero(&self, x: &dyn Buffer, n: usize) -> Result<()> {
+        let _ = (x, n);
+        Err(crate::error::HalError::Message(
+            "fill_zero is not implemented for this backend".into(),
         ))
     }
 

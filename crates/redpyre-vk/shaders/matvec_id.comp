@@ -1,0 +1,126 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(set = 0, binding = 3) readonly buffer IBuf { float ids[]; };
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint stride;
+    uint slot;
+    uint kind;
+} pc;
+
+shared float partial[32];
+const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+
+uint load_u8(uint byte_off) {
+    uint word = w[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+uint load_u16(uint byte_off) {
+    return load_u8(byte_off) | (load_u8(byte_off + 1u) << 8u);
+}
+float f16_at(uint byte_off) { return unpackHalf2x16(load_u16(byte_off)).x; }
+float e8m0_half(uint e) {
+    uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
+    return uintBitsToFloat(bits);
+}
+int load_i8(uint byte_off) {
+    uint v = load_u8(byte_off);
+    return v >= 128u ? int(v) - 256 : int(v);
+}
+void scale_min(uint scales_off, uint j, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = load_u8(scales_off + j) & 63u;
+        mn = load_u8(scales_off + j + 4u) & 63u;
+    } else {
+        uint qjm4 = load_u8(scales_off + j - 4u);
+        uint qj = load_u8(scales_off + j);
+        uint qjp4 = load_u8(scales_off + j + 4u);
+        sc = (qjp4 & 0x0Fu) | ((qjm4 >> 6u) << 4u);
+        mn = (qjp4 >> 4u) | ((qj >> 6u) << 4u);
+    }
+}
+
+float weight_at(uint row_off, uint i) {
+    if (pc.kind == 0u) return uintBitsToFloat(w[(row_off >> 2u) + i]);
+    if (pc.kind == 1u) return f16_at(row_off + i * 2u);
+    if (pc.kind == 2u) return uintBitsToFloat(load_u16(row_off + i * 2u) << 16u);
+    if (pc.kind == 3u) {
+        uint base = row_off + (i / 32u) * 34u;
+        return f16_at(base) * float(load_i8(base + 2u + (i % 32u)));
+    }
+    if (pc.kind == 7u) {
+        uint base = row_off + (i / 32u) * 17u;
+        uint within = i % 32u;
+        uint byte = load_u8(base + 1u + (within % 16u));
+        uint nib = within < 16u ? (byte & 15u) : (byte >> 4u);
+        return e8m0_half(load_u8(base)) * float(kvalues[nib]);
+    }
+    if (pc.kind == 4u || pc.kind == 5u) {
+        uint block_bytes = pc.kind == 4u ? 144u : 176u;
+        uint base = row_off + (i / 256u) * block_bytes;
+        float d = f16_at(base);
+        float dmin = f16_at(base + 2u);
+        uint within = i % 256u;
+        uint group = within / 64u;
+        uint lane = within % 64u;
+        uint is = group * 2u + (lane >= 32u ? 1u : 0u);
+        uint sc; uint mn;
+        scale_min(base + 4u, is, sc, mn);
+        uint qs_off = pc.kind == 4u ? base + 16u : base + 48u;
+        uint qbyte = load_u8(qs_off + group * 32u + (lane % 32u));
+        uint q = lane < 32u ? (qbyte & 15u) : (qbyte >> 4u);
+        if (pc.kind == 5u) {
+            uint hbyte = load_u8(base + 16u + (lane % 32u));
+            uint bit = lane < 32u ? (1u << (group * 2u)) : (2u << (group * 2u));
+            if ((hbyte & bit) != 0u) q += 16u;
+        }
+        return d * float(sc) * float(q) - dmin * float(mn);
+    }
+    uint base = row_off + (i / 256u) * 210u;
+    uint within = i % 256u;
+    uint part = within / 128u;
+    uint rest = within % 128u;
+    uint group = rest / 32u;
+    uint l = rest % 32u;
+    uint ql_byte = load_u8(base + part * 64u + (group % 2u) * 32u + l);
+    uint qh_byte = load_u8(base + 128u + part * 32u + l);
+    uint nibble = group < 2u ? (ql_byte & 15u) : (ql_byte >> 4u);
+    int q = int(nibble | (((qh_byte >> (group * 2u)) & 3u) << 4u)) - 32;
+    int sc = load_i8(base + 192u + part * 8u + (l / 16u) + group * 2u);
+    return f16_at(base + 208u) * float(sc) * float(q);
+}
+
+uint row_bytes() {
+    if (pc.kind == 0u) return pc.cols * 4u;
+    if (pc.kind == 1u || pc.kind == 2u) return pc.cols * 2u;
+    if (pc.kind == 3u) return (pc.cols / 32u) * 34u;
+    if (pc.kind == 4u) return (pc.cols / 256u) * 144u;
+    if (pc.kind == 5u) return (pc.cols / 256u) * 176u;
+    if (pc.kind == 6u) return (pc.cols / 256u) * 210u;
+    return (pc.cols / 32u) * 17u;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint expert = uint(ids[pc.slot]);
+    uint row_off = expert * pc.stride + row * row_bytes();
+    uint tid = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    for (uint c = tid; c < pc.cols; c += 32u) {
+        acc += weight_at(row_off, c) * x[c];
+    }
+    partial[tid] = acc;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) partial[tid] += partial[tid + s];
+        barrier();
+    }
+    if (tid == 0u) y[row] = partial[0];
+}

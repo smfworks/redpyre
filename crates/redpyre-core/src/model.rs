@@ -595,6 +595,46 @@ impl Runtime {
         self.forward_token_ex(token, true)
     }
 
+    /// Prefill a prompt as one device sequence. GDP state stays recurrent, so
+    /// tokens are still ordered, but logits are read only after the last token.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if self.model.config.kind == ArchKind::NemoChonk {
+            let weights = self
+                .model
+                .nemochonk
+                .as_ref()
+                .ok_or_else(|| error_map("nemochonk weights missing"))?;
+            let bound = self
+                .nemo_bound
+                .as_ref()
+                .ok_or_else(|| error_map("nemochonk weights not bound"))?;
+            let cache = self
+                .nemo_cache
+                .as_mut()
+                .ok_or_else(|| error_map("nemochonk cache missing"))?;
+            let logits = crate::nemochonk::prefill(
+                self.backend.as_ref(),
+                &self.model.embed,
+                self.bound.embed.h(),
+                &self.model.lm_head,
+                self.bound.lm_head.h(),
+                weights,
+                bound,
+                cache,
+                tokens,
+                self.model.config.n_embd,
+                self.model.config.n_vocab,
+            )?;
+            self.kv.len = cache.len;
+            return Ok(logits);
+        }
+        let mut logits = Vec::new();
+        for &tok in tokens {
+            logits = self.forward_token(tok)?;
+        }
+        Ok(logits)
+    }
+
     pub fn forward_token_ex(&mut self, token: u32, read_logits: bool) -> Result<Vec<f32>> {
         if self.model.config.kind == ArchKind::NemoChonk {
             let weights = self

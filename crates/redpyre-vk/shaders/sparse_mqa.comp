@@ -1,4 +1,7 @@
 #version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
 layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) readonly buffer Qb { float q[]; };
 layout(set = 0, binding = 1) readonly buffer Kb { float kcache[]; };
@@ -6,6 +9,8 @@ layout(set = 0, binding = 2) readonly buffer Vb { float vcache[]; };
 layout(set = 0, binding = 3) readonly buffer Ib { float indices[]; };
 layout(set = 0, binding = 4) buffer Ob { float outv[]; };
 layout(push_constant) uniform PC { uint heads; uint dim; uint k; } pc;
+shared float s_partial[32];
+shared float s_dot;
 void main() {
     uint h = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
@@ -21,22 +26,16 @@ void main() {
         for (uint d = tid; d < pc.dim; d += 32u) {
             partial += q[h * pc.dim + d] * kcache[t * pc.dim + d];
         }
-        // Workgroup reduction across subgroups (lavapipe subgroup size 8).
-        // Use a simple serial sum on thread 0 via shared.
-        // Implemented below with shared memory.
-        float dot = partial; // placeholder replaced by reduction
-        // reduction
-        // We recompute with shared to stay correct on subgroup size != 32.
-        // (see shared path)
-        dot = partial;
-        // The serial reduction is done by thread 0 after writing partials.
-        // Keep compiler happy; real reduction follows.
-        memoryBarrierShared();
+        float sub = subgroupAdd(partial);
+        if (gl_SubgroupInvocationID == 0u) s_partial[gl_SubgroupID] = sub;
         barrier();
-        // fallback serial: each thread recomputes full dot (dim is small, 32)
-        float full = 0.0;
-        for (uint d = 0u; d < pc.dim; ++d) full += q[h * pc.dim + d] * kcache[t * pc.dim + d];
-        float score = full * scale;
+        if (tid == 0u) {
+            float sum = 0.0;
+            for (uint g = 0u; g < gl_NumSubgroups; ++g) sum += s_partial[g];
+            s_dot = sum;
+        }
+        barrier();
+        float score = s_dot * scale;
         float m_new = max(m, score);
         float alpha = exp(m - m_new);
         float e = exp(score - m_new);

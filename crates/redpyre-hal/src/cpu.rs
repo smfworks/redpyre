@@ -398,9 +398,24 @@ impl ComputeBackend for CpuBackend {
             return Err(HalError::Shape(format!("token {token} >= vocab {vocab}")));
         }
         let table = self.weight(table)?;
-        let w = dequantize_tensor(kind_to_dtype(kind), &table, vocab * dim)?;
-        let start = token as usize * dim;
-        write(out, &w[start..start + dim])
+        let dtype = kind_to_dtype(kind);
+        let elem0 = token as usize * dim;
+        let bs = dtype.block_size();
+        let block0 = elem0 / bs * bs;
+        let block1 = (elem0 + dim).div_ceil(bs) * bs;
+        let byte0 = dtype
+            .nbytes(block0)
+            .map_err(|e| HalError::Message(e.to_string()))?;
+        let byte1 = dtype
+            .nbytes(block1)
+            .map_err(|e| HalError::Message(e.to_string()))?;
+        if byte1 > table.len() {
+            return Err(HalError::Shape("embed row exceeds table".into()));
+        }
+        let decoded = dequantize_tensor(dtype, &table[byte0..byte1], block1 - block0)
+            .map_err(|e| HalError::Message(e.to_string()))?;
+        let local = elem0 - block0;
+        write(out, &decoded[local..local + dim])
     }
 
     fn silu(&self, x: &dyn Buffer, n: usize) -> Result<()> {
@@ -867,6 +882,8 @@ impl ComputeBackend for CpuBackend {
         n_expert: usize,
         n_used: usize,
         bias_on_logits: bool,
+        normalize: bool,
+        scale: f32,
     ) -> Result<()> {
         let lg = read(logits)?;
         let b = read(bias)?;
@@ -896,12 +913,77 @@ impl ComputeBackend for CpuBackend {
             wv[i] = probs[order[i]];
             sum += wv[i];
         }
-        let sum = sum.max(6.103_515_6e-5);
-        for w in &mut wv {
-            *w /= sum;
+        if normalize {
+            let sum = sum.max(6.103_515_6e-5);
+            for w in &mut wv {
+                *w /= sum;
+            }
+        }
+        if scale != 0.0 && scale != 1.0 {
+            for w in &mut wv {
+                *w *= scale;
+            }
         }
         write(ids, &idv)?;
         write(weights, &wv)
+    }
+
+    fn matvec_id(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        ids: &dyn Buffer,
+        slot: usize,
+        stride: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let idv = read(ids)?;
+        let expert = idv[slot] as usize;
+        self.matvec_at(kind, weights, expert * stride, x, y, rows, cols)
+    }
+
+    fn add_scaled_slot(
+        &self,
+        a: &dyn Buffer,
+        b: &dyn Buffer,
+        weights: &dyn Buffer,
+        slot: usize,
+        out: &dyn Buffer,
+        n: usize,
+    ) -> Result<()> {
+        let wv = read(weights)?;
+        self.add_scaled(a, b, out, n, wv[slot])
+    }
+
+    fn pack_heads(
+        &self,
+        src: &dyn Buffer,
+        dst: &dyn Buffer,
+        heads: usize,
+        src_dim: usize,
+        dst_dim: usize,
+    ) -> Result<()> {
+        let s = read(src)?;
+        let mut d = read(dst)?;
+        if d.len() < heads * dst_dim {
+            return Err(HalError::Shape("pack_heads destination too small".into()));
+        }
+        for h in 0..heads {
+            d[h * dst_dim..(h + 1) * dst_dim]
+                .copy_from_slice(&s[h * src_dim..h * src_dim + dst_dim]);
+        }
+        write(dst, &d)
+    }
+
+    fn fill_zero(&self, x: &dyn Buffer, n: usize) -> Result<()> {
+        let mut v = read(x)?;
+        for slot in v.iter_mut().take(n) {
+            *slot = 0.0;
+        }
+        write(x, &v)
     }
 
     fn fill_streams(
