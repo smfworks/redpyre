@@ -7,11 +7,13 @@ layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
 layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(set = 0, binding = 3) readonly buffer CBuf { float count[]; };
 layout(push_constant) uniform PC {
     uint n_tokens;
     uint rows;
     uint cols;
     uint w_off;
+    uint use_count;
 } pc;
 
 const uint TILE = 8u;
@@ -39,6 +41,11 @@ uint load_u32(uint byte_off) {
     return (lo >> shift) | (hi << (32u - shift));
 }
 
+uint live_tokens() {
+    if (pc.use_count == 0u) return pc.n_tokens;
+    return min(pc.n_tokens, uint(count[0]));
+}
+
 void main() {
     uint row = gl_WorkGroupID.x;
     uint tok0 = gl_WorkGroupID.y * TILE;
@@ -62,7 +69,7 @@ void main() {
         uint x0 = b * 32u;
         for (uint t = 0u; t < TILE; ++t) {
             uint tok = tok0 + t;
-            if (tok < pc.n_tokens) {
+            if (tok < live_tokens()) {
                 uint xo = tok * pc.cols + x0;
                 for (uint j = 0u; j < 32u; ++j) acc[t] += wv[j] * x[xo + j];
             }
@@ -76,7 +83,7 @@ void main() {
     if (tid == 0u) {
         for (uint t = 0u; t < TILE; ++t) {
             uint tok = tok0 + t;
-            if (tok < pc.n_tokens) {
+            if (tok < live_tokens()) {
                 float sum = 0.0;
                 for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[t * 32u + s];
                 y[tok * pc.rows + row] = sum;

@@ -4,13 +4,18 @@ layout(set = 0, binding = 0) buffer Db { float dst[]; };
 layout(set = 0, binding = 1) readonly buffer Sb { float src[]; };
 layout(set = 0, binding = 2) readonly buffer Ib { float idx[]; };
 layout(set = 0, binding = 3) readonly buffer Wb { float scale[]; };
-layout(push_constant) uniform PC { uint n; uint dim; } pc;
+layout(set = 0, binding = 4) readonly buffer Cb { float count[]; };
+layout(push_constant) uniform PC { uint n; uint dim; uint dst_rows; } pc;
 void main() {
     uint i = gl_GlobalInvocationID.x;
-    uint total = pc.n * pc.dim;
+    uint total = pc.dst_rows * pc.dim;
     if (i >= total) return;
     uint row = i / pc.dim;
     uint d = i % pc.dim;
-    uint dst_row = uint(idx[row]);
-    dst[dst_row * pc.dim + d] += scale[row] * src[i];
+    float acc = dst[i];
+    uint live = min(pc.n, uint(count[0]));
+    for (uint s = 0u; s < live; ++s) {
+        if (uint(idx[s]) == row) acc += scale[s] * src[s * pc.dim + d];
+    }
+    dst[i] = acc;
 }

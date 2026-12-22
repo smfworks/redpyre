@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk::Handle;
@@ -63,6 +63,10 @@ const SHADER_GEMM_MXFP4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_
 const SHADER_GATHER_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gather_rows.spv"));
 const SHADER_SCATTER_ADD_ROWS: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/scatter_add_rows.spv"));
+const SHADER_MOE_ROUTE_SERIAL: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/moe_route_serial.spv"));
+const SHADER_MOE_PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_pack.spv"));
+const SHADER_ADD_SLOTS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_scaled_slots.spv"));
 
 fn as_u32(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| HalError::Shape(format!("{what} {v} exceeds u32")))
@@ -81,6 +85,10 @@ struct AllocState {
     device: Device,
     command_pool: vk::CommandPool,
     descriptor_pool: vk::DescriptorPool,
+    pool_max_sets: u32,
+    pool_descriptors: u32,
+    sets_allocated: AtomicU32,
+    descriptors_allocated: AtomicU32,
     live: AtomicUsize,
     cookies: Mutex<HashMap<usize, vk::Buffer>>,
     queue: vk::Queue,
@@ -89,14 +97,6 @@ struct AllocState {
 }
 
 impl AllocState {
-    fn note_host_sync(&self) {
-        if let Ok(rec) = self.record.lock() {
-            if rec.recording {
-                self.host_syncs.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
     fn flush(&self) -> Result<()> {
         let mut rec = self
             .record
@@ -105,6 +105,8 @@ impl AllocState {
         if !rec.recording {
             return Ok(());
         }
+        // Every submit-and-wait is a host sync, including buffer-drop flushes.
+        self.host_syncs.fetch_add(1, Ordering::SeqCst);
         let result = unsafe { self.flush_recorded(&mut rec) };
         if result.is_ok() {
             let recycled = std::mem::take(&mut rec.pending_sets);
@@ -121,7 +123,9 @@ impl AllocState {
     }
 
     fn invalidate_sets(&self) {
-        let _ = self.flush();
+        if self.flush().is_err() {
+            return;
+        }
         if let Ok(mut rec) = self.record.lock() {
             rec.free_sets.clear();
             rec.pending_sets.clear();
@@ -131,6 +135,8 @@ impl AllocState {
                     vk::DescriptorPoolResetFlags::empty(),
                 );
             }
+            self.sets_allocated.store(0, Ordering::SeqCst);
+            self.descriptors_allocated.store(0, Ordering::SeqCst);
         }
     }
 
@@ -210,7 +216,6 @@ impl Buffer for VkBuf {
     }
 
     fn as_f32_slice(&self) -> Result<Vec<f32>> {
-        self.state.note_host_sync();
         self.state.flush()?;
         let mut out = vec![0.0f32; self.n_f32];
         unsafe {
@@ -220,7 +225,6 @@ impl Buffer for VkBuf {
     }
 
     fn write_f32(&self, data: &[f32]) -> Result<()> {
-        self.state.note_host_sync();
         self.state.flush()?;
         if data.len() != self.n_f32 {
             return Err(HalError::Shape(format!(
@@ -288,6 +292,9 @@ struct Pipelines {
     gemm_mxfp4: Pipe,
     gather_rows: Pipe,
     scatter_add_rows: Pipe,
+    moe_route_serial: Pipe,
+    moe_pack: Pipe,
+    add_slots: Pipe,
 }
 
 struct Pipe {
@@ -323,6 +330,10 @@ pub struct VulkanBackend {
     #[allow(dead_code)]
     queue_lock: Mutex<()>,
     max_shared_memory: u32,
+    max_workgroup_invocations: u32,
+    gemm_x: Mutex<Option<Box<dyn Buffer>>>,
+    gemm_y: Mutex<Option<Box<dyn Buffer>>>,
+    gemm_count: Mutex<Option<Box<dyn Buffer>>>,
 }
 
 unsafe impl Send for VulkanBackend {}
@@ -479,16 +490,17 @@ impl VulkanBackend {
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: 262144,
+            descriptor_count: 2_097_152,
         }];
         let dp_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(32768)
+            .max_sets(262144)
             .pool_sizes(&pool_sizes);
         let descriptor_pool = device
             .create_descriptor_pool(&dp_info, None)
             .map_err(|e| HalError::Message(format!("descriptor pool: {e}")))?;
 
         let max_shared_memory = props.limits.max_compute_shared_memory_size;
+        let max_workgroup_invocations = props.limits.max_compute_work_group_invocations;
         if max_shared_memory < 1024 {
             return Err(HalError::Message(format!(
                 "device maxComputeSharedMemorySize {max_shared_memory} is below the Vulkan minimum"
@@ -516,13 +528,13 @@ impl VulkanBackend {
             mv_q5k: create_pipe(&device, SHADER_MV_Q5K, 3, 12)?,
             mv_q6k: create_pipe(&device, SHADER_MV_Q6K, 3, 12)?,
             mv_mxfp4: create_pipe(&device, SHADER_MV_MXFP4, 3, 12)?,
-            gemm_f32: create_pipe(&device, SHADER_GEMM_F32_FALLBACK, 3, 12)?,
+            gemm_f32: create_pipe(&device, SHADER_GEMM_F32_FALLBACK, 4, 16)?,
             gemm_coop: false,
             causal_conv: create_pipe(&device, SHADER_CAUSAL_CONV, 4, 8)?,
             causal_shift: create_pipe(&device, SHADER_CAUSAL_SHIFT, 2, 8)?,
             gdp: create_pipe(&device, SHADER_GDP, 7, 16)?,
-            hc_read: create_pipe(&device, SHADER_HC_READ, 3, 8)?,
-            hc_write: create_pipe(&device, SHADER_HC_WRITE, 5, 8)?,
+            hc_read: create_pipe(&device, SHADER_HC_READ, 3, 12)?,
+            hc_write: create_pipe(&device, SHADER_HC_WRITE, 5, 12)?,
             elem: create_pipe(&device, SHADER_ELEM, 1, 12)?,
             softplus: create_pipe(&device, SHADER_SOFTPLUS, 3, 8)?,
             rms_buf: create_pipe(&device, SHADER_RMS_BUF, 3, 12)?,
@@ -533,8 +545,8 @@ impl VulkanBackend {
             topk: create_pipe(&device, SHADER_TOPK, 2, 8)?,
             sparse_mqa: create_pipe(&device, SHADER_SPARSE_MQA, 5, 12)?,
             write_row: create_pipe(&device, SHADER_WRITE_ROW, 2, 8)?,
-            moe_route: create_pipe(&device, SHADER_MOE_ROUTE, 4, 20)?,
-            fill: create_pipe(&device, SHADER_FILL, 2, 8)?,
+            moe_route: create_pipe(&device, SHADER_MOE_ROUTE, 4, 24)?,
+            fill: create_pipe(&device, SHADER_FILL, 2, 12)?,
             copy_slice: create_pipe(&device, SHADER_COPY_SLICE, 2, 12)?,
             add_buf: create_pipe(&device, SHADER_ADD_BUF, 3, 8)?,
             fill_iota: create_pipe(&device, SHADER_FILL_IOTA, 1, 4)?,
@@ -547,17 +559,20 @@ impl VulkanBackend {
             matvec_id: create_pipe(&device, SHADER_MATVEC_ID, 4, 32)?,
             pack_heads: create_pipe(&device, SHADER_PACK_HEADS, 2, 12)?,
             embed_rows: create_pipe(&device, SHADER_EMBED_ROWS, 3, 16)?,
-            gemm_q8: create_pipe(&device, SHADER_GEMM_Q8, 3, 16)?,
-            gemm_mxfp4: create_pipe(&device, SHADER_GEMM_MXFP4, 3, 16)?,
-            gather_rows: create_pipe(&device, SHADER_GATHER_ROWS, 3, 8)?,
-            scatter_add_rows: create_pipe(&device, SHADER_SCATTER_ADD_ROWS, 4, 8)?,
+            gemm_q8: create_pipe(&device, SHADER_GEMM_Q8, 4, 20)?,
+            gemm_mxfp4: create_pipe(&device, SHADER_GEMM_MXFP4, 4, 20)?,
+            gather_rows: create_pipe(&device, SHADER_GATHER_ROWS, 4, 8)?,
+            scatter_add_rows: create_pipe(&device, SHADER_SCATTER_ADD_ROWS, 5, 12)?,
+            moe_route_serial: create_pipe(&device, SHADER_MOE_ROUTE_SERIAL, 4, 24)?,
+            moe_pack: create_pipe(&device, SHADER_MOE_PACK, 5, 12)?,
+            add_slots: create_pipe(&device, SHADER_ADD_SLOTS, 3, 8)?,
         };
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
         instance.get_physical_device_properties2(chosen, &mut props2);
 
         let pipelines = if has_coop && subgroup.subgroup_size == 32 {
-            match create_pipe(&device, SHADER_GEMM_F32, 3, 12) {
+            match create_pipe(&device, SHADER_GEMM_F32, 4, 16) {
                 Ok(coop) => {
                     destroy_pipe(&device, &pipelines.gemm_f32);
                     Pipelines {
@@ -600,6 +615,10 @@ impl VulkanBackend {
             device: device.clone(),
             command_pool,
             descriptor_pool,
+            pool_max_sets: 262144,
+            pool_descriptors: 2_097_152,
+            sets_allocated: AtomicU32::new(0),
+            descriptors_allocated: AtomicU32::new(0),
             live: AtomicUsize::new(0),
             cookies: Mutex::new(HashMap::new()),
             queue,
@@ -626,6 +645,10 @@ impl VulkanBackend {
             alloc,
             queue_lock: Mutex::new(()),
             max_shared_memory,
+            max_workgroup_invocations,
+            gemm_x: Mutex::new(None),
+            gemm_y: Mutex::new(None),
+            gemm_count: Mutex::new(None),
         })
     }
 
@@ -753,7 +776,13 @@ impl VulkanBackend {
                 .record
                 .lock()
                 .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
-            if rec.pending_sets.len() >= 32000 {
+            let bindings = buffers.len() as u32;
+            let sets_live = self.alloc.sets_allocated.load(Ordering::SeqCst);
+            let desc_live = self.alloc.descriptors_allocated.load(Ordering::SeqCst);
+            if rec.pending_sets.len() >= 16000
+                || sets_live + 1 >= self.alloc.pool_max_sets
+                || desc_live + bindings >= self.alloc.pool_descriptors
+            {
                 drop(rec);
                 self.alloc.flush()?;
                 rec = self
@@ -782,10 +811,20 @@ impl VulkanBackend {
                     .descriptor_pool(self.descriptor_pool)
                     .set_layouts(&layouts);
                 match self.device.allocate_descriptor_sets(&ds_info) {
-                    Ok(sets) => sets[0],
+                    Ok(sets) => {
+                        self.alloc.sets_allocated.fetch_add(1, Ordering::SeqCst);
+                        self.alloc
+                            .descriptors_allocated
+                            .fetch_add(bindings, Ordering::SeqCst);
+                        sets[0]
+                    }
                     Err(_) => {
                         drop(rec);
                         self.alloc.flush()?;
+                        // Flush recycles sets but does not return them to the pool.
+                        // A long prompt can exhaust descriptors even when the set
+                        // count is under the old cap, so reset the idle pool.
+                        self.alloc.invalidate_sets();
                         rec = self
                             .alloc
                             .record
@@ -806,6 +845,10 @@ impl VulkanBackend {
                             .device
                             .allocate_descriptor_sets(&ds_info)
                             .map_err(|e| HalError::Message(format!("alloc descriptor: {e}")))?;
+                        self.alloc.sets_allocated.fetch_add(1, Ordering::SeqCst);
+                        self.alloc
+                            .descriptors_allocated
+                            .fetch_add(bindings, Ordering::SeqCst);
                         sets[0]
                     }
                 }
@@ -946,6 +989,9 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.gemm_mxfp4);
             destroy_pipe(&self.device, &self.pipelines.gather_rows);
             destroy_pipe(&self.device, &self.pipelines.scatter_add_rows);
+            destroy_pipe(&self.device, &self.pipelines.moe_route_serial);
+            destroy_pipe(&self.device, &self.pipelines.moe_pack);
+            destroy_pipe(&self.device, &self.pipelines.add_slots);
         }
     }
 }
@@ -1411,7 +1457,49 @@ impl ComputeBackend for VulkanBackend {
         rows: usize,
         cols: usize,
     ) -> Result<()> {
-        if n_tokens <= 1 {
+        self.gemm_dispatch(kind, weights, byte_offset, x, y, None, n_tokens, rows, cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_at_count(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        byte_offset: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        count: &dyn Buffer,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        self.gemm_dispatch(
+            kind,
+            weights,
+            byte_offset,
+            x,
+            y,
+            Some(count),
+            n_tokens,
+            rows,
+            cols,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_dispatch(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        byte_offset: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        count: Option<&dyn Buffer>,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        if n_tokens <= 1 && count.is_none() {
             return self.matvec_at(kind, weights, byte_offset, x, y, rows, cols);
         }
         let kind = if kind == MatvecKind::Bf16 {
@@ -1431,9 +1519,16 @@ impl ComputeBackend for VulkanBackend {
                 pc.extend_from_slice(&as_u32(rows, "gemm rows")?.to_le_bytes());
                 pc.extend_from_slice(&as_u32(cols, "gemm cols")?.to_le_bytes());
                 pc.extend_from_slice(&as_u32(byte_offset, "gemm offset")?.to_le_bytes());
+                pc.extend_from_slice(&u32::from(count.is_some()).to_le_bytes());
+                let count_buf = self.gemm_count_buf(count)?;
                 self.dispatch(
                     pipe,
-                    &[self.weight_buf(weights)?, self.lookup(x)?, self.lookup(y)?],
+                    &[
+                        self.weight_buf(weights)?,
+                        self.lookup(x)?,
+                        self.lookup(y)?,
+                        count_buf,
+                    ],
                     &pc,
                     as_u32(rows, "gemm rows")?,
                     as_u32(n_tokens.div_ceil(8), "gemm tiles")?,
@@ -1446,6 +1541,8 @@ impl ComputeBackend for VulkanBackend {
                 pc.extend_from_slice(&as_u32(n_tokens, "gemm n_tokens")?.to_le_bytes());
                 pc.extend_from_slice(&as_u32(rows, "gemm rows")?.to_le_bytes());
                 pc.extend_from_slice(&as_u32(cols, "gemm cols")?.to_le_bytes());
+                pc.extend_from_slice(&u32::from(count.is_some()).to_le_bytes());
+                let count_buf = self.gemm_count_buf(count)?;
                 let gx = if self.pipelines.gemm_coop {
                     rows.div_ceil(16) as u32
                 } else {
@@ -1458,7 +1555,7 @@ impl ComputeBackend for VulkanBackend {
                 };
                 self.dispatch(
                     &self.pipelines.gemm_f32,
-                    &[wb, self.lookup(x)?, self.lookup(y)?],
+                    &[wb, self.lookup(x)?, self.lookup(y)?, count_buf],
                     &pc,
                     gx,
                     gy,
@@ -1466,12 +1563,15 @@ impl ComputeBackend for VulkanBackend {
                 )
             }
             _ => {
+                self.ensure_gemm_scratch(cols, rows)?;
+                let xg = self.gemm_x.lock().unwrap();
+                let yg = self.gemm_y.lock().unwrap();
+                let xs = xg.as_ref().unwrap();
+                let ys = yg.as_ref().unwrap();
                 for t in 0..n_tokens {
-                    let xt = self.alloc_f32(cols)?;
-                    self.copy_slice(x, t * cols, xt.as_ref(), 0, cols)?;
-                    let yt = self.alloc_f32(rows)?;
-                    self.matvec_at(kind, weights, byte_offset, xt.as_ref(), yt.as_ref(), rows, cols)?;
-                    self.copy_slice(yt.as_ref(), 0, y, t * rows, rows)?;
+                    self.copy_slice(x, t * cols, xs.as_ref(), 0, cols)?;
+                    self.matvec_at(kind, weights, byte_offset, xs.as_ref(), ys.as_ref(), rows, cols)?;
+                    self.copy_slice(ys.as_ref(), 0, y, t * rows, rows)?;
                 }
                 Ok(())
             }
@@ -1766,9 +1866,22 @@ impl ComputeBackend for VulkanBackend {
         n_embd: usize,
         hc: usize,
     ) -> Result<()> {
+        self.hc_read_rows(streams, weights, out, n_embd, hc, 1)
+    }
+
+    fn hc_read_rows(
+        &self,
+        streams: &dyn Buffer,
+        weights: &dyn Buffer,
+        out: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+        n_tokens: usize,
+    ) -> Result<()> {
         let mut pc = Vec::new();
         pc.extend_from_slice(&(n_embd as u32).to_le_bytes());
         pc.extend_from_slice(&(hc as u32).to_le_bytes());
+        pc.extend_from_slice(&(n_tokens.max(1) as u32).to_le_bytes());
         self.dispatch(
             &self.pipelines.hc_read,
             &[
@@ -1778,7 +1891,7 @@ impl ComputeBackend for VulkanBackend {
             ],
             &pc,
             n_embd.div_ceil(64) as u32,
-            1,
+            n_tokens.max(1) as u32,
             1,
         )
     }
@@ -1793,10 +1906,26 @@ impl ComputeBackend for VulkanBackend {
         n_embd: usize,
         hc: usize,
     ) -> Result<()> {
-        self.copy_slice(streams, 0, prev, 0, n_embd * hc)?;
+        self.hc_write_rows(streams, mix, write, update, prev, n_embd, hc, 1)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_write_rows(
+        &self,
+        streams: &dyn Buffer,
+        mix: &dyn Buffer,
+        write: &dyn Buffer,
+        update: &dyn Buffer,
+        prev: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+        n_tokens: usize,
+    ) -> Result<()> {
+        self.copy_slice(streams, 0, prev, 0, n_embd * hc * n_tokens.max(1))?;
         let mut pc = Vec::new();
         pc.extend_from_slice(&(n_embd as u32).to_le_bytes());
         pc.extend_from_slice(&(hc as u32).to_le_bytes());
+        pc.extend_from_slice(&(n_tokens.max(1) as u32).to_le_bytes());
         self.dispatch(
             &self.pipelines.hc_write,
             &[
@@ -1809,7 +1938,7 @@ impl ComputeBackend for VulkanBackend {
             &pc,
             n_embd.div_ceil(64) as u32,
             hc as u32,
-            1,
+            n_tokens.max(1) as u32,
         )
     }
 
@@ -2024,8 +2153,14 @@ impl ComputeBackend for VulkanBackend {
         pc.extend_from_slice(&(u32::from(bias_on_logits)).to_le_bytes());
         pc.extend_from_slice(&(u32::from(normalize)).to_le_bytes());
         pc.extend_from_slice(&scale.to_le_bytes());
+        pc.extend_from_slice(&1u32.to_le_bytes());
+        let pipe = if self.max_workgroup_invocations >= 512 {
+            &self.pipelines.moe_route
+        } else {
+            &self.pipelines.moe_route_serial
+        };
         self.dispatch(
-            &self.pipelines.moe_route,
+            pipe,
             &[
                 self.lookup(logits)?,
                 self.lookup(bias)?,
@@ -2035,6 +2170,52 @@ impl ComputeBackend for VulkanBackend {
             &pc,
             1,
             1,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route_rows(
+        &self,
+        logits: &dyn Buffer,
+        bias: &dyn Buffer,
+        ids: &dyn Buffer,
+        weights: &dyn Buffer,
+        n_tokens: usize,
+        n_expert: usize,
+        n_used: usize,
+        bias_on_logits: bool,
+        normalize: bool,
+        scale: f32,
+    ) -> Result<()> {
+        if n_expert > 512 {
+            return Err(HalError::Shape(format!(
+                "moe_route supports at most 512 experts, got {n_expert}"
+            )));
+        }
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n_expert as u32).to_le_bytes());
+        pc.extend_from_slice(&(n_used as u32).to_le_bytes());
+        pc.extend_from_slice(&(u32::from(bias_on_logits)).to_le_bytes());
+        pc.extend_from_slice(&(u32::from(normalize)).to_le_bytes());
+        pc.extend_from_slice(&scale.to_le_bytes());
+        pc.extend_from_slice(&(n_tokens.max(1) as u32).to_le_bytes());
+        let pipe = if self.max_workgroup_invocations >= 512 {
+            &self.pipelines.moe_route
+        } else {
+            &self.pipelines.moe_route_serial
+        };
+        self.dispatch(
+            pipe,
+            &[
+                self.lookup(logits)?,
+                self.lookup(bias)?,
+                self.lookup(ids)?,
+                self.lookup(weights)?,
+            ],
+            &pc,
+            1,
+            n_tokens.max(1) as u32,
             1,
         )
     }
@@ -2198,15 +2379,27 @@ impl ComputeBackend for VulkanBackend {
         n_embd: usize,
         hc: usize,
     ) -> Result<()> {
+        self.fill_streams_rows(streams, x, n_embd, hc, 1)
+    }
+
+    fn fill_streams_rows(
+        &self,
+        streams: &dyn Buffer,
+        x: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+        n_tokens: usize,
+    ) -> Result<()> {
         let mut pc = Vec::new();
         pc.extend_from_slice(&(n_embd as u32).to_le_bytes());
         pc.extend_from_slice(&(hc as u32).to_le_bytes());
+        pc.extend_from_slice(&(n_tokens.max(1) as u32).to_le_bytes());
         self.dispatch(
             &self.pipelines.fill,
             &[self.lookup(streams)?, self.lookup(x)?],
             &pc,
             n_embd.div_ceil(64) as u32,
-            1,
+            n_tokens.max(1) as u32,
             1,
         )
     }
@@ -2254,11 +2447,13 @@ impl ComputeBackend for VulkanBackend {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn gather_rows(
         &self,
         src: &dyn Buffer,
         idx: &dyn Buffer,
         dst: &dyn Buffer,
+        count: &dyn Buffer,
         n: usize,
         dim: usize,
     ) -> Result<()> {
@@ -2268,34 +2463,11 @@ impl ComputeBackend for VulkanBackend {
         let total = n.saturating_mul(dim);
         self.dispatch(
             &self.pipelines.gather_rows,
-            &[self.lookup(src)?, self.lookup(idx)?, self.lookup(dst)?],
-            &pc,
-            total.div_ceil(64) as u32,
-            1,
-            1,
-        )
-    }
-
-    fn scatter_add_rows(
-        &self,
-        dst: &dyn Buffer,
-        src: &dyn Buffer,
-        idx: &dyn Buffer,
-        scale: &dyn Buffer,
-        n: usize,
-        dim: usize,
-    ) -> Result<()> {
-        let mut pc = Vec::new();
-        pc.extend_from_slice(&as_u32(n, "scatter n")?.to_le_bytes());
-        pc.extend_from_slice(&as_u32(dim, "scatter dim")?.to_le_bytes());
-        let total = n.saturating_mul(dim);
-        self.dispatch(
-            &self.pipelines.scatter_add_rows,
             &[
-                self.lookup(dst)?,
                 self.lookup(src)?,
                 self.lookup(idx)?,
-                self.lookup(scale)?,
+                self.lookup(dst)?,
+                self.lookup(count)?,
             ],
             &pc,
             total.div_ceil(64) as u32,
@@ -2303,9 +2475,128 @@ impl ComputeBackend for VulkanBackend {
             1,
         )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scatter_add_rows(
+        &self,
+        dst: &dyn Buffer,
+        src: &dyn Buffer,
+        idx: &dyn Buffer,
+        scale: &dyn Buffer,
+        count: &dyn Buffer,
+        n: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&as_u32(n, "scatter n")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(dim, "scatter dim")?.to_le_bytes());
+        let dst_rows = (dst.len_bytes() / 4 / dim.max(1)).max(1);
+        pc.extend_from_slice(&as_u32(dst_rows, "scatter dst_rows")?.to_le_bytes());
+        let total = dst_rows.saturating_mul(dim);
+        self.dispatch(
+            &self.pipelines.scatter_add_rows,
+            &[
+                self.lookup(dst)?,
+                self.lookup(src)?,
+                self.lookup(idx)?,
+                self.lookup(scale)?,
+                self.lookup(count)?,
+            ],
+            &pc,
+            total.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    fn add_scaled_slots(
+        &self,
+        down: &dyn Buffer,
+        weights: &dyn Buffer,
+        out: &dyn Buffer,
+        n: usize,
+        n_slots: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&as_u32(n, "add slots n")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(n_slots, "add slots")?.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.add_slots,
+            &[self.lookup(down)?, self.lookup(weights)?, self.lookup(out)?],
+            &pc,
+            n.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_pack(
+        &self,
+        ids: &dyn Buffer,
+        weights: &dyn Buffer,
+        tok: &dyn Buffer,
+        scale: &dyn Buffer,
+        count: &dyn Buffer,
+        n_tokens: usize,
+        n_used: usize,
+        expert: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&as_u32(n_tokens, "moe pack tokens")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(n_used, "moe pack used")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(expert, "moe pack expert")?.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.moe_pack,
+            &[
+                self.lookup(ids)?,
+                self.lookup(weights)?,
+                self.lookup(tok)?,
+                self.lookup(scale)?,
+                self.lookup(count)?,
+            ],
+            &pc,
+            1,
+            1,
+            1,
+        )
+    }
 }
 
 impl VulkanBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_count_buf(&self, count: Option<&dyn Buffer>) -> Result<vk::Buffer> {
+        if let Some(count) = count {
+            return self.lookup(count);
+        }
+        let mut slot = self
+            .gemm_count
+            .lock()
+            .map_err(|_| HalError::Message("gemm count mutex poisoned".into()))?;
+        if slot.is_none() {
+            *slot = Some(self.alloc_f32(1)?);
+        }
+        self.lookup(slot.as_ref().unwrap().as_ref())
+    }
+
+    fn ensure_gemm_scratch(&self, cols: usize, rows: usize) -> Result<()> {
+        let mut x = self
+            .gemm_x
+            .lock()
+            .map_err(|_| HalError::Message("gemm scratch mutex poisoned".into()))?;
+        let mut y = self
+            .gemm_y
+            .lock()
+            .map_err(|_| HalError::Message("gemm scratch mutex poisoned".into()))?;
+        if x.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < cols {
+            *x = Some(self.alloc_f32(cols)?);
+        }
+        if y.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < rows {
+            *y = Some(self.alloc_f32(rows)?);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_matvec_id(
         &self,

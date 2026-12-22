@@ -19,8 +19,16 @@ const SHADERS: &[&str] = &[
     "gemm_mxfp4",
     "matvec_id",
     "moe_route",
+    "moe_route_serial",
+    "moe_pack",
+    "add_scaled_slots",
+    "gather_rows",
+    "scatter_add_rows",
     "embed_rows",
     "rmsnorm_buf",
+    "hc_read",
+    "hc_write",
+    "fill_streams",
 ];
 
 fn manifest() -> PathBuf {
@@ -34,7 +42,14 @@ fn every_comp_shader_compiles_to_valid_spirv() {
     for name in SHADERS {
         let src = shader_dir.join(format!("{name}.comp"));
         assert!(src.exists(), "missing {}", src.display());
-        let tmp = std::env::temp_dir().join(format!("redpyre-{name}.spv"));
+        let tmp = std::env::temp_dir().join(format!(
+            "redpyre-{name}-{}-{}.spv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let compiled = compile(&src, &tmp);
         let spv_path = if compiled {
             tmp.clone()

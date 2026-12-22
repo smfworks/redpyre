@@ -12,11 +12,13 @@ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { float w[]; };
 layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
 layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(set = 0, binding = 3) readonly buffer CBuf { float count[]; };
 
 layout(push_constant) uniform PC {
     uint n_tokens;
     uint rows;
     uint cols;
+    uint use_count;
 } pc;
 
 shared float16_t tile_a[16 * 16];
@@ -37,7 +39,8 @@ void main() {
             uint cc = i % 16u;
             uint tok = tile_tok + rr;
             uint col = k0 + cc;
-            float xv = (tok < pc.n_tokens && col < pc.cols) ? x[tok * pc.cols + col] : 0.0;
+            uint live = pc.use_count == 0u ? pc.n_tokens : min(pc.n_tokens, uint(count[0]));
+            float xv = (tok < live && col < pc.cols) ? x[tok * pc.cols + col] : 0.0;
             tile_a[i] = float16_t(xv);
 
             uint row = tile_row + rr;
@@ -59,7 +62,8 @@ void main() {
     for (uint i = tid; i < 256u; i += 32u) {
         uint tok = tile_tok + i / 16u;
         uint row = tile_row + i % 16u;
-        if (tok < pc.n_tokens && row < pc.rows) {
+        uint live = pc.use_count == 0u ? pc.n_tokens : min(pc.n_tokens, uint(count[0]));
+        if (tok < live && row < pc.rows) {
             y[tok * pc.rows + row] = tile_c[i];
         }
     }

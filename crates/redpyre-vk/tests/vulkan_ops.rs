@@ -1265,3 +1265,111 @@ fn buffer_can_outlive_backend_without_use_after_free() {
     assert_eq!(got, vec![1.0, 2.0, 3.0, 4.0]);
     drop(buf);
 }
+
+#[test]
+fn dropping_a_buffer_counts_the_recorded_flush() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let x = vk.alloc_f32(4).unwrap();
+    let y = vk.alloc_f32(4).unwrap();
+    x.write_f32(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    vk.reset_host_sync_count();
+    vk.copy(x.as_ref(), y.as_ref(), 4).unwrap();
+    assert_eq!(vk.host_sync_count(), 0);
+    drop(y);
+    assert!(
+        vk.host_sync_count() >= 1,
+        "dropping a buffer during a recorded batch must count the flush"
+    );
+}
+
+#[test]
+fn long_dispatch_chain_does_not_exhaust_descriptor_pool() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let x = vk.alloc_f32(4).unwrap();
+    let y = vk.alloc_f32(4).unwrap();
+    x.write_f32(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    // More dispatches than the old 32768-set pool, with no host read until the end.
+    for _ in 0..40000 {
+        vk.copy(x.as_ref(), y.as_ref(), 4).unwrap();
+    }
+    let got = y.as_f32_slice().unwrap();
+    assert_eq!(got, vec![1.0, 2.0, 3.0, 4.0]);
+}
+
+#[test]
+fn scatter_add_rows_accumulates_duplicate_destinations() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let src_v = vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let idx_v = vec![0.0f32, 0.0, 1.0];
+    let scale_v = vec![1.0f32, 0.5, 2.0];
+    let count_v = vec![3.0f32];
+    let run = |be: &dyn ComputeBackend| {
+        let dst = be.alloc_f32(4).unwrap();
+        let src = be.alloc_f32(6).unwrap();
+        let idx = be.alloc_f32(3).unwrap();
+        let scale = be.alloc_f32(3).unwrap();
+        let count = be.alloc_f32(1).unwrap();
+        dst.write_f32(&[0.0, 0.0, 0.0, 0.0]).unwrap();
+        src.write_f32(&src_v).unwrap();
+        idx.write_f32(&idx_v).unwrap();
+        scale.write_f32(&scale_v).unwrap();
+        count.write_f32(&count_v).unwrap();
+        be.scatter_add_rows(
+            dst.as_ref(),
+            src.as_ref(),
+            idx.as_ref(),
+            scale.as_ref(),
+            count.as_ref(),
+            3,
+            2,
+        )
+        .unwrap();
+        dst.as_f32_slice().unwrap()
+    };
+    let cpu_out = run(&cpu);
+    let vk_out = run(&vk);
+    assert_vk_matches_cpu(&cpu_out, &vk_out);
+    // row 0 gets src0 + 0.5*src1 = [1,2] + [1.5, 2] = [2.5, 4]
+    assert!((vk_out[0] - 2.5).abs() < 1e-5);
+    assert!((vk_out[1] - 4.0).abs() < 1e-5);
+}
+
+#[test]
+fn moe_route_parallel_matches_cpu_with_ties() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let n = 64usize;
+    let used = 4usize;
+    let mut logits = vec![0.0f32; n];
+    for (i, v) in logits.iter_mut().enumerate() {
+        *v = ((i * 17) % 11) as f32 * 0.1;
+    }
+    logits[3] = 2.0;
+    logits[9] = 2.0;
+    let bias = vec![0.0f32; n];
+    let run = |be: &dyn ComputeBackend| {
+        let lg = be.alloc_f32(n).unwrap();
+        let b = be.alloc_f32(n).unwrap();
+        let ids = be.alloc_f32(used).unwrap();
+        let w = be.alloc_f32(used).unwrap();
+        lg.write_f32(&logits).unwrap();
+        b.write_f32(&bias).unwrap();
+        be.moe_route(lg.as_ref(), b.as_ref(), ids.as_ref(), w.as_ref(), n, used, false, true, 1.5)
+            .unwrap();
+        (ids.as_f32_slice().unwrap(), w.as_f32_slice().unwrap())
+    };
+    let (cid, cw) = run(&cpu);
+    let (vid, vw) = run(&vk);
+    assert_eq!(cid, vid);
+    assert_vk_matches_cpu(&cw, &vw);
+    assert_eq!(vid[0], 3.0, "tie must keep the lower expert index");
+}

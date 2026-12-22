@@ -8,11 +8,13 @@ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { float w[]; };
 layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
 layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(set = 0, binding = 3) readonly buffer CBuf { float count[]; };
 
 layout(push_constant) uniform PC {
     uint n_tokens;
     uint rows;
     uint cols;
+    uint use_count;
 } pc;
 
 shared float partial[32];
@@ -20,7 +22,8 @@ shared float partial[32];
 void main() {
     uint row = gl_WorkGroupID.x;
     uint tok = gl_WorkGroupID.y;
-    if (row >= pc.rows || tok >= pc.n_tokens) {
+    uint live = pc.use_count == 0u ? pc.n_tokens : min(pc.n_tokens, uint(count[0]));
+    if (row >= pc.rows || tok >= live) {
         return;
     }
     uint tid = gl_LocalInvocationID.x;

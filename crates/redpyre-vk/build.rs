@@ -51,6 +51,9 @@ const SHADERS: &[&str] = &[
     "gemm_mxfp4",
     "gather_rows",
     "scatter_add_rows",
+    "moe_route_serial",
+    "moe_pack",
+    "add_scaled_slots",
 ];
 
 fn main() {

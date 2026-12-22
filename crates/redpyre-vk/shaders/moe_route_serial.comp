@@ -1,0 +1,47 @@
+#version 460
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) readonly buffer Lb { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer Bb { float bias[]; };
+layout(set = 0, binding = 2) buffer Ib { float ids[]; };
+layout(set = 0, binding = 3) buffer Wb { float weights[]; };
+layout(push_constant) uniform PC {
+    uint n_expert;
+    uint n_used;
+    uint bias_on_logits;
+    uint normalize;
+    float scale;
+    uint n_tokens;
+} pc;
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= max(pc.n_tokens, 1u)) return;
+    float probs[512];
+    float sel[512];
+    uint n = pc.n_expert;
+    uint logit0 = tok * n;
+    uint out0 = tok * pc.n_used;
+    for (uint i = 0u; i < n; ++i) {
+        probs[i] = 1.0 / (1.0 + exp(-logits[logit0 + i]));
+        sel[i] = (pc.bias_on_logits != 0u ? logits[logit0 + i] : probs[i]) + bias[i];
+    }
+    float sum = 0.0;
+    for (uint slot = 0u; slot < pc.n_used; ++slot) {
+        float best = -3.402823e38;
+        uint best_i = 0u;
+        for (uint i = 0u; i < n; ++i) {
+            bool taken = false;
+            for (uint p = 0u; p < slot; ++p) if (uint(ids[out0 + p]) == i) taken = true;
+            if (!taken && sel[i] > best) { best = sel[i]; best_i = i; }
+        }
+        ids[out0 + slot] = float(best_i);
+        weights[out0 + slot] = probs[best_i];
+        sum += probs[best_i];
+    }
+    if (pc.normalize != 0u) {
+        sum = max(sum, 6.1035156e-5);
+        for (uint slot = 0u; slot < pc.n_used; ++slot) weights[out0 + slot] /= sum;
+    }
+    if (pc.scale != 0.0 && pc.scale != 1.0) {
+        for (uint slot = 0u; slot < pc.n_used; ++slot) weights[out0 + slot] *= pc.scale;
+    }
+}

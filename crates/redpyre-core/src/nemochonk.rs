@@ -173,6 +173,46 @@ struct NemoDevCache {
     gdp: Vec<Option<DevGdp>>,
     mqa: Vec<Option<DevMqa>>,
     scratch: NemoScratch,
+    batch: Option<NemoBatch>,
+}
+
+struct NemoBatch {
+    cap: usize,
+    ids: Box<dyn redpyre_hal::Buffer>,
+    rows: Box<dyn redpyre_hal::Buffer>,
+    streams: Box<dyn redpyre_hal::Buffer>,
+    prev: Box<dyn redpyre_hal::Buffer>,
+    cur: Box<dyn redpyre_hal::Buffer>,
+    shortcut: Box<dyn redpyre_hal::Buffer>,
+    mixed: Box<dyn redpyre_hal::Buffer>,
+    update: Box<dyn redpyre_hal::Buffer>,
+    q: Box<dyn redpyre_hal::Buffer>,
+    k: Box<dyn redpyre_hal::Buffer>,
+    v: Box<dyn redpyre_hal::Buffer>,
+    alpha: Box<dyn redpyre_hal::Buffer>,
+    beta: Box<dyn redpyre_hal::Buffer>,
+    gate: Box<dyn redpyre_hal::Buffer>,
+    gated: Box<dyn redpyre_hal::Buffer>,
+    mqa_q: Box<dyn redpyre_hal::Buffer>,
+    mqa_k: Box<dyn redpyre_hal::Buffer>,
+    mqa_v: Box<dyn redpyre_hal::Buffer>,
+    idx: Box<dyn redpyre_hal::Buffer>,
+    attn: Box<dyn redpyre_hal::Buffer>,
+    route_logits: Box<dyn redpyre_hal::Buffer>,
+    latent: Box<dyn redpyre_hal::Buffer>,
+    routed: Box<dyn redpyre_hal::Buffer>,
+    moe_ids: Box<dyn redpyre_hal::Buffer>,
+    moe_w: Box<dyn redpyre_hal::Buffer>,
+    shared_up: Box<dyn redpyre_hal::Buffer>,
+    shared: Box<dyn redpyre_hal::Buffer>,
+    up: Box<dyn redpyre_hal::Buffer>,
+    dense_up: Box<dyn redpyre_hal::Buffer>,
+    tok: Box<dyn redpyre_hal::Buffer>,
+    scale: Box<dyn redpyre_hal::Buffer>,
+    count: Box<dyn redpyre_hal::Buffer>,
+    gathered: Box<dyn redpyre_hal::Buffer>,
+    expert_up: Box<dyn redpyre_hal::Buffer>,
+    expert_down: Box<dyn redpyre_hal::Buffer>,
 }
 
 struct NemoScratch {
@@ -393,7 +433,92 @@ impl NemoCache {
             gdp,
             mqa,
             scratch,
+            batch: None,
         });
+        Ok(())
+    }
+
+    fn ensure_batch(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        weights: &NemoChonkWeights,
+        n_embd: usize,
+        n: usize,
+    ) -> Result<()> {
+        if self
+            .dev
+            .as_ref()
+            .and_then(|d| d.batch.as_ref())
+            .is_some_and(|b| b.cap >= n)
+        {
+            return Ok(());
+        }
+        let cfg = &weights.cfg;
+        let h = cfg.ssm_heads.max(1);
+        let d = cfg.ssm_state.max(1);
+        let v = cfg.ssm_inner / h;
+        let r = HOUSEHOLDER;
+        let up_rows = weights
+            .layers
+            .iter()
+            .filter_map(|l| l.moe.as_ref().map(|m| m.up_exps.rows / cfg.n_expert.max(1)))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let shared_up = weights
+            .layers
+            .iter()
+            .filter_map(|l| l.moe.as_ref().map(|m| m.up_shexp.rows))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let dense_up = weights
+            .layers
+            .iter()
+            .filter_map(|l| l.dense.as_ref().map(|x| x.up.rows))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let qn = cfg.attn_heads * cfg.attn_dim;
+        let batch = NemoBatch {
+            cap: n,
+            ids: backend.alloc_f32(n)?,
+            rows: backend.alloc_f32(n * n_embd)?,
+            streams: backend.alloc_f32(n * cfg.hc * n_embd)?,
+            prev: backend.alloc_f32(n * cfg.hc * n_embd)?,
+            cur: backend.alloc_f32(n * n_embd)?,
+            shortcut: backend.alloc_f32(n * n_embd)?,
+            mixed: backend.alloc_f32(n * n_embd)?,
+            update: backend.alloc_f32(n * n_embd)?,
+            q: backend.alloc_f32(n * h * d)?,
+            k: backend.alloc_f32(n * r * h * d)?,
+            v: backend.alloc_f32(n * r * h * v)?,
+            alpha: backend.alloc_f32(n * h)?,
+            beta: backend.alloc_f32(n * r * h)?,
+            gate: backend.alloc_f32(n * h * v)?,
+            gated: backend.alloc_f32(n * h * v)?,
+            mqa_q: backend.alloc_f32(n * qn.max(1))?,
+            mqa_k: backend.alloc_f32(n * cfg.attn_dim.max(1))?,
+            mqa_v: backend.alloc_f32(n * cfg.attn_dim.max(1))?,
+            idx: backend.alloc_f32(n * cfg.indexer_dim.max(1))?,
+            attn: backend.alloc_f32(n * qn.max(1))?,
+            route_logits: backend.alloc_f32(n * cfg.n_expert.max(1))?,
+            latent: backend.alloc_f32(n * cfg.latent.max(1))?,
+            routed: backend.alloc_f32(n * cfg.latent.max(1))?,
+            moe_ids: backend.alloc_f32(n * cfg.n_expert_used.max(1))?,
+            moe_w: backend.alloc_f32(n * cfg.n_expert_used.max(1))?,
+            shared_up: backend.alloc_f32(n * shared_up)?,
+            shared: backend.alloc_f32(n * n_embd)?,
+            up: backend.alloc_f32(n * n_embd)?,
+            dense_up: backend.alloc_f32(n * dense_up)?,
+            tok: backend.alloc_f32(n)?,
+            scale: backend.alloc_f32(n)?,
+            count: backend.alloc_f32(1)?,
+            gathered: backend.alloc_f32(n * cfg.latent.max(1))?,
+            expert_up: backend.alloc_f32(n * up_rows)?,
+            expert_down: backend.alloc_f32(n * cfg.latent.max(1))?,
+        };
+        self.dev.as_mut().unwrap().batch = Some(batch);
         Ok(())
     }
 
@@ -971,50 +1096,48 @@ pub(crate) fn prefill(
     }
     cache.ensure_device(backend, weights, n_embd, n_vocab.max(lm_head.rows))?;
     let n = tokens.len();
-    let ids = backend.alloc_f32(n)?;
+    cache.ensure_batch(backend, weights, n_embd, n)?;
     let id_f: Vec<f32> = tokens.iter().map(|&t| t as f32).collect();
-    ids.write_f32(&id_f)?;
-    let rows = backend.alloc_f32(n * n_embd)?;
-    backend.embed_rows(
-        if embed.kind == MatvecKind::Bf16 {
-            MatvecKind::F32
-        } else {
-            embed.kind
-        },
-        embed_h,
-        ids.as_ref(),
-        rows.as_ref(),
-        n,
-        n_embd,
-        n_vocab,
-    )?;
-    let hc = weights.cfg.hc;
-    let streams = backend.alloc_f32(n * hc * n_embd)?;
-    for t in 0..n {
-        let dev = cache.dev.as_ref().unwrap();
-        backend.copy_slice(rows.as_ref(), t * n_embd, dev.scratch.x.as_ref(), 0, n_embd)?;
-        backend.fill_streams(
-            dev.streams.as_ref(),
-            dev.scratch.x.as_ref(),
+    cache
+        .dev
+        .as_ref()
+        .unwrap()
+        .batch
+        .as_ref()
+        .unwrap()
+        .ids
+        .write_f32(&id_f)?;
+    {
+        let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+        backend.embed_rows(
+            if embed.kind == MatvecKind::Bf16 {
+                MatvecKind::F32
+            } else {
+                embed.kind
+            },
+            embed_h,
+            batch.ids.as_ref(),
+            batch.rows.as_ref(),
+            n,
             n_embd,
-            hc,
+            n_vocab,
         )?;
-        backend.copy_slice(
-            dev.streams.as_ref(),
-            0,
-            streams.as_ref(),
-            t * hc * n_embd,
-            hc * n_embd,
+        backend.fill_streams_rows(
+            batch.streams.as_ref(),
+            batch.rows.as_ref(),
+            n_embd,
+            weights.cfg.hc,
+            n,
         )?;
     }
+    let hc = weights.cfg.hc;
     let start = cache.len;
-    run_layers_batch(
-        backend, weights, bound, cache, streams.as_ref(), n, n_embd, start,
-    )?;
+    run_layers_batch(backend, weights, bound, cache, n, n_embd, start)?;
     cache.len = start + n;
     let dev = cache.dev.as_ref().unwrap();
+    let streams = dev.batch.as_ref().unwrap().streams.as_ref();
     backend.copy_slice(
-        streams.as_ref(),
+        streams,
         (n - 1) * hc * n_embd,
         dev.streams.as_ref(),
         0,
@@ -1062,209 +1185,110 @@ fn run_layers_batch(
     weights: &NemoChonkWeights,
     bound: &NemoBound,
     cache: &mut NemoCache,
-    streams: &dyn redpyre_hal::Buffer,
     n: usize,
     n_embd: usize,
     start: usize,
 ) -> Result<()> {
     let cfg = &weights.cfg;
     let hc = cfg.hc;
-    let cur = backend.alloc_f32(n * n_embd)?;
-    let shortcut = backend.alloc_f32(n * n_embd)?;
-    let mixed = backend.alloc_f32(n * n_embd)?;
-    let update = backend.alloc_f32(n * n_embd)?;
     for (il, layer) in weights.layers.iter().enumerate() {
         let b = &bound.layers[il];
-        for t in 0..n {
-            let dev = cache.dev.as_ref().unwrap();
-            backend.copy_slice(
-                streams,
-                t * hc * n_embd,
-                dev.streams.as_ref(),
-                0,
-                hc * n_embd,
-            )?;
-            backend.hc_read(
-                dev.streams.as_ref(),
+        {
+            let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+            backend.hc_read_rows(
+                batch.streams.as_ref(),
                 b.hc_attn_read.as_ref(),
-                dev.scratch.cur.as_ref(),
+                batch.cur.as_ref(),
                 n_embd,
                 hc,
-            )?;
-            backend.copy_slice(
-                dev.scratch.cur.as_ref(),
-                0,
-                cur.as_ref(),
-                t * n_embd,
-                n_embd,
+                n,
             )?;
             if let Some(side) = &b.moe_side {
-                backend.hc_read(
-                    dev.streams.as_ref(),
+                backend.hc_read_rows(
+                    batch.streams.as_ref(),
                     side.hc_moe_read.as_ref(),
-                    dev.scratch.shortcut.as_ref(),
+                    batch.shortcut.as_ref(),
                     n_embd,
                     hc,
-                )?;
-                backend.copy_slice(
-                    dev.scratch.shortcut.as_ref(),
-                    0,
-                    shortcut.as_ref(),
-                    t * n_embd,
-                    n_embd,
+                    n,
                 )?;
             }
         }
-        backend.rmsnorm_rows(
-            cur.as_ref(),
-            b.attn_norm.as_ref(),
-            cur.as_ref(),
-            n,
-            n_embd,
-            cfg.rms_eps,
-        )?;
-        if let Some(side) = &b.moe_side {
+        {
+            let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
             backend.rmsnorm_rows(
-                shortcut.as_ref(),
-                side.pre_exp_norm.as_ref(),
-                shortcut.as_ref(),
+                batch.cur.as_ref(),
+                b.attn_norm.as_ref(),
+                batch.cur.as_ref(),
                 n,
                 n_embd,
                 cfg.rms_eps,
             )?;
+            if let Some(side) = &b.moe_side {
+                backend.rmsnorm_rows(
+                    batch.shortcut.as_ref(),
+                    side.pre_exp_norm.as_ref(),
+                    batch.shortcut.as_ref(),
+                    n,
+                    n_embd,
+                    cfg.rms_eps,
+                )?;
+            }
         }
         if layer.gdp.is_some() {
-            gdp_batch(backend, layer, b, cache, cfg, cur.as_ref(), mixed.as_ref(), n, il)?;
+            gdp_batch(backend, layer, b, cache, cfg, n, il)?;
         } else {
-            mqa_batch(
-                backend,
-                layer,
-                b,
-                cache,
-                cfg,
-                cur.as_ref(),
-                mixed.as_ref(),
-                n,
-                n_embd,
-                il,
-                start,
-            )?;
+            mqa_batch(backend, layer, b, cache, cfg, n, n_embd, il, start)?;
         }
-        for t in 0..n {
-            let dev = cache.dev.as_ref().unwrap();
-            backend.copy_slice(
-                streams,
-                t * hc * n_embd,
-                dev.streams.as_ref(),
-                0,
-                hc * n_embd,
-            )?;
-            backend.copy_slice(
-                mixed.as_ref(),
-                t * n_embd,
-                dev.scratch.mixed.as_ref(),
-                0,
-                n_embd,
-            )?;
-            backend.hc_write(
-                dev.streams.as_ref(),
+        {
+            let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+            backend.hc_write_rows(
+                batch.streams.as_ref(),
                 b.hc_attn_mix.as_ref(),
                 b.hc_attn_write.as_ref(),
-                dev.scratch.mixed.as_ref(),
-                dev.prev.as_ref(),
+                batch.mixed.as_ref(),
+                batch.prev.as_ref(),
                 n_embd,
                 hc,
-            )?;
-            backend.copy_slice(
-                dev.streams.as_ref(),
-                0,
-                streams,
-                t * hc * n_embd,
-                hc * n_embd,
+                n,
             )?;
         }
         if layer.ffn_norm.is_some() {
-            for t in 0..n {
-                let dev = cache.dev.as_ref().unwrap();
-                backend.copy_slice(
-                    streams,
-                    t * hc * n_embd,
-                    dev.streams.as_ref(),
-                    0,
-                    hc * n_embd,
-                )?;
-                backend.hc_read(
-                    dev.streams.as_ref(),
+            {
+                let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+                backend.hc_read_rows(
+                    batch.streams.as_ref(),
                     b.hc_ffn_read.as_ref().unwrap().as_ref(),
-                    dev.scratch.cur.as_ref(),
+                    batch.cur.as_ref(),
                     n_embd,
                     hc,
+                    n,
                 )?;
-                backend.copy_slice(
-                    dev.scratch.cur.as_ref(),
-                    0,
-                    cur.as_ref(),
-                    t * n_embd,
-                    n_embd,
-                )?;
-            }
-            backend.rmsnorm_rows(
-                cur.as_ref(),
-                b.ffn_norm.as_ref().unwrap().as_ref(),
-                cur.as_ref(),
-                n,
-                n_embd,
-                cfg.rms_eps,
-            )?;
-            if layer.moe.is_some() {
-                moe_batch(
-                    backend,
-                    layer,
-                    b,
-                    cache,
-                    cfg,
-                    cur.as_ref(),
-                    shortcut.as_ref(),
-                    update.as_ref(),
+                backend.rmsnorm_rows(
+                    batch.cur.as_ref(),
+                    b.ffn_norm.as_ref().unwrap().as_ref(),
+                    batch.cur.as_ref(),
                     n,
                     n_embd,
+                    cfg.rms_eps,
                 )?;
+            }
+            if layer.moe.is_some() {
+                moe_batch(backend, layer, b, cache, cfg, n, n_embd)?;
             } else if let Some(dense) = &layer.dense {
-                dense_batch(backend, dense, b, cur.as_ref(), update.as_ref(), n)?;
+                dense_batch(backend, dense, b, cache, n)?;
             }
-            for t in 0..n {
-                let dev = cache.dev.as_ref().unwrap();
-                backend.copy_slice(
-                    streams,
-                    t * hc * n_embd,
-                    dev.streams.as_ref(),
-                    0,
-                    hc * n_embd,
-                )?;
-                backend.copy_slice(
-                    update.as_ref(),
-                    t * n_embd,
-                    dev.scratch.update.as_ref(),
-                    0,
-                    n_embd,
-                )?;
-                backend.hc_write(
-                    dev.streams.as_ref(),
-                    b.hc_ffn_mix.as_ref().unwrap().as_ref(),
-                    b.hc_ffn_write.as_ref().unwrap().as_ref(),
-                    dev.scratch.update.as_ref(),
-                    dev.prev.as_ref(),
-                    n_embd,
-                    hc,
-                )?;
-                backend.copy_slice(
-                    dev.streams.as_ref(),
-                    0,
-                    streams,
-                    t * hc * n_embd,
-                    hc * n_embd,
-                )?;
-            }
+            let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+            backend.hc_write_rows(
+                batch.streams.as_ref(),
+                b.hc_ffn_mix.as_ref().unwrap().as_ref(),
+                b.hc_ffn_write.as_ref().unwrap().as_ref(),
+                batch.update.as_ref(),
+                batch.prev.as_ref(),
+                n_embd,
+                hc,
+                n,
+            )?;
         }
     }
     Ok(())
@@ -1277,8 +1301,6 @@ fn gdp_batch(
     bound: &BoundLayer,
     cache: &mut NemoCache,
     cfg: &NemoChonkConfig,
-    cur: &dyn redpyre_hal::Buffer,
-    mixed: &dyn redpyre_hal::Buffer,
     n: usize,
     il: usize,
 ) -> Result<()> {
@@ -1291,27 +1313,24 @@ fn gdp_batch(
     let qn = h * d;
     let kn = r * h * d;
     let vn = r * h * v;
-    let q = backend.alloc_f32(n * qn)?;
-    let k = backend.alloc_f32(n * kn)?;
-    let vv = backend.alloc_f32(n * vn)?;
-    let alpha = backend.alloc_f32(n * h)?;
-    let beta = backend.alloc_f32(n * r * h)?;
-    let gate = backend.alloc_f32(n * h * v)?;
-    let gated = backend.alloc_f32(n * h * v)?;
-    gemm_w(backend, &w.wq, b.wq.h(), cur, q.as_ref(), n)?;
-    gemm_w(backend, &w.wk, b.wk.h(), cur, k.as_ref(), n)?;
-    gemm_w(backend, &w.wv, b.wv.h(), cur, vv.as_ref(), n)?;
-    gemm_w(backend, &w.alpha, b.alpha.h(), cur, alpha.as_ref(), n)?;
-    gemm_w(backend, &w.beta, b.beta.h(), cur, beta.as_ref(), n)?;
-    gemm_w(backend, &w.wg, b.wg.h(), cur, gate.as_ref(), n)?;
-    backend.sigmoid_inplace(beta.as_ref(), n * r * h)?;
+    {
+        let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+        gemm_w(backend, &w.wq, b.wq.h(), batch.cur.as_ref(), batch.q.as_ref(), n)?;
+        gemm_w(backend, &w.wk, b.wk.h(), batch.cur.as_ref(), batch.k.as_ref(), n)?;
+        gemm_w(backend, &w.wv, b.wv.h(), batch.cur.as_ref(), batch.v.as_ref(), n)?;
+        gemm_w(backend, &w.alpha, b.alpha.h(), batch.cur.as_ref(), batch.alpha.as_ref(), n)?;
+        gemm_w(backend, &w.beta, b.beta.h(), batch.cur.as_ref(), batch.beta.as_ref(), n)?;
+        gemm_w(backend, &w.wg, b.wg.h(), batch.cur.as_ref(), batch.gate.as_ref(), n)?;
+        backend.sigmoid_inplace(batch.beta.as_ref(), n * r * h)?;
+    }
     for t in 0..n {
         let dev = cache.dev.as_ref().unwrap();
-        let st = cache.dev.as_ref().unwrap().gdp[il].as_ref().unwrap();
+        let batch = dev.batch.as_ref().unwrap();
+        let st = dev.gdp[il].as_ref().unwrap();
         let side = bound.gdp_side.as_ref().unwrap();
-        backend.copy_slice(q.as_ref(), t * qn, dev.scratch.q.as_ref(), 0, qn)?;
-        backend.copy_slice(k.as_ref(), t * kn, dev.scratch.k.as_ref(), 0, kn)?;
-        backend.copy_slice(vv.as_ref(), t * vn, dev.scratch.v.as_ref(), 0, vn)?;
+        backend.copy_slice(batch.q.as_ref(), t * qn, dev.scratch.q.as_ref(), 0, qn)?;
+        backend.copy_slice(batch.k.as_ref(), t * kn, dev.scratch.k.as_ref(), 0, kn)?;
+        backend.copy_slice(batch.v.as_ref(), t * vn, dev.scratch.v.as_ref(), 0, vn)?;
         backend.copy_slice(dev.scratch.q.as_ref(), 0, dev.scratch.qkv.as_ref(), 0, qn)?;
         backend.copy_slice(dev.scratch.k.as_ref(), 0, dev.scratch.qkv.as_ref(), qn, kn)?;
         backend.copy_slice(
@@ -1339,25 +1358,9 @@ fn gdp_batch(
             vn,
         )?;
         backend.l2norm_heads(dev.scratch.q.as_ref(), h, d, GDN_L2_EPS)?;
-        for step in 0..r {
-            backend.copy_slice(
-                dev.scratch.k.as_ref(),
-                step * h * d,
-                dev.scratch.packed.as_ref(),
-                0,
-                h * d,
-            )?;
-            backend.l2norm_heads(dev.scratch.packed.as_ref(), h, d, GDN_L2_EPS)?;
-            backend.copy_slice(
-                dev.scratch.packed.as_ref(),
-                0,
-                dev.scratch.k.as_ref(),
-                step * h * d,
-                h * d,
-            )?;
-        }
-        backend.copy_slice(beta.as_ref(), t * r * h, dev.scratch.beta.as_ref(), 0, r * h)?;
-        backend.copy_slice(alpha.as_ref(), t * h, dev.scratch.alpha.as_ref(), 0, h)?;
+        backend.l2norm_heads(dev.scratch.k.as_ref(), r * h, d, GDN_L2_EPS)?;
+        backend.copy_slice(batch.beta.as_ref(), t * r * h, dev.scratch.beta.as_ref(), 0, r * h)?;
+        backend.copy_slice(batch.alpha.as_ref(), t * h, dev.scratch.alpha.as_ref(), 0, h)?;
         backend.softplus_decay(
             dev.scratch.alpha.as_ref(),
             side.dt_bias.as_ref(),
@@ -1378,7 +1381,7 @@ fn gdp_batch(
             v,
             r,
         )?;
-        backend.copy_slice(gate.as_ref(), t * h * v, dev.scratch.gate.as_ref(), 0, h * v)?;
+        backend.copy_slice(batch.gate.as_ref(), t * h * v, dev.scratch.gate.as_ref(), 0, h * v)?;
         backend.pack_heads(
             dev.scratch.gdp_out.as_ref(),
             dev.scratch.packed.as_ref(),
@@ -1398,12 +1401,13 @@ fn gdp_batch(
         backend.copy_slice(
             dev.scratch.gated.as_ref(),
             0,
-            gated.as_ref(),
+            batch.gated.as_ref(),
             t * h * v,
             h * v,
         )?;
     }
-    gemm_w(backend, &w.wo, b.wo.h(), gated.as_ref(), mixed, n)?;
+    let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+    gemm_w(backend, &w.wo, b.wo.h(), batch.gated.as_ref(), batch.mixed.as_ref(), n)?;
     Ok(())
 }
 
@@ -1414,8 +1418,6 @@ fn mqa_batch(
     bound: &BoundLayer,
     cache: &mut NemoCache,
     cfg: &NemoChonkConfig,
-    cur: &dyn redpyre_hal::Buffer,
-    mixed: &dyn redpyre_hal::Buffer,
     n: usize,
     n_embd: usize,
     il: usize,
@@ -1426,25 +1428,24 @@ fn mqa_batch(
     let side = bound.mqa_side.as_ref().unwrap();
     let hd = cfg.attn_dim;
     let qn = cfg.attn_heads * hd;
-    let q = backend.alloc_f32(n * qn)?;
-    let k = backend.alloc_f32(n * hd)?;
-    let v = backend.alloc_f32(n * hd)?;
-    let idx = backend.alloc_f32(n * cfg.indexer_dim)?;
-    let attn = backend.alloc_f32(n * qn)?;
-    gemm_w(backend, &w.wq, b.wq.h(), cur, q.as_ref(), n)?;
-    gemm_w(backend, &w.wk, b.wk.h(), cur, k.as_ref(), n)?;
-    gemm_w(backend, &w.wv, b.wv.h(), cur, v.as_ref(), n)?;
-    gemm_w(backend, &w.idx_k, b.idx_k.h(), cur, idx.as_ref(), n)?;
+    {
+        let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+        gemm_w(backend, &w.wq, b.wq.h(), batch.cur.as_ref(), batch.mqa_q.as_ref(), n)?;
+        gemm_w(backend, &w.wk, b.wk.h(), batch.cur.as_ref(), batch.mqa_k.as_ref(), n)?;
+        gemm_w(backend, &w.wv, b.wv.h(), batch.cur.as_ref(), batch.mqa_v.as_ref(), n)?;
+        gemm_w(backend, &w.idx_k, b.idx_k.h(), batch.cur.as_ref(), batch.idx.as_ref(), n)?;
+    }
     for t in 0..n {
         let pos = start + t;
         let dev = cache.dev.as_ref().unwrap();
+        let batch = dev.batch.as_ref().unwrap();
         let st = dev.mqa[il].as_ref().unwrap();
-        backend.copy_slice(k.as_ref(), t * hd, dev.scratch.mqa_k.as_ref(), 0, hd)?;
-        backend.copy_slice(v.as_ref(), t * hd, dev.scratch.mqa_v.as_ref(), 0, hd)?;
+        backend.copy_slice(batch.mqa_k.as_ref(), t * hd, dev.scratch.mqa_k.as_ref(), 0, hd)?;
+        backend.copy_slice(batch.mqa_v.as_ref(), t * hd, dev.scratch.mqa_v.as_ref(), 0, hd)?;
         backend.write_row(dev.scratch.mqa_k.as_ref(), st.k.as_ref(), pos, hd)?;
         backend.write_row(dev.scratch.mqa_v.as_ref(), st.v.as_ref(), pos, hd)?;
         backend.copy_slice(
-            idx.as_ref(),
+            batch.idx.as_ref(),
             t * cfg.indexer_dim,
             dev.scratch.idx_row.as_ref(),
             0,
@@ -1464,8 +1465,8 @@ fn mqa_batch(
             pos,
             cfg.indexer_dim,
         )?;
-        backend.copy_slice(q.as_ref(), t * qn, dev.scratch.mqa_q.as_ref(), 0, qn)?;
-        backend.copy_slice(cur, t * n_embd, dev.scratch.cur.as_ref(), 0, n_embd)?;
+        backend.copy_slice(batch.mqa_q.as_ref(), t * qn, dev.scratch.mqa_q.as_ref(), 0, qn)?;
+        backend.copy_slice(batch.cur.as_ref(), t * n_embd, dev.scratch.cur.as_ref(), 0, n_embd)?;
         let n_kv = pos + 1;
         let ksel = if n_kv <= cfg.indexer_top_k {
             backend.fill_iota(dev.scratch.indices.as_ref(), n_kv)?;
@@ -1525,12 +1526,13 @@ fn mqa_batch(
         backend.copy_slice(
             dev.scratch.attn.as_ref(),
             0,
-            attn.as_ref(),
+            batch.attn.as_ref(),
             t * qn,
             qn,
         )?;
     }
-    gemm_w(backend, &w.wo, b.wo.h(), attn.as_ref(), mixed, n)?;
+    let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+    gemm_w(backend, &w.wo, b.wo.h(), batch.attn.as_ref(), batch.mixed.as_ref(), n)?;
     Ok(())
 }
 
@@ -1541,137 +1543,142 @@ fn moe_batch(
     bound: &BoundLayer,
     cache: &mut NemoCache,
     cfg: &NemoChonkConfig,
-    cur: &dyn redpyre_hal::Buffer,
-    shortcut: &dyn redpyre_hal::Buffer,
-    update: &dyn redpyre_hal::Buffer,
     n: usize,
     n_embd: usize,
 ) -> Result<()> {
     let w = layer.moe.as_ref().unwrap();
     let b = bound.moe.as_ref().unwrap();
     let side = bound.moe_side.as_ref().unwrap();
-    let logits = backend.alloc_f32(n * cfg.n_expert.max(1))?;
-    let latent = backend.alloc_f32(n * cfg.latent.max(1))?;
-    gemm_w(backend, &w.gate_inp, b.gate_inp.h(), shortcut, logits.as_ref(), n)?;
-    gemm_w(
-        backend,
-        &w.latent_down,
-        b.latent_down.h(),
-        shortcut,
-        latent.as_ref(),
-        n,
-    )?;
-    let routed = backend.alloc_f32(n * cfg.latent.max(1))?;
-    for t in 0..n {
-        let dev = cache.dev.as_ref().unwrap();
-        backend.copy_slice(
-            logits.as_ref(),
-            t * cfg.n_expert,
-            dev.scratch.route_logits.as_ref(),
-            0,
-            cfg.n_expert,
+    let n_expert = cfg.n_expert.max(1);
+    let used = cfg.n_expert_used.max(1);
+    let up_rows = w.up_exps.rows / n_expert;
+    let up_cols = w.up_exps.cols;
+    let down_rows = w.down_exps.rows / n_expert;
+    let down_cols = w.down_exps.cols;
+    {
+        let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+        gemm_w(
+            backend,
+            &w.gate_inp,
+            b.gate_inp.h(),
+            batch.shortcut.as_ref(),
+            batch.route_logits.as_ref(),
+            n,
         )?;
-        backend.copy_slice(
-            latent.as_ref(),
-            t * cfg.latent,
-            dev.scratch.latent.as_ref(),
-            0,
-            cfg.latent,
+        gemm_w(
+            backend,
+            &w.latent_down,
+            b.latent_down.h(),
+            batch.shortcut.as_ref(),
+            batch.latent.as_ref(),
+            n,
         )?;
-        backend.copy_slice(cur, t * n_embd, dev.scratch.cur.as_ref(), 0, n_embd)?;
-        backend.moe_route(
-            dev.scratch.route_logits.as_ref(),
+        backend.moe_route_rows(
+            batch.route_logits.as_ref(),
             side.exp_probs_b.as_ref(),
-            dev.scratch.ids.as_ref(),
-            dev.scratch.expert_w.as_ref(),
+            batch.moe_ids.as_ref(),
+            batch.moe_w.as_ref(),
+            n,
             cfg.n_expert,
             cfg.n_expert_used,
             cfg.router_bias_on_logits,
             cfg.expert_norm,
             cfg.expert_scale,
         )?;
-        // Reuse the decode expert path for this token's routed latent.
-        let n_expert = cfg.n_expert.max(1);
-        let up_rows = w.up_exps.rows / n_expert;
-        let up_cols = w.up_exps.cols;
-        let down_rows = w.down_exps.rows / n_expert;
-        let down_cols = w.down_exps.cols;
-        let used = cfg.n_expert_used.max(1);
-        backend.fill_zero(dev.scratch.acc.as_ref(), cfg.latent)?;
-        backend.matvec_id_n(
-            kind_of(&w.up_exps),
-            b.up_exps.h(),
-            dev.scratch.ids.as_ref(),
-            used,
-            b.up_stride,
-            dev.scratch.latent.as_ref(),
-            dev.scratch.expert_up.as_ref(),
-            up_rows,
-            up_cols,
-            0,
-            up_rows,
-        )?;
-        backend.relu_sqr_clamp(dev.scratch.expert_up.as_ref(), used * up_rows, RELU_CLAMP)?;
-        backend.matvec_id_n(
-            kind_of(&w.down_exps),
-            b.down_exps.h(),
-            dev.scratch.ids.as_ref(),
-            used,
-            b.down_stride,
-            dev.scratch.expert_up.as_ref(),
-            dev.scratch.expert_down.as_ref(),
-            down_rows,
-            down_cols,
-            up_rows,
-            down_rows,
-        )?;
-        for slot in 0..used {
-            backend.copy_slice(
-                dev.scratch.expert_down.as_ref(),
-                slot * down_rows,
-                dev.scratch.latent.as_ref(),
-                0,
-                down_rows,
+        backend.fill_zero(batch.routed.as_ref(), n * cfg.latent)?;
+        for expert in 0..n_expert {
+            backend.moe_pack(
+                batch.moe_ids.as_ref(),
+                batch.moe_w.as_ref(),
+                batch.tok.as_ref(),
+                batch.scale.as_ref(),
+                batch.count.as_ref(),
+                n,
+                used,
+                expert,
             )?;
-            backend.add_scaled_slot(
-                dev.scratch.acc.as_ref(),
-                dev.scratch.latent.as_ref(),
-                dev.scratch.expert_w.as_ref(),
-                slot,
-                dev.scratch.acc.as_ref(),
+            backend.gather_rows(
+                batch.latent.as_ref(),
+                batch.tok.as_ref(),
+                batch.gathered.as_ref(),
+                batch.count.as_ref(),
+                n,
+                cfg.latent,
+            )?;
+            backend.gemm_at_count(
+                kind_of(&w.up_exps),
+                b.up_exps.h(),
+                expert * b.up_stride,
+                batch.gathered.as_ref(),
+                batch.expert_up.as_ref(),
+                batch.count.as_ref(),
+                n,
+                up_rows,
+                up_cols,
+            )?;
+            backend.relu_sqr_clamp(batch.expert_up.as_ref(), n * up_rows, RELU_CLAMP)?;
+            backend.gemm_at_count(
+                kind_of(&w.down_exps),
+                b.down_exps.h(),
+                expert * b.down_stride,
+                batch.expert_up.as_ref(),
+                batch.expert_down.as_ref(),
+                batch.count.as_ref(),
+                n,
+                down_rows,
+                down_cols,
+            )?;
+            backend.scatter_add_rows(
+                batch.routed.as_ref(),
+                batch.expert_down.as_ref(),
+                batch.tok.as_ref(),
+                batch.scale.as_ref(),
+                batch.count.as_ref(),
+                n,
                 cfg.latent,
             )?;
         }
-        backend.rmsnorm_buf(
-            dev.scratch.acc.as_ref(),
+        backend.rmsnorm_rows(
+            batch.routed.as_ref(),
             side.routed_norm.as_ref(),
-            dev.scratch.latent.as_ref(),
+            batch.routed.as_ref(),
+            n,
             cfg.latent,
             cfg.rms_eps,
         )?;
-        backend.copy_slice(
-            dev.scratch.latent.as_ref(),
-            0,
-            routed.as_ref(),
-            t * cfg.latent,
-            cfg.latent,
+        gemm_w(
+            backend,
+            &w.up_shexp,
+            b.up_shexp.h(),
+            batch.cur.as_ref(),
+            batch.shared_up.as_ref(),
+            n,
+        )?;
+        backend.relu_sqr_clamp(batch.shared_up.as_ref(), n * w.up_shexp.rows, RELU_CLAMP)?;
+        gemm_w(
+            backend,
+            &w.down_shexp,
+            b.down_shexp.h(),
+            batch.shared_up.as_ref(),
+            batch.shared.as_ref(),
+            n,
+        )?;
+        gemm_w(
+            backend,
+            &w.latent_up,
+            b.latent_up.h(),
+            batch.routed.as_ref(),
+            batch.up.as_ref(),
+            n,
+        )?;
+        backend.add_scaled(
+            batch.shared.as_ref(),
+            batch.up.as_ref(),
+            batch.update.as_ref(),
+            n * n_embd,
+            1.0,
         )?;
     }
-    let shared_up = backend.alloc_f32(n * w.up_shexp.rows.max(1))?;
-    let shared = backend.alloc_f32(n * n_embd)?;
-    let up = backend.alloc_f32(n * n_embd)?;
-    gemm_w(backend, &w.up_shexp, b.up_shexp.h(), cur, shared_up.as_ref(), n)?;
-    backend.relu_sqr_clamp(shared_up.as_ref(), n * w.up_shexp.rows, RELU_CLAMP)?;
-    gemm_w(
-        backend,
-        &w.down_shexp,
-        b.down_shexp.h(),
-        shared_up.as_ref(),
-        shared.as_ref(),
-        n,
-    )?;
-    gemm_w(backend, &w.latent_up, b.latent_up.h(), routed.as_ref(), up.as_ref(), n)?;
-    backend.add_scaled(shared.as_ref(), up.as_ref(), update, n * n_embd, 1.0)?;
     Ok(())
 }
 
@@ -1679,15 +1686,28 @@ fn dense_batch(
     backend: &dyn ComputeBackend,
     w: &DenseFfnWeights,
     bound: &BoundLayer,
-    cur: &dyn redpyre_hal::Buffer,
-    update: &dyn redpyre_hal::Buffer,
+    cache: &NemoCache,
     n: usize,
 ) -> Result<()> {
     let b = bound.dense.as_ref().unwrap();
-    let up = backend.alloc_f32(n * w.up.rows.max(1))?;
-    gemm_w(backend, &w.up, b.up.h(), cur, up.as_ref(), n)?;
-    backend.relu_sqr_clamp(up.as_ref(), n * w.up.rows, RELU_CLAMP)?;
-    gemm_w(backend, &w.down, b.down.h(), up.as_ref(), update, n)?;
+    let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+    gemm_w(
+        backend,
+        &w.up,
+        b.up.h(),
+        batch.cur.as_ref(),
+        batch.dense_up.as_ref(),
+        n,
+    )?;
+    backend.relu_sqr_clamp(batch.dense_up.as_ref(), n * w.up.rows, RELU_CLAMP)?;
+    gemm_w(
+        backend,
+        &w.down,
+        b.down.h(),
+        batch.dense_up.as_ref(),
+        batch.update.as_ref(),
+        n,
+    )?;
     Ok(())
 }
 
@@ -1790,24 +1810,7 @@ fn gdp_device(
         vn,
     )?;
     backend.l2norm_heads(dev.scratch.q.as_ref(), h, d, GDN_L2_EPS)?;
-    // Normalize each rank slice in place by copying to q-sized scratch, normalizing, copying back.
-    for step in 0..r {
-        backend.copy_slice(
-            dev.scratch.k.as_ref(),
-            step * h * d,
-            dev.scratch.packed.as_ref(),
-            0,
-            h * d,
-        )?;
-        backend.l2norm_heads(dev.scratch.packed.as_ref(), h, d, GDN_L2_EPS)?;
-        backend.copy_slice(
-            dev.scratch.packed.as_ref(),
-            0,
-            dev.scratch.k.as_ref(),
-            step * h * d,
-            h * d,
-        )?;
-    }
+    backend.l2norm_heads(dev.scratch.k.as_ref(), r * h, d, GDN_L2_EPS)?;
     mv_buf(
         backend,
         &w.beta,
@@ -2075,23 +2078,13 @@ fn moe_device(
         up_rows,
         down_rows,
     )?;
-    for slot in 0..used {
-        backend.copy_slice(
-            dev.scratch.expert_down.as_ref(),
-            slot * down_rows,
-            dev.scratch.latent.as_ref(),
-            0,
-            down_rows,
-        )?;
-        backend.add_scaled_slot(
-            dev.scratch.acc.as_ref(),
-            dev.scratch.latent.as_ref(),
-            dev.scratch.expert_w.as_ref(),
-            slot,
-            dev.scratch.acc.as_ref(),
-            cfg.latent,
-        )?;
-    }
+    backend.add_scaled_slots(
+        dev.scratch.expert_down.as_ref(),
+        dev.scratch.expert_w.as_ref(),
+        dev.scratch.acc.as_ref(),
+        cfg.latent,
+        used,
+    )?;
     backend.rmsnorm_buf(
         dev.scratch.acc.as_ref(),
         side.routed_norm.as_ref(),
