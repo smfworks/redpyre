@@ -13,6 +13,8 @@ const SHADERS: &[&str] = &[
     "matvec_f32",
     "matvec_q8_0",
     "matvec_q4_k",
+    "matvec_q5_k",
+    "matvec_q6_k",
 ];
 
 fn main() {

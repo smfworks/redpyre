@@ -108,7 +108,7 @@ impl GgmlType {
     pub fn is_phase1(self) -> bool {
         matches!(
             self,
-            Self::F32 | Self::F16 | Self::Bf16 | Self::Q8_0 | Self::Q4K
+            Self::F32 | Self::F16 | Self::Bf16 | Self::Q8_0 | Self::Q4K | Self::Q5K | Self::Q6K
         )
     }
 }

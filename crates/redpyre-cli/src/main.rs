@@ -101,6 +101,23 @@ fn main() -> Result<()> {
     }
 }
 
+fn wave_note(d: &redpyre_vk::probe::DeviceProbe) -> String {
+    let default = d.subgroup_size;
+    match (d.min_subgroup_size, d.max_subgroup_size) {
+        (Some(min), Some(max)) if min <= 32 && max >= 32 && default == 32 => {
+            format!("Wave32 (default subgroup {default}; supported range {min}..{max})")
+        }
+        (Some(min), Some(max)) if min <= 32 && max >= 32 => {
+            format!("default subgroup {default}; Wave32 supported via size control ({min}..{max})")
+        }
+        (Some(min), Some(max)) => {
+            format!("default subgroup {default}; supported range {min}..{max}")
+        }
+        _ if default == 32 => format!("Wave32 (default subgroup {default})"),
+        _ => format!("default subgroup {default}"),
+    }
+}
+
 fn cmd_probe() -> Result<()> {
     let report = probe_report();
     println!("RedPyre probe");
@@ -119,10 +136,22 @@ fn cmd_probe() -> Result<()> {
             d.vendor_id, d.device_id
         );
         println!("  API             {}", d.api_version);
-        println!(
-            "  subgroup size   {} (Wave32 native on gfx1151)",
-            d.subgroup_size
-        );
+        println!("  subgroup size   {} (default)", d.subgroup_size);
+        match (d.min_subgroup_size, d.max_subgroup_size) {
+            (Some(min), Some(max)) => {
+                println!("  subgroup range  {min}..{max} (size control)");
+                if let Some(n) = d.max_compute_workgroup_subgroups {
+                    println!("  max subgroups   {n} per compute workgroup");
+                }
+                if let Some(stages) = &d.required_subgroup_size_stages {
+                    println!("  required stages {stages}");
+                }
+            }
+            _ => {
+                println!("  subgroup range  (size control properties unavailable)");
+            }
+        }
+        println!("  wave            {}", wave_note(d));
         println!("  subgroup ops    {}", d.subgroup_ops);
         println!("  float16/int8    {}/{}", d.shader_float16, d.shader_int8);
         println!("  coop matrix     {}", d.cooperative_matrix);

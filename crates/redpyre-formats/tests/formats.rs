@@ -1,10 +1,13 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use redpyre_formats::quant::{quantize_q4_k, quantize_q8_0};
+use redpyre_formats::quant::{
+    pack_q5_k_block, pack_q6_k_block, quantize_q4_k, quantize_q5_k, quantize_q6_k, quantize_q8_0,
+};
 use redpyre_formats::writer::{write_safetensors, GgufWriter};
 use redpyre_formats::{
-    dequant_q4_k, dequant_q8_0, GgmlType, GgufFile, GgufValue, SafetensorsFile, Q4K_BLOCK_BYTES,
+    dequant_q4_k, dequant_q5_k, dequant_q6_k, dequant_q8_0, GgmlType, GgufFile, GgufValue,
+    SafetensorsArchive, SafetensorsFile, Q4K_BLOCK_BYTES, Q5K_BLOCK_BYTES, Q6K_BLOCK_BYTES,
     Q8_0_BLOCK_BYTES,
 };
 
@@ -164,4 +167,176 @@ fn safetensors_zero_copy_f32_f16_bf16() {
     let bf = st.dequantize("c.bf16").unwrap();
     assert!((bf[1] + 4.0).abs() < 1e-2);
     let _ = std::fs::remove_file(path);
+}
+
+fn qk_scale_min_ref(scales: &[u8], j: usize) -> (u8, u8) {
+    if j < 4 {
+        (scales[j] & 63, scales[j + 4] & 63)
+    } else {
+        let d = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
+        let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
+        (d, m)
+    }
+}
+
+#[test]
+fn q5_k_dequant_matches_reference_math() {
+    let d = 0.5f32;
+    let dmin = 0.25f32;
+    let mut scales = [0u8; 12];
+    // j=0..3: sc in low 6 bits of scales[j], min in scales[j+4]
+    scales[0] = 7;
+    scales[1] = 11;
+    scales[4] = 3;
+    scales[5] = 5;
+    scales[2] = 9;
+    scales[3] = 13;
+    scales[6] = 2;
+    scales[7] = 4;
+    // j=4..7 packed into high bits / scales[8..]
+    scales[8] = 0x21; // sc=1, min=2 for j=4
+    scales[9] = 0x43;
+    scales[10] = 0x65;
+    scales[11] = 0x87;
+    let mut qh = [0u8; 32];
+    let mut qs = [0u8; 128];
+    for l in 0..32 {
+        qh[l] = 0b1010_0101;
+        qs[l] = 0xA3;
+        qs[32 + l] = 0x5C;
+        qs[64 + l] = 0x1F;
+        qs[96 + l] = 0xE0;
+    }
+    let block = pack_q5_k_block(d, dmin, &scales, &qh, &qs);
+    assert_eq!(block.len(), Q5K_BLOCK_BYTES);
+    let out = dequant_q5_k(&block, 256).unwrap();
+
+    let d = half::f16::from_f32(d).to_f32();
+    let dmin = half::f16::from_f32(dmin).to_f32();
+    let mut u1 = 1u8;
+    let mut u2 = 2u8;
+    let mut is = 0usize;
+    let mut qoff = 0usize;
+    for group in 0..4 {
+        let (sc1, m1) = qk_scale_min_ref(&scales, is);
+        let (sc2, m2) = qk_scale_min_ref(&scales, is + 1);
+        for l in 0..32 {
+            let hi1 = if qh[l] & u1 != 0 { 16.0 } else { 0.0 };
+            let hi2 = if qh[l] & u2 != 0 { 16.0 } else { 0.0 };
+            let e1 =
+                d * f32::from(sc1) * (f32::from(qs[qoff + l] & 0x0F) + hi1) - dmin * f32::from(m1);
+            let e2 =
+                d * f32::from(sc2) * (f32::from(qs[qoff + l] >> 4) + hi2) - dmin * f32::from(m2);
+            let i1 = group * 64 + l;
+            let i2 = group * 64 + 32 + l;
+            assert!((out[i1] - e1).abs() < 1e-5, "q5 {i1}: {} vs {e1}", out[i1]);
+            assert!((out[i2] - e2).abs() < 1e-5, "q5 {i2}: {} vs {e2}", out[i2]);
+        }
+        qoff += 32;
+        is += 2;
+        u1 <<= 2;
+        u2 <<= 2;
+    }
+}
+
+#[test]
+fn q6_k_dequant_matches_reference_math_with_negative_scales() {
+    let mut ql = [0u8; 128];
+    let mut qh = [0u8; 64];
+    ql.fill(0xA5);
+    qh.fill(0x1B);
+    let scales: [i8; 16] = [3, -2, 5, -7, 1, -4, 8, -1, 2, -3, 6, -8, 4, -5, 7, -6];
+    let d = 0.125f32;
+    let block = pack_q6_k_block(&ql, &qh, &scales, d);
+    assert_eq!(block.len(), Q6K_BLOCK_BYTES);
+    let out = dequant_q6_k(&block, 256).unwrap();
+    let d = half::f16::from_f32(d).to_f32();
+    for half in 0..2 {
+        for l in 0..32 {
+            let is = l / 16;
+            let qh_l = qh[half * 32 + l];
+            let ql0 = ql[half * 64 + l];
+            let ql1 = ql[half * 64 + l + 32];
+            let q1 = i32::from((ql0 & 0x0F) | ((qh_l & 3) << 4)) - 32;
+            let q2 = i32::from((ql1 & 0x0F) | (((qh_l >> 2) & 3) << 4)) - 32;
+            let q3 = i32::from((ql0 >> 4) | (((qh_l >> 4) & 3) << 4)) - 32;
+            let q4 = i32::from((ql1 >> 4) | (((qh_l >> 6) & 3) << 4)) - 32;
+            let sc = &scales[half * 8..];
+            let y0 = half * 128;
+            let e = [
+                d * f32::from(sc[is]) * q1 as f32,
+                d * f32::from(sc[is + 2]) * q2 as f32,
+                d * f32::from(sc[is + 4]) * q3 as f32,
+                d * f32::from(sc[is + 6]) * q4 as f32,
+            ];
+            let idx = [y0 + l, y0 + l + 32, y0 + l + 64, y0 + l + 96];
+            for k in 0..4 {
+                assert!(
+                    (out[idx[k]] - e[k]).abs() < 1e-5,
+                    "q6 {}: {} vs {}",
+                    idx[k],
+                    out[idx[k]],
+                    e[k]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn q5_k_and_q6_k_roundtrip_quantize() {
+    let q5_vals: Vec<f32> = (0..256).map(|i| ((i as f32) - 80.0) * 0.03).collect();
+    let packed5 = quantize_q5_k(&q5_vals).unwrap();
+    assert_eq!(packed5.len(), Q5K_BLOCK_BYTES);
+    let out5 = dequant_q5_k(&packed5, 256).unwrap();
+    let max5 = q5_vals
+        .iter()
+        .zip(out5.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max5 < 0.2, "Q5_K max abs err {max5}");
+
+    let q6_vals: Vec<f32> = (0..256).map(|i| ((i as f32) - 128.0) * 0.02).collect();
+    let packed6 = quantize_q6_k(&q6_vals).unwrap();
+    assert_eq!(packed6.len(), Q6K_BLOCK_BYTES);
+    let out6 = dequant_q6_k(&packed6, 256).unwrap();
+    let max6 = q6_vals
+        .iter()
+        .zip(out6.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max6 < 0.15, "Q6_K max abs err {max6}");
+}
+
+#[test]
+fn sharded_safetensors_rejects_path_traversal() {
+    let dir = std::env::temp_dir().join(format!("redpyre-shard-trav-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"w":"../escape.safetensors"}}"#,
+    )
+    .unwrap();
+    let err = match SafetensorsArchive::open_dir(&dir) {
+        Err(e) => e,
+        Ok(_) => panic!("expected path-traversal rejection"),
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("path traversal") || msg.contains("rejected"),
+        "{msg}"
+    );
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        r#"{"weight_map":{"w":"/tmp/abs.safetensors"}}"#,
+    )
+    .unwrap();
+    let err = match SafetensorsArchive::open_dir(&dir) {
+        Err(e) => e,
+        Ok(_) => panic!("expected absolute-path rejection"),
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("absolute"), "{msg}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use redpyre_formats::{GgmlType, GgufFile, SafetensorsFile};
+use redpyre_formats::{GgmlType, GgufFile, SafetensorsArchive, SafetensorsFile};
 use redpyre_hal::ops::{AttentionGqa, MatvecKind, RopeParams, WeightHandle, MAX_ATTN_CTX};
 use redpyre_hal::{ComputeBackend, HalError, Result};
 
@@ -26,6 +26,8 @@ impl Weight {
             MatvecKind::Bf16 => GgmlType::Bf16,
             MatvecKind::Q8_0 => GgmlType::Q8_0,
             MatvecKind::Q4K => GgmlType::Q4K,
+            MatvecKind::Q5K => GgmlType::Q5K,
+            MatvecKind::Q6K => GgmlType::Q6K,
         };
         Ok(redpyre_formats::dequantize_tensor(
             dtype,
@@ -44,6 +46,8 @@ pub struct LayerWeights {
     pub bq: Option<Vec<f32>>,
     pub bk: Option<Vec<f32>>,
     pub bv: Option<Vec<f32>>,
+    pub q_norm: Option<Vec<f32>>,
+    pub k_norm: Option<Vec<f32>>,
     pub ffn_norm: Vec<f32>,
     pub ffn_gate: Option<Weight>,
     pub ffn_up: Option<Weight>,
@@ -61,6 +65,7 @@ pub struct LayerWeights {
 pub enum ModelSource {
     Gguf(GgufFile),
     Safetensors(SafetensorsFile),
+    ShardedSafetensors(SafetensorsArchive),
 }
 
 pub struct LoadedModel {
@@ -116,8 +121,12 @@ impl LoadedModel {
         if st.exists() {
             return Self::load_safetensors(&st);
         }
+        let index = dir.join("model.safetensors.index.json");
+        if index.exists() {
+            return Self::load_safetensors_archive(dir, SafetensorsArchive::open_dir(dir)?);
+        }
         Err(error_map(format!(
-            "no .gguf or model.safetensors in {}",
+            "no .gguf, model.safetensors, or model.safetensors.index.json in {}",
             dir.display()
         )))
     }
@@ -150,16 +159,37 @@ impl LoadedModel {
     }
 
     pub fn load_safetensors(path: &Path) -> Result<Self> {
-        let st = SafetensorsFile::open(path)?;
         let dir = path.parent().unwrap_or(Path::new("."));
+        let archive = SafetensorsArchive::open_file(path)?;
+        Self::load_safetensors_archive(dir, archive).map(|mut m| {
+            m.path = path.to_path_buf();
+            m
+        })
+    }
+
+    fn load_safetensors_archive(dir: &Path, st: SafetensorsArchive) -> Result<Self> {
         let cfg_path = dir.join("config.json");
-        let mut config = if cfg_path.exists() {
-            let json = std::fs::read_to_string(&cfg_path).map_err(|e| error_map(e.to_string()))?;
-            ModelConfig::from_hf_json(&json, 0)?
+        let cfg_json = if cfg_path.exists() {
+            Some(std::fs::read_to_string(&cfg_path).map_err(|e| error_map(e.to_string()))?)
         } else {
-            ModelConfig::infer_from_safetensors(&st)?
+            None
         };
-        let tokenizer = Tokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))?;
+        let mut config = if let Some(json) = cfg_json.as_deref() {
+            ModelConfig::from_hf_json(json, 0)?
+        } else {
+            return Err(error_map(
+                "safetensors load requires config.json with head counts; refusing n_head=1 fallback",
+            ));
+        };
+        let mut tokenizer = Tokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))?;
+        if let Some(json) = cfg_json.as_deref() {
+            tokenizer.ingest_hf_stop_ids(json);
+        }
+        let gen_path = dir.join("generation_config.json");
+        if gen_path.exists() {
+            let json = std::fs::read_to_string(&gen_path).map_err(|e| error_map(e.to_string()))?;
+            tokenizer.ingest_hf_stop_ids(&json);
+        }
         if config.n_vocab == 0 {
             config.n_vocab = tokenizer.tokens.len();
         }
@@ -196,7 +226,7 @@ impl LoadedModel {
             output_norm,
             lm_head,
             layers,
-            path: path.to_path_buf(),
+            path: dir.to_path_buf(),
         })
     }
 
@@ -288,6 +318,8 @@ struct BoundLayer {
     wk: BoundWeight,
     wv: BoundWeight,
     wo: BoundWeight,
+    q_norm: Option<BoundWeight>,
+    k_norm: Option<BoundWeight>,
     ffn_norm: BoundWeight,
     ffn_gate: Option<BoundWeight>,
     ffn_up: Option<BoundWeight>,
@@ -389,6 +421,32 @@ impl Runtime {
             add_bias(q.as_ref(), layer.bq.as_deref())?;
             add_bias(k.as_ref(), layer.bk.as_deref())?;
             add_bias(v.as_ref(), layer.bv.as_deref())?;
+            if cfg.qk_norm {
+                let qn = bw
+                    .q_norm
+                    .as_ref()
+                    .ok_or_else(|| error_map("missing Qwen3 q_norm handle"))?;
+                let kn = bw
+                    .k_norm
+                    .as_ref()
+                    .ok_or_else(|| error_map("missing Qwen3 k_norm handle"))?;
+                be.rmsnorm(
+                    q.as_ref(),
+                    qn.h(),
+                    q.as_ref(),
+                    cfg.n_head,
+                    cfg.head_dim,
+                    cfg.rms_eps,
+                )?;
+                be.rmsnorm(
+                    k.as_ref(),
+                    kn.h(),
+                    k.as_ref(),
+                    cfg.n_head_kv,
+                    cfg.head_dim,
+                    cfg.rms_eps,
+                )?;
+            }
             be.rope(
                 q.as_ref(),
                 k.as_ref(),
@@ -544,6 +602,16 @@ fn bind_model(be: &Arc<dyn ComputeBackend>, model: &LoadedModel) -> Result<Bound
             wk: bind_weight(be, &layer.wk)?,
             wv: bind_weight(be, &layer.wv)?,
             wo: bind_weight(be, &layer.wo)?,
+            q_norm: layer
+                .q_norm
+                .as_ref()
+                .map(|w| BoundWeight::bind(be, &f32_bytes(w)))
+                .transpose()?,
+            k_norm: layer
+                .k_norm
+                .as_ref()
+                .map(|w| BoundWeight::bind(be, &f32_bytes(w)))
+                .transpose()?,
             ffn_norm: BoundWeight::bind(be, &f32_bytes(&layer.ffn_norm))?,
             ffn_gate: layer
                 .ffn_gate
@@ -844,6 +912,25 @@ fn validate_loaded(
                 "layer {i} K/V rows must equal n_head_kv * head_dim ({kv_out})"
             )));
         }
+        if cfg.qk_norm {
+            match (&layer.q_norm, &layer.k_norm) {
+                (Some(qn), Some(kn)) => {
+                    if qn.len() != cfg.head_dim || kn.len() != cfg.head_dim {
+                        return Err(error_map(format!(
+                            "layer {i} Q/K RMSNorm length q={} k={} != head_dim {}",
+                            qn.len(),
+                            kn.len(),
+                            cfg.head_dim
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(error_map(format!(
+                        "Qwen3 layer {i} is missing attn_q_norm.weight / attn_k_norm.weight"
+                    )));
+                }
+            }
+        }
         if cfg.kind == ArchKind::Moe
             && (layer.experts_gate.len() != cfg.n_expert
                 || layer.experts_up.len() != cfg.n_expert
@@ -865,6 +952,8 @@ fn load_gguf_layer(g: &GgufFile, i: usize, cfg: &ModelConfig) -> Result<LayerWei
     let bq = gguf_f32_opt(g, &p("attn_q.bias"))?;
     let bk = gguf_f32_opt(g, &p("attn_k.bias"))?;
     let bv = gguf_f32_opt(g, &p("attn_v.bias"))?;
+    let q_norm = load_qk_norm_gguf(g, i, cfg, true)?;
+    let k_norm = load_qk_norm_gguf(g, i, cfg, false)?;
     let ffn_norm = gguf_f32(g, &[&p("ffn_norm.weight")])?;
     match cfg.kind {
         ArchKind::Dense => Ok(LayerWeights {
@@ -876,6 +965,8 @@ fn load_gguf_layer(g: &GgufFile, i: usize, cfg: &ModelConfig) -> Result<LayerWei
             bq,
             bk,
             bv,
+            q_norm,
+            k_norm,
             ffn_norm,
             ffn_gate: Some(gguf_weight(g, &[&p("ffn_gate.weight")])?),
             ffn_up: Some(gguf_weight(g, &[&p("ffn_up.weight")])?),
@@ -926,6 +1017,8 @@ fn load_gguf_layer(g: &GgufFile, i: usize, cfg: &ModelConfig) -> Result<LayerWei
                 bq,
                 bk,
                 bv,
+                q_norm,
+                k_norm,
                 ffn_norm,
                 ffn_gate: None,
                 ffn_up: None,
@@ -980,7 +1073,37 @@ fn split_experts(packed: &Weight, n_expert: usize, out: &mut Vec<Weight>) -> Res
     Ok(())
 }
 
-fn st_weight(st: &SafetensorsFile, names: &[&str]) -> Result<Weight> {
+fn load_qk_norm_gguf(
+    g: &GgufFile,
+    i: usize,
+    cfg: &ModelConfig,
+    q: bool,
+) -> Result<Option<Vec<f32>>> {
+    let name = if q {
+        format!("blk.{i}.attn_q_norm.weight")
+    } else {
+        format!("blk.{i}.attn_k_norm.weight")
+    };
+    if !cfg.qk_norm {
+        return gguf_f32_opt(g, &name);
+    }
+    let w = gguf_f32(g, &[&name]).map_err(|_| {
+        error_map(format!(
+            "Qwen3 model is missing {name} (expected length {})",
+            cfg.head_dim
+        ))
+    })?;
+    if w.len() != cfg.head_dim {
+        return Err(error_map(format!(
+            "{name} length {} != head_dim {}",
+            w.len(),
+            cfg.head_dim
+        )));
+    }
+    Ok(Some(w))
+}
+
+fn st_weight(st: &SafetensorsArchive, names: &[&str]) -> Result<Weight> {
     for n in names {
         if let Some(t) = st.tensor(n) {
             let kind = match t.dtype {
@@ -1013,11 +1136,11 @@ fn st_weight(st: &SafetensorsFile, names: &[&str]) -> Result<Weight> {
     Err(error_map(format!("missing safetensors tensor {:?}", names)))
 }
 
-fn st_f32(st: &SafetensorsFile, names: &[&str]) -> Result<Vec<f32>> {
+fn st_f32(st: &SafetensorsArchive, names: &[&str]) -> Result<Vec<f32>> {
     st_weight(st, names)?.f32_vec()
 }
 
-fn st_f32_opt(st: &SafetensorsFile, name: &str) -> Result<Option<Vec<f32>>> {
+fn st_f32_opt(st: &SafetensorsArchive, name: &str) -> Result<Option<Vec<f32>>> {
     if st.tensor(name).is_some() {
         Ok(Some(st_f32(st, &[name])?))
     } else {
@@ -1025,7 +1148,37 @@ fn st_f32_opt(st: &SafetensorsFile, name: &str) -> Result<Option<Vec<f32>>> {
     }
 }
 
-fn load_st_layer(st: &SafetensorsFile, i: usize, cfg: &ModelConfig) -> Result<LayerWeights> {
+fn load_qk_norm_st(
+    st: &SafetensorsArchive,
+    i: usize,
+    cfg: &ModelConfig,
+    q: bool,
+) -> Result<Option<Vec<f32>>> {
+    let name = if q {
+        format!("model.layers.{i}.self_attn.q_norm.weight")
+    } else {
+        format!("model.layers.{i}.self_attn.k_norm.weight")
+    };
+    if !cfg.qk_norm {
+        return st_f32_opt(st, &name);
+    }
+    let w = st_f32(st, &[&name]).map_err(|_| {
+        error_map(format!(
+            "Qwen3 model is missing {name} (expected length {})",
+            cfg.head_dim
+        ))
+    })?;
+    if w.len() != cfg.head_dim {
+        return Err(error_map(format!(
+            "{name} length {} != head_dim {}",
+            w.len(),
+            cfg.head_dim
+        )));
+    }
+    Ok(Some(w))
+}
+
+fn load_st_layer(st: &SafetensorsArchive, i: usize, cfg: &ModelConfig) -> Result<LayerWeights> {
     let p = |s: &str| format!("model.layers.{i}.{s}");
     let attn_norm = st_f32(
         st,
@@ -1041,6 +1194,8 @@ fn load_st_layer(st: &SafetensorsFile, i: usize, cfg: &ModelConfig) -> Result<La
     let bq = st_f32_opt(st, &p("self_attn.q_proj.bias"))?;
     let bk = st_f32_opt(st, &p("self_attn.k_proj.bias"))?;
     let bv = st_f32_opt(st, &p("self_attn.v_proj.bias"))?;
+    let q_norm = load_qk_norm_st(st, i, cfg, true)?;
+    let k_norm = load_qk_norm_st(st, i, cfg, false)?;
     let ffn_norm = st_f32(st, &[&p("post_attention_layernorm.weight")])?;
     match cfg.kind {
         ArchKind::Dense => Ok(LayerWeights {
@@ -1052,6 +1207,8 @@ fn load_st_layer(st: &SafetensorsFile, i: usize, cfg: &ModelConfig) -> Result<La
             bq,
             bk,
             bv,
+            q_norm,
+            k_norm,
             ffn_norm,
             ffn_gate: Some(st_weight(st, &[&p("mlp.gate_proj.weight")])?),
             ffn_up: Some(st_weight(st, &[&p("mlp.up_proj.weight")])?),
@@ -1105,6 +1262,8 @@ fn load_st_layer(st: &SafetensorsFile, i: usize, cfg: &ModelConfig) -> Result<La
                 bq,
                 bk,
                 bv,
+                q_norm,
+                k_norm,
                 ffn_norm,
                 ffn_gate: None,
                 ffn_up: None,

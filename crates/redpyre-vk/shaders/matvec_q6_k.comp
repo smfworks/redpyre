@@ -1,0 +1,75 @@
+#version 460
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+} pc;
+
+shared float partial[32];
+
+uint load_u8(uint byte_off) {
+    uint word = w[byte_off >> 2u];
+    uint shift = (byte_off & 3u) * 8u;
+    return (word >> shift) & 0xFFu;
+}
+
+uint load_u16(uint byte_off) {
+    return load_u8(byte_off) | (load_u8(byte_off + 1u) << 8u);
+}
+
+int load_i8(uint byte_off) {
+    int v = int(load_u8(byte_off));
+    return v >= 128 ? v - 256 : v;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint n_blocks = pc.cols / 256u;
+    uint row_bytes = n_blocks * 210u;
+    uint row_off = row * row_bytes;
+    float acc = 0.0;
+
+    // Walk super-blocks, then 256 elements with a 32-wide stride. This matches
+    // the GGML Q6_K layout while keeping control flow uniform across the wave.
+    for (uint b = 0u; b < n_blocks; ++b) {
+        uint base = row_off + b * 210u;
+        float d = unpackHalf2x16(load_u16(base + 208u)).x;
+        uint x0 = b * 256u;
+        for (uint i = tid; i < 256u; i += 32u) {
+            uint part = i / 128u;
+            uint within = i % 128u;
+            uint group = within / 32u;
+            uint l = within % 32u;
+            uint is = l / 16u;
+            uint ql_byte = load_u8(base + part * 64u + (group % 2u) * 32u + l);
+            uint qh_byte = load_u8(base + 128u + part * 32u + l);
+            uint nibble = (group < 2u) ? (ql_byte & 0x0Fu) : (ql_byte >> 4u);
+            uint hibits = (qh_byte >> (group * 2u)) & 3u;
+            int q = int(nibble | (hibits << 4u)) - 32;
+            int sc = load_i8(base + 192u + part * 8u + is + group * 2u);
+            acc += d * float(sc) * float(q) * x[x0 + i];
+        }
+    }
+
+    partial[tid] = acc;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            partial[tid] += partial[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        y[row] = partial[0];
+    }
+}

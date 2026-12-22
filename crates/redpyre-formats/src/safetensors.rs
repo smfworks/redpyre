@@ -1,8 +1,8 @@
-//! Zero-copy Safetensors loader.
+//! Zero-copy Safetensors loader, including sharded Hugging Face directories.
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use memmap2::Mmap;
 use serde::Deserialize;
@@ -225,4 +225,190 @@ fn checked_shape_product(shape: &[usize]) -> Result<usize> {
             .ok_or_else(|| FormatError::Safetensors("shape product overflow".into()))?;
     }
     Ok(n)
+}
+
+const MAX_SHARDS: usize = 4096;
+const MAX_WEIGHT_MAP: usize = 1_000_000;
+
+#[derive(Debug, Deserialize)]
+struct SafetensorsIndex {
+    weight_map: HashMap<String, String>,
+}
+
+/// Single-file or sharded Safetensors archive with a uniform tensor lookup API.
+pub struct SafetensorsArchive {
+    shards: Vec<SafetensorsFile>,
+    /// Tensor name -> (shard index, tensor name inside that shard).
+    index: HashMap<String, (usize, String)>,
+}
+
+impl SafetensorsArchive {
+    pub fn open_file(path: impl AsRef<Path>) -> Result<Self> {
+        let file = SafetensorsFile::open(path)?;
+        Ok(Self::from_single(file))
+    }
+
+    pub fn from_single(file: SafetensorsFile) -> Self {
+        let mut index = HashMap::new();
+        for t in &file.tensors {
+            index.insert(t.name.clone(), (0, t.name.clone()));
+        }
+        Self {
+            shards: vec![file],
+            index,
+        }
+    }
+
+    /// Open a Hugging Face model directory: `model.safetensors` or
+    /// `model.safetensors.index.json` plus shard files.
+    pub fn open_dir(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        let single = dir.join("model.safetensors");
+        if single.is_file() {
+            return Self::open_file(single);
+        }
+        let index_path = dir.join("model.safetensors.index.json");
+        if index_path.is_file() {
+            return Self::open_sharded(dir, &index_path);
+        }
+        Err(FormatError::Safetensors(format!(
+            "no model.safetensors or model.safetensors.index.json in {}",
+            dir.display()
+        )))
+    }
+
+    pub fn open_sharded(dir: &Path, index_path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(index_path)?;
+        let parsed: SafetensorsIndex = serde_json::from_str(&text)?;
+        if parsed.weight_map.is_empty() {
+            return Err(FormatError::Safetensors(
+                "safetensors index weight_map is empty".into(),
+            ));
+        }
+        if parsed.weight_map.len() > MAX_WEIGHT_MAP {
+            return Err(FormatError::Safetensors(format!(
+                "safetensors index weight_map length {} exceeds limit",
+                parsed.weight_map.len()
+            )));
+        }
+
+        let mut shard_order: Vec<String> = Vec::new();
+        let mut shard_ids: HashMap<String, usize> = HashMap::new();
+        for shard_name in parsed.weight_map.values() {
+            validate_shard_name(shard_name)?;
+            if !shard_ids.contains_key(shard_name) {
+                if shard_order.len() >= MAX_SHARDS {
+                    return Err(FormatError::Safetensors(format!(
+                        "safetensors shard count exceeds {MAX_SHARDS}"
+                    )));
+                }
+                shard_ids.insert(shard_name.clone(), shard_order.len());
+                shard_order.push(shard_name.clone());
+            }
+        }
+
+        let mut shards = Vec::with_capacity(shard_order.len());
+        for name in &shard_order {
+            let path = resolve_shard_path(dir, name)?;
+            shards.push(SafetensorsFile::open(&path)?);
+        }
+
+        let mut index = HashMap::new();
+        for (tensor, shard_name) in parsed.weight_map {
+            let shard_idx = *shard_ids.get(&shard_name).ok_or_else(|| {
+                FormatError::Safetensors(format!("missing shard mapping for '{tensor}'"))
+            })?;
+            if shards[shard_idx].tensor(&tensor).is_none() {
+                return Err(FormatError::Safetensors(format!(
+                    "tensor '{tensor}' listed in index is missing from shard '{shard_name}'"
+                )));
+            }
+            index.insert(tensor.clone(), (shard_idx, tensor));
+        }
+
+        Ok(Self { shards, index })
+    }
+
+    pub fn tensor(&self, name: &str) -> Option<&SafeTensor> {
+        let (shard, key) = self.index.get(name)?;
+        self.shards.get(*shard)?.tensor(key)
+    }
+
+    pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
+        let (shard, key) = self
+            .index
+            .get(name)
+            .ok_or_else(|| FormatError::Safetensors(format!("missing tensor '{name}'")))?;
+        self.shards
+            .get(*shard)
+            .ok_or_else(|| FormatError::Safetensors("shard index out of range".into()))?
+            .tensor_bytes(key)
+    }
+
+    pub fn dequantize(&self, name: &str) -> Result<Vec<f32>> {
+        let t = self
+            .tensor(name)
+            .ok_or_else(|| FormatError::Safetensors(format!("missing tensor '{name}'")))?;
+        let bytes = self.tensor_bytes(name)?;
+        let n = t.n_elements();
+        match t.dtype {
+            SafeDtype::F32 => dequant_f32(bytes, n),
+            SafeDtype::F16 => dequant_f16(bytes, n),
+            SafeDtype::Bf16 => dequant_bf16(bytes, n),
+            other => Err(FormatError::UnsupportedDtype(other.name().into())),
+        }
+    }
+
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+}
+
+fn validate_shard_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(FormatError::Safetensors(
+            "empty shard filename in weight_map".into(),
+        ));
+    }
+    if name.contains('\0') {
+        return Err(FormatError::Safetensors(
+            "shard filename contains NUL".into(),
+        ));
+    }
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return Err(FormatError::Safetensors(format!(
+            "absolute shard path rejected: {name}"
+        )));
+    }
+    for component in path.components() {
+        match component {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(FormatError::Safetensors(format!(
+                    "path traversal rejected in shard name '{name}'"
+                )));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(FormatError::Safetensors(format!(
+                    "absolute shard path rejected: {name}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_shard_path(dir: &Path, name: &str) -> Result<PathBuf> {
+    validate_shard_name(name)?;
+    let joined = dir.join(name);
+    if let (Ok(dir_canon), Ok(file_canon)) = (dir.canonicalize(), joined.canonicalize()) {
+        if !file_canon.starts_with(&dir_canon) {
+            return Err(FormatError::Safetensors(format!(
+                "shard '{name}' resolves outside model directory"
+            )));
+        }
+        return Ok(file_canon);
+    }
+    Ok(joined)
 }

@@ -11,6 +11,8 @@ const SHADERS: &[&str] = &[
     "matvec_f32",
     "matvec_q8_0",
     "matvec_q4_k",
+    "matvec_q5_k",
+    "matvec_q6_k",
 ];
 
 fn manifest() -> PathBuf {
@@ -89,4 +91,34 @@ fn which(bin: &str) -> bool {
 fn vulkan_probe_does_not_panic() {
     let report = redpyre_vk::probe_report();
     let _ = report.vulkan_available;
+}
+
+#[test]
+fn probe_subgroup_range_is_consistent_with_default() {
+    let report = redpyre_vk::probe_report();
+    if !report.vulkan_available {
+        if std::env::var("REDPYRE_REQUIRE_VULKAN").ok().as_deref() == Some("1") {
+            panic!(
+                "REDPYRE_REQUIRE_VULKAN=1 but Vulkan is unavailable: {:?}",
+                report.loader_error
+            );
+        }
+        return;
+    }
+    for d in &report.devices {
+        assert!(d.subgroup_size > 0, "{} reported subgroup size 0", d.name);
+        if let (Some(min), Some(max)) = (d.min_subgroup_size, d.max_subgroup_size) {
+            assert!(
+                min > 0 && max >= min,
+                "{} invalid subgroup range {min}..{max}",
+                d.name
+            );
+            assert!(
+                d.subgroup_size >= min && d.subgroup_size <= max,
+                "{} default subgroup {} outside queried range {min}..{max}",
+                d.name,
+                d.subgroup_size
+            );
+        }
+    }
 }
