@@ -1,0 +1,18 @@
+[package]
+name = "redpyre-vk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Vulkan / Mesa RADV compute backend for RedPyre"
+build = "build.rs"
+
+[dependencies]
+thiserror.workspace = true
+ash.workspace = true
+half.workspace = true
+redpyre-hal.workspace = true
+redpyre-formats.workspace = true
+
+[build-dependencies]

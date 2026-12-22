@@ -1,0 +1,13 @@
+[package]
+name = "redpyre-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Narrow compute HAL and CPU reference backend for RedPyre"
+
+[dependencies]
+thiserror.workspace = true
+half.workspace = true
+redpyre-formats.workspace = true

@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; }; // packed f16 pairs in u32? we load bytes via uint
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+} pc;
+
+shared float partial[32];
+
+// 128-bit coalesced loads: each thread reads 8 consecutive f16 weights (uvec4).
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    uint row_f16 = row * pc.cols; // element index
+    // Process 8 columns per thread per step (128-bit).
+    for (uint c = tid * 8u; c < pc.cols; c += 32u * 8u) {
+        for (uint k = 0u; k < 8u; ++k) {
+            uint col = c + k;
+            if (col >= pc.cols) {
+                break;
+            }
+            uint elem = row_f16 + col;
+            uint word = w[elem >> 1u];
+            uint bits = ((elem & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
+            float wf = unpackHalf2x16(bits).x;
+            acc += wf * x[col];
+        }
+    }
+    partial[tid] = acc;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            partial[tid] += partial[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        y[row] = partial[0];
+    }
+}

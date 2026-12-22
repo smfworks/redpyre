@@ -1,0 +1,22 @@
+[package]
+name = "redpyre-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Dense and MoE transformer runtime for RedPyre"
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+half.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+redpyre-hal.workspace = true
+redpyre-formats.workspace = true
+redpyre-vk.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

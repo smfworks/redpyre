@@ -1,0 +1,21 @@
+[package]
+name = "redpyre-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "RedPyre command-line interface"
+default-run = "redpyre"
+
+[[bin]]
+name = "redpyre"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+redpyre-core.workspace = true
+redpyre-hal.workspace = true
+redpyre-vk.workspace = true
+redpyre-formats.workspace = true

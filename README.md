@@ -1,2 +1,82 @@
-# redpyre
-MIT-licensed Rust + Vulkan (ash/SPIR-V) LLM inference engine engineered for AMD Strix Halo (gfx1151 / RDNA 3.5) unified memory.
+<p align="center">
+  <img src="docs/assets/redpyre-hero.jpg" alt="RedPyre" width="100%" />
+</p>
+
+# RedPyre
+
+> [!WARNING]
+> **Early Development.** RedPyre is in **early development**. Phase 1 is an active build: APIs, shaders, and the CLI are evolving rapidly, and the engine is not yet production-ready.
+
+MIT-licensed Rust + Vulkan (`ash` / SPIR-V) LLM inference engine engineered for **AMD Strix Halo** (`gfx1151` / RDNA 3.5, Radeon 8060S, 40 CUs, unified LPDDR5X-8000).
+
+Phase 1 is a verified single-stream Dense + MoE engine: Vulkan/RADV primary backend, CPU reference backend for headless CI, zero-copy GGUF v3 and Safetensors loaders, Wave32 fused-dequant matvec shaders, GQA attention, and a `redpyre` CLI.
+
+## Architecture
+
+```
+redpyre-cli          probe / run / bench / verify
+    │
+redpyre-core         Dense Llama/Qwen + MoE runtime, KV cache, sampling, tokenizer
+    │
+redpyre-hal          ~18-op ComputeBackend trait
+    ├── CPU reference (always available)
+    └── redpyre-vk   Vulkan / Mesa RADV (`ash`)
+redpyre-formats      GGUF v3 + Safetensors mmap loaders, Q8_0 / Q4_K dequant
+```
+
+The HAL stays narrow so Phase 4 can add an optional HIP/`rocWMMA` backend without rewriting the scheduler, KV cache, or model graphs.
+
+Target decode is memory-bandwidth bound. The Phase 1 roofline uses the measured **210 GB/s** GPU ceiling on Strix Halo. Prefill WMMA, paged KV, FITQ, and speculative decoding land in later phases.
+
+## Target hardware
+
+- APU: AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 40 CUs, Wave32, 32 MiB Infinity Cache)
+- Memory: unified LPDDR5X-8000; keep the BIOS UMA carve-out small and size GTT for GPU-allocatable RAM
+- Host: Omarchy Linux; Mesa RADV; `glslc` or `glslangValidator` optional at build time (precompiled SPIR-V is vendored)
+
+## Build
+
+```bash
+cargo build --release
+```
+
+`cargo build` and `cargo test` succeed without a Vulkan GPU. If `glslc` or `glslangValidator` is present, shaders are rebuilt; otherwise the checked-in SPIR-V blobs are used.
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+## CLI
+
+```bash
+# Capabilities: Vulkan devices, heaps, Wave32 subgroup, cooperative matrix, UMA/GTT
+./target/release/redpyre probe
+
+# Generation (CPU reference or Vulkan)
+./target/release/redpyre run --model model.gguf --prompt "Hello" --max-tokens 64 --backend vk
+
+# Roofline: pp/tg tok/s, effective GB/s, % of 210 GB/s
+./target/release/redpyre bench --model model.gguf --pp 512 --tg 128 --backend vk
+
+# Correctness vs CPU reference: max abs diff, cosine, KL, greedy token match
+./target/release/redpyre verify --model model.gguf --backend vk
+```
+
+Supported Phase 1 weights: GGUF `F32` / `F16` / `BF16` / `Q8_0` / `Q4_K`, Safetensors `F32` / `F16` / `BF16`.
+
+Phase 1 attention is limited to 2048 tokens so the GQA shader stays within the
+Vulkan guaranteed 16 KiB of workgroup shared memory. Contexts past that limit
+return an error.
+
+Mapped GGUF/Safetensors files must not be truncated or rewritten while loaded.
+
+## Credits
+
+See [CREDITS.md](CREDITS.md) for GGUF/GGML format and quantization attribution,
+Safetensors, and dependency licenses.
+
+## License
+
+MIT — Copyright 2026 SMF Works / Michael Gannotti. See [LICENSE](LICENSE).
+

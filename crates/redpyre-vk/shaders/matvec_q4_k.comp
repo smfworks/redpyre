@@ -1,0 +1,91 @@
+#version 460
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+} pc;
+
+shared float partial[32];
+
+uint load_u8(uint byte_off) {
+    uint word = w[byte_off >> 2u];
+    uint shift = (byte_off & 3u) * 8u;
+    return (word >> shift) & 0xFFu;
+}
+
+uint load_u16(uint byte_off) {
+    return load_u8(byte_off) | (load_u8(byte_off + 1u) << 8u);
+}
+
+void scale_min(uint scales_off, uint j, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = load_u8(scales_off + j) & 63u;
+        mn = load_u8(scales_off + j + 4u) & 63u;
+    } else {
+        uint qjm4 = load_u8(scales_off + j - 4u);
+        uint qj = load_u8(scales_off + j);
+        uint qjp4 = load_u8(scales_off + j + 4u);
+        sc = (qjp4 & 0x0Fu) | ((qjm4 >> 6u) << 4u);
+        mn = (qjp4 >> 4u) | ((qj >> 6u) << 4u);
+    }
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint n_blocks = pc.cols / 256u;
+    uint row_bytes = n_blocks * 144u;
+    uint row_off = row * row_bytes;
+    float acc = 0.0;
+
+    for (uint b = tid; b < n_blocks; b += 32u) {
+        uint base = row_off + b * 144u;
+        float d = unpackHalf2x16(load_u16(base)).x;
+        float dmin = unpackHalf2x16(load_u16(base + 2u)).x;
+        uint scales_off = base + 4u;
+        uint qs_off = base + 16u;
+        uint x0 = b * 256u;
+        uint is = 0u;
+        uint qoff = 0u;
+        uint yoff = 0u;
+        for (uint group = 0u; group < 4u; ++group) {
+            uint sc1; uint m1; uint sc2; uint m2;
+            scale_min(scales_off, is, sc1, m1);
+            scale_min(scales_off, is + 1u, sc2, m2);
+            float d1 = d * float(sc1);
+            float min1 = dmin * float(m1);
+            float d2 = d * float(sc2);
+            float min2 = dmin * float(m2);
+            for (uint l = 0u; l < 32u; ++l) {
+                uint qbyte = load_u8(qs_off + qoff + l);
+                float w1 = d1 * float(qbyte & 0x0Fu) - min1;
+                float w2 = d2 * float(qbyte >> 4u) - min2;
+                acc += w1 * x[x0 + yoff + l];
+                acc += w2 * x[x0 + yoff + 32u + l];
+            }
+            qoff += 32u;
+            is += 2u;
+            yoff += 64u;
+        }
+    }
+    partial[tid] = acc;
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            partial[tid] += partial[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        y[row] = partial[0];
+    }
+}
