@@ -91,6 +91,8 @@ fn kind_to_dtype(kind: MatvecKind) -> GgmlType {
         MatvecKind::Bf16 => GgmlType::Bf16,
         MatvecKind::Q8_0 => GgmlType::Q8_0,
         MatvecKind::Q4K => GgmlType::Q4K,
+        MatvecKind::Q5K => GgmlType::Q5K,
+        MatvecKind::Q6K => GgmlType::Q6K,
     }
 }
 

@@ -21,7 +21,7 @@ redpyre-core         Dense Llama/Qwen + MoE runtime, KV cache, sampling, tokeniz
 redpyre-hal          ~18-op ComputeBackend trait
     ├── CPU reference (always available)
     └── redpyre-vk   Vulkan / Mesa RADV (`ash`)
-redpyre-formats      GGUF v3 + Safetensors mmap loaders, Q8_0 / Q4_K dequant
+redpyre-formats      GGUF v3 + Safetensors mmap loaders, Q8_0 / Q4_K / Q5_K / Q6_K dequant
 ```
 
 The HAL stays narrow so Phase 4 can add an optional HIP/`rocWMMA` backend without rewriting the scheduler, KV cache, or model graphs.
@@ -63,7 +63,7 @@ cargo clippy --workspace --all-targets
 ./target/release/redpyre verify --model model.gguf --backend vk
 ```
 
-Supported Phase 1 weights: GGUF `F32` / `F16` / `BF16` / `Q8_0` / `Q4_K`, Safetensors `F32` / `F16` / `BF16`.
+Supported weights: GGUF `F32` / `F16` / `BF16` / `Q8_0` / `Q4_K` / `Q5_K` / `Q6_K`, Safetensors `F32` / `F16` / `BF16` (including sharded `model.safetensors.index.json` directories). Qwen3 / Qwen3-MoE per-head Q/K RMSNorm is applied before RoPE.
 
 Phase 1 attention is limited to 2048 tokens so the GQA shader stays within the
 Vulkan guaranteed 16 KiB of workgroup shared memory. Contexts past that limit

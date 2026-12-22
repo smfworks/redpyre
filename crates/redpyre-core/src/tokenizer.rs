@@ -5,6 +5,10 @@ use redpyre_formats::GgufFile;
 
 use crate::error_map::error_map;
 
+/// GGML token types stored in `tokenizer.ggml.token_type`.
+const TOKEN_TYPE_CONTROL: i64 = 3;
+const TOKEN_TYPE_USER_DEFINED: i64 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenizerKind {
     /// GPT-2 / Qwen byte-level BPE (`tokenizer.ggml.model = gpt2`).
@@ -27,6 +31,10 @@ pub struct Tokenizer {
     scores: Vec<f32>,
     byte_encoder: [char; 256],
     byte_decoder: HashMap<char, u8>,
+    /// Special / added tokens matched atomically before BPE/SPM.
+    specials: Vec<(String, u32)>,
+    special_ids: Vec<bool>,
+    stop_ids: Vec<u32>,
 }
 
 impl Tokenizer {
@@ -36,7 +44,7 @@ impl Tokenizer {
             vocab.insert(t.clone(), i as u32);
         }
         let (byte_encoder, byte_decoder) = gpt2_bytes();
-        Self {
+        let mut tok = Self {
             tokens,
             bos: Some(1),
             eos: Some(2),
@@ -47,7 +55,13 @@ impl Tokenizer {
             scores: Vec::new(),
             byte_encoder,
             byte_decoder,
-        }
+            specials: Vec::new(),
+            special_ids: Vec::new(),
+            stop_ids: Vec::new(),
+        };
+        tok.rebuild_specials_from_vocab();
+        tok.collect_stop_ids();
+        tok
     }
 
     pub fn from_gguf(g: &GgufFile) -> redpyre_hal::Result<Self> {
@@ -92,6 +106,15 @@ impl Tokenizer {
                 }
             }
         }
+        if let Some(types) = g
+            .metadata
+            .get("tokenizer.ggml.token_type")
+            .and_then(|v| v.as_i64_array())
+        {
+            tok.apply_token_types(&types);
+        } else {
+            tok.rebuild_specials_from_vocab();
+        }
         let model = g.metadata_str("tokenizer.ggml.model").unwrap_or("");
         tok.kind = if model == "gpt2" || (!tok.merges.is_empty() && model != "llama") {
             TokenizerKind::ByteBpe
@@ -102,6 +125,7 @@ impl Tokenizer {
         } else {
             TokenizerKind::Vocab
         };
+        tok.collect_stop_ids();
         Ok(tok)
     }
 
@@ -121,6 +145,7 @@ impl Tokenizer {
             .iter()
             .filter_map(|(k, val)| Some((k.clone(), val.as_u64()? as u32)))
             .collect();
+        let mut added_specials: Vec<(String, u32, bool)> = Vec::new();
         if let Some(added) = v.get("added_tokens").and_then(|x| x.as_array()) {
             for item in added {
                 if let (Some(content), Some(id)) = (
@@ -128,6 +153,11 @@ impl Tokenizer {
                     item.get("id").and_then(|i| i.as_u64()),
                 ) {
                     pairs.push((content.to_string(), id as u32));
+                    let special = item
+                        .get("special")
+                        .and_then(|s| s.as_bool())
+                        .unwrap_or(true);
+                    added_specials.push((content.to_string(), id as u32, special));
                 }
             }
         }
@@ -166,7 +196,47 @@ impl Tokenizer {
             TokenizerKind::ByteBpe
         };
         tok.add_bos = false;
+        tok.bos = None;
+        tok.eos = None;
+        for (content, id, special) in added_specials {
+            if special || is_special_piece(&content) {
+                tok.mark_special(id, &content);
+            }
+        }
+        tok.rebuild_specials_from_vocab();
+        tok.eos = tok
+            .lookup_token("<|im_end|>")
+            .or_else(|| tok.lookup_token("<|endoftext|>"))
+            .or_else(|| tok.lookup_token("<|eot_id|>"))
+            .or_else(|| tok.lookup_token("</s>"));
+        tok.collect_stop_ids();
         Ok(tok)
+    }
+
+    /// Merge EOS / stop IDs from Hugging Face `config.json` / `generation_config.json`.
+    pub fn ingest_hf_stop_ids(&mut self, json: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+            return;
+        };
+        if let Some(eos) = v.get("eos_token_id") {
+            for id in json_token_ids(eos) {
+                self.add_stop_id(id);
+            }
+        }
+        if let Some(eos) = v.get("eos_token_ids") {
+            for id in json_token_ids(eos) {
+                self.add_stop_id(id);
+            }
+        }
+        self.collect_stop_ids();
+    }
+
+    pub fn is_stop(&self, id: u32) -> bool {
+        self.stop_ids.contains(&id)
+    }
+
+    pub fn stop_ids(&self) -> &[u32] {
+        &self.stop_ids
     }
 
     pub fn encode(&self, text: &str) -> redpyre_hal::Result<Vec<u32>> {
@@ -181,10 +251,20 @@ impl Tokenizer {
                 }
             }
         }
-        match self.kind {
-            TokenizerKind::ByteBpe => out.extend(self.encode_byte_bpe(text)?),
-            TokenizerKind::SentencePiece => out.extend(self.encode_spm(text)?),
-            TokenizerKind::Vocab => out.extend(self.encode_vocab(text)?),
+        for piece in self.split_specials(text) {
+            match piece {
+                TextPiece::Special(id) => out.push(id),
+                TextPiece::Raw(span) => {
+                    if span.is_empty() {
+                        continue;
+                    }
+                    match self.kind {
+                        TokenizerKind::ByteBpe => out.extend(self.encode_byte_bpe(span)?),
+                        TokenizerKind::SentencePiece => out.extend(self.encode_spm(span)?),
+                        TokenizerKind::Vocab => out.extend(self.encode_vocab(span)?),
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -296,17 +376,34 @@ impl Tokenizer {
     }
 
     pub fn decode(&self, ids: &[u32]) -> String {
+        self.decode_with_specials(ids, false)
+    }
+
+    pub fn decode_with_specials(&self, ids: &[u32], keep_specials: bool) -> String {
         match self.kind {
-            TokenizerKind::ByteBpe => self.decode_byte_bpe(ids),
-            TokenizerKind::SentencePiece => self.decode_spm(ids),
-            TokenizerKind::Vocab => self.decode_vocab(ids),
+            TokenizerKind::ByteBpe => self.decode_byte_bpe(ids, keep_specials),
+            TokenizerKind::SentencePiece => self.decode_spm(ids, keep_specials),
+            TokenizerKind::Vocab => self.decode_vocab(ids, keep_specials),
         }
     }
 
-    fn decode_vocab(&self, ids: &[u32]) -> String {
+    fn skip_id(&self, id: u32, keep_specials: bool) -> bool {
+        if Some(id) == self.bos {
+            return true;
+        }
+        if self.is_stop(id) {
+            return !keep_specials;
+        }
+        if !keep_specials && self.special_ids.get(id as usize).copied().unwrap_or(false) {
+            return true;
+        }
+        false
+    }
+
+    fn decode_vocab(&self, ids: &[u32], keep_specials: bool) -> String {
         let mut s = String::new();
         for &id in ids {
-            if Some(id) == self.bos || Some(id) == self.eos {
+            if self.skip_id(id, keep_specials) {
                 continue;
             }
             if let Some(tok) = self.tokens.get(id as usize) {
@@ -316,13 +413,17 @@ impl Tokenizer {
         s
     }
 
-    fn decode_byte_bpe(&self, ids: &[u32]) -> String {
+    fn decode_byte_bpe(&self, ids: &[u32], keep_specials: bool) -> String {
         let mut bytes = Vec::new();
         for &id in ids {
-            if Some(id) == self.bos || Some(id) == self.eos {
+            if self.skip_id(id, keep_specials) {
                 continue;
             }
             if let Some(tok) = self.tokens.get(id as usize) {
+                if self.special_ids.get(id as usize).copied().unwrap_or(false) {
+                    bytes.extend(tok.as_bytes());
+                    continue;
+                }
                 for ch in tok.chars() {
                     if let Some(&b) = self.byte_decoder.get(&ch) {
                         bytes.push(b);
@@ -335,10 +436,10 @@ impl Tokenizer {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    fn decode_spm(&self, ids: &[u32]) -> String {
+    fn decode_spm(&self, ids: &[u32], keep_specials: bool) -> String {
         let mut bytes = Vec::new();
         for &id in ids {
-            if Some(id) == self.bos || Some(id) == self.eos {
+            if self.skip_id(id, keep_specials) {
                 continue;
             }
             let Some(tok) = self.tokens.get(id as usize) else {
@@ -353,6 +454,160 @@ impl Tokenizer {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         text.strip_prefix(' ').unwrap_or(&text).to_string()
     }
+
+    fn apply_token_types(&mut self, types: &[i64]) {
+        self.special_ids = vec![false; self.tokens.len()];
+        for (i, ty) in types.iter().enumerate() {
+            if i >= self.tokens.len() {
+                break;
+            }
+            if *ty == TOKEN_TYPE_CONTROL || *ty == TOKEN_TYPE_USER_DEFINED {
+                self.special_ids[i] = true;
+            }
+        }
+        self.rebuild_specials_from_vocab();
+    }
+
+    fn rebuild_specials_from_vocab(&mut self) {
+        if self.special_ids.len() != self.tokens.len() {
+            self.special_ids = vec![false; self.tokens.len()];
+        }
+        for (i, tok) in self.tokens.iter().enumerate() {
+            if is_special_piece(tok) {
+                self.special_ids[i] = true;
+            }
+        }
+        let mut specials: Vec<(String, u32)> = self
+            .tokens
+            .iter()
+            .enumerate()
+            .filter(|(i, tok)| {
+                !tok.is_empty()
+                    && (self.special_ids.get(*i).copied().unwrap_or(false) || is_special_piece(tok))
+            })
+            .map(|(i, tok)| (tok.clone(), i as u32))
+            .collect();
+        specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then(a.1.cmp(&b.1)));
+        specials.dedup_by(|a, b| a.0 == b.0);
+        self.specials = specials;
+    }
+
+    fn mark_special(&mut self, id: u32, content: &str) {
+        if self.special_ids.len() != self.tokens.len() {
+            self.special_ids = vec![false; self.tokens.len()];
+        }
+        if let Some(slot) = self.special_ids.get_mut(id as usize) {
+            *slot = true;
+        }
+        if (id as usize) < self.tokens.len() && self.tokens[id as usize].is_empty() {
+            self.tokens[id as usize] = content.to_string();
+            self.vocab.insert(content.to_string(), id);
+        }
+    }
+
+    fn collect_stop_ids(&mut self) {
+        let mut ids = self.stop_ids.clone();
+        if let Some(eos) = self.eos {
+            ids.push(eos);
+        }
+        for name in [
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|endoftext|>",
+            "<|end_of_text|>",
+            "</s>",
+            "<|eom_id|>",
+        ] {
+            if let Some(id) = self.lookup_token(name) {
+                ids.push(id);
+            }
+        }
+        ids.retain(|&id| (id as usize) < self.tokens.len());
+        ids.sort_unstable();
+        ids.dedup();
+        self.stop_ids = ids;
+        if self.eos.is_none() {
+            self.eos = self.stop_ids.first().copied();
+        }
+    }
+
+    fn add_stop_id(&mut self, id: u32) {
+        if (id as usize) < self.tokens.len() && !self.stop_ids.contains(&id) {
+            self.stop_ids.push(id);
+        }
+        if self.eos.is_none() {
+            self.eos = Some(id);
+        }
+    }
+
+    fn lookup_token(&self, name: &str) -> Option<u32> {
+        self.vocab.get(name).copied()
+    }
+
+    fn split_specials<'a>(&self, text: &'a str) -> Vec<TextPiece<'a>> {
+        if self.specials.is_empty() || text.is_empty() {
+            return vec![TextPiece::Raw(text)];
+        }
+        let mut out = Vec::new();
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        let mut raw_start = 0usize;
+        while i < bytes.len() {
+            let mut matched: Option<(usize, u32)> = None;
+            for (piece, id) in &self.specials {
+                let p = piece.as_bytes();
+                if i + p.len() <= bytes.len() && &bytes[i..i + p.len()] == p {
+                    matched = Some((p.len(), *id));
+                    break;
+                }
+            }
+            if let Some((len, id)) = matched {
+                if raw_start < i {
+                    out.push(TextPiece::Raw(&text[raw_start..i]));
+                }
+                out.push(TextPiece::Special(id));
+                i += len;
+                raw_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if raw_start < text.len() {
+            out.push(TextPiece::Raw(&text[raw_start..]));
+        }
+        out
+    }
+}
+
+enum TextPiece<'a> {
+    Special(u32),
+    Raw(&'a str),
+}
+
+fn is_special_piece(tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    if tok.starts_with("<|") && tok.ends_with("|>") {
+        return true;
+    }
+    matches!(
+        tok,
+        "<s>" | "</s>" | "<unk>" | "<pad>" | "<mask>" | "<|endoftext|>"
+    )
+}
+
+fn json_token_ids(v: &serde_json::Value) -> Vec<u32> {
+    if let Some(n) = v.as_u64() {
+        return vec![n as u32];
+    }
+    if let Some(arr) = v.as_array() {
+        return arr
+            .iter()
+            .filter_map(|x| x.as_u64().map(|n| n as u32))
+            .collect();
+    }
+    Vec::new()
 }
 
 fn split_merge(m: &str) -> Option<(String, String)> {

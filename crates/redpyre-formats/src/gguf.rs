@@ -104,6 +104,11 @@ impl GgufValue {
         self.as_array()
             .map(|arr| arr.iter().filter_map(GgufValue::as_f32).collect())
     }
+
+    pub fn as_i64_array(&self) -> Option<Vec<i64>> {
+        self.as_array()
+            .map(|arr| arr.iter().filter_map(GgufValue::as_i64).collect())
+    }
 }
 
 #[derive(Debug, Clone)]

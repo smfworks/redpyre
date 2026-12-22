@@ -28,6 +28,12 @@ pub struct ModelConfig {
     pub n_ff_shared: usize,
     pub head_dim: usize,
     pub rope_kind: RopeKind,
+    pub qk_norm: bool,
+}
+
+pub fn arch_uses_qk_norm(architecture: &str) -> bool {
+    let a = architecture.to_ascii_lowercase();
+    a == "qwen3" || a == "qwen3moe" || a == "qwen3_moe" || a.starts_with("qwen3")
 }
 
 pub fn rope_kind_for_arch(architecture: &str) -> RopeKind {
@@ -135,6 +141,7 @@ impl ModelConfig {
         } else {
             ArchKind::Dense
         };
+        let qk_norm = arch_uses_qk_norm(&architecture);
         Ok(Self {
             rope_kind: rope_kind_for_arch(&architecture),
             architecture,
@@ -152,6 +159,7 @@ impl ModelConfig {
             n_expert_used: n_expert_used.max(1),
             n_ff_shared,
             head_dim,
+            qk_norm,
         })
     }
 
@@ -170,11 +178,13 @@ impl ModelConfig {
             .clone()
             .or_else(|| v.architectures.as_ref().and_then(|a| a.first().cloned()))
             .unwrap_or_else(|| "llama".into());
-        let kind = if n_expert > 0 {
+        let arch_l = architecture.to_ascii_lowercase();
+        let kind = if n_expert > 0 || arch_l.contains("moe") {
             ArchKind::Moe
         } else {
             ArchKind::Dense
         };
+        let qk_norm = arch_uses_qk_norm(&architecture);
         Ok(Self {
             rope_kind: rope_kind_for_arch(&architecture),
             architecture,
@@ -192,6 +202,7 @@ impl ModelConfig {
             n_expert_used: v.num_experts_per_tok.unwrap_or(1),
             n_ff_shared: v.shared_expert_intermediate_size.unwrap_or(0),
             head_dim: v.head_dim.unwrap_or(n_embd / n_head.max(1)),
+            qk_norm,
         })
     }
 

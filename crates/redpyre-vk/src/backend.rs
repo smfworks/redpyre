@@ -22,6 +22,8 @@ const SHADER_MV_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_f3
 const SHADER_MV_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_f16.spv"));
 const SHADER_MV_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q8_0.spv"));
 const SHADER_MV_Q4K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q4_k.spv"));
+const SHADER_MV_Q5K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q5_k.spv"));
+const SHADER_MV_Q6K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q6_k.spv"));
 
 struct AllocState {
     _entry: Entry,
@@ -114,6 +116,8 @@ struct Pipelines {
     mv_f16: Pipe,
     mv_q8: Pipe,
     mv_q4k: Pipe,
+    mv_q5k: Pipe,
+    mv_q6k: Pipe,
 }
 
 struct Pipe {
@@ -306,6 +310,8 @@ impl VulkanBackend {
             mv_f16: create_pipe(&device, SHADER_MV_F16, 3, 8)?,
             mv_q8: create_pipe(&device, SHADER_MV_Q8, 3, 8)?,
             mv_q4k: create_pipe(&device, SHADER_MV_Q4K, 3, 8)?,
+            mv_q5k: create_pipe(&device, SHADER_MV_Q5K, 3, 8)?,
+            mv_q6k: create_pipe(&device, SHADER_MV_Q6K, 3, 8)?,
         };
 
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
@@ -612,6 +618,8 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.mv_f16);
             destroy_pipe(&self.device, &self.pipelines.mv_q8);
             destroy_pipe(&self.device, &self.pipelines.mv_q4k);
+            destroy_pipe(&self.device, &self.pipelines.mv_q5k);
+            destroy_pipe(&self.device, &self.pipelines.mv_q6k);
         }
     }
 }
@@ -747,6 +755,8 @@ fn kind_dtype(kind: MatvecKind) -> GgmlType {
         MatvecKind::Bf16 => GgmlType::Bf16,
         MatvecKind::Q8_0 => GgmlType::Q8_0,
         MatvecKind::Q4K => GgmlType::Q4K,
+        MatvecKind::Q5K => GgmlType::Q5K,
+        MatvecKind::Q6K => GgmlType::Q6K,
     }
 }
 
@@ -942,6 +952,8 @@ impl ComputeBackend for VulkanBackend {
             MatvecKind::F16 => &self.pipelines.mv_f16,
             MatvecKind::Q8_0 => &self.pipelines.mv_q8,
             MatvecKind::Q4K => &self.pipelines.mv_q4k,
+            MatvecKind::Q5K => &self.pipelines.mv_q5k,
+            MatvecKind::Q6K => &self.pipelines.mv_q6k,
             MatvecKind::Bf16 => {
                 return Err(HalError::Message(
                     "BF16 matvec must be uploaded as F32 at model bind".into(),

@@ -135,3 +135,80 @@ fn vulkan_runtime_drop_returns_allocations_to_baseline() {
     };
     assert_runtime_drop_releases_weights(vk, "vk-drop");
 }
+
+fn force_eos_argmax(path: &std::path::Path, eos: usize, sign: f32) {
+    let g = redpyre_formats::GgufFile::open(path).unwrap();
+    let mut w = redpyre_formats::writer::GgufWriter::new();
+    for (k, v) in &g.metadata {
+        w.add_meta(k.clone(), v.clone());
+    }
+    for t in &g.tensors {
+        if t.name == "output.weight" {
+            let n = t.n_elements();
+            let vocab = t.nrows();
+            let dim = t.ncols();
+            let mut data = vec![0u8; n * 4];
+            for row in 0..vocab {
+                let value = if row == eos {
+                    100.0 * sign
+                } else {
+                    -100.0 * sign
+                };
+                for col in 0..dim {
+                    let off = (row * dim + col) * 4;
+                    data[off..off + 4].copy_from_slice(&value.to_le_bytes());
+                }
+            }
+            w.add_tensor(t.name.clone(), t.dims.clone(), t.dtype, data);
+        } else {
+            w.add_tensor(
+                t.name.clone(),
+                t.dims.clone(),
+                t.dtype,
+                g.tensor_data(t).unwrap().to_vec(),
+            );
+        }
+    }
+    std::fs::write(path, w.to_bytes().unwrap()).unwrap();
+}
+
+#[test]
+fn generate_halts_immediately_on_eos() {
+    let path = temp_model("eos", &TinySpec::dense());
+    force_eos_argmax(&path, 2, 1.0);
+    let model = LoadedModel::load(&path).unwrap();
+    let prompt_ids = model.tokenizer.encode("ab").unwrap();
+    let mut rt = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 32).unwrap();
+    let mut logits = Vec::new();
+    for &tok in &prompt_ids {
+        logits = rt.forward_token(tok).unwrap();
+    }
+    if redpyre_core::sample::argmax(&logits) != 2 {
+        drop(rt);
+        force_eos_argmax(&path, 2, -1.0);
+    }
+    let loaded = LoadedModel::load(&path).unwrap();
+    assert!(loaded.tokenizer.is_stop(2));
+    let result = generate(
+        cpu_backend(),
+        loaded,
+        &GenerateRequest {
+            prompt: "ab".into(),
+            max_tokens: 8,
+            sample: SampleParams::greedy(),
+        },
+    )
+    .unwrap();
+    let generated = &result.tokens[result.prompt_tokens..];
+    assert_eq!(
+        generated,
+        &[2],
+        "generate must halt on the first EOS token, got {generated:?}"
+    );
+    assert!(
+        !result.text.contains("</s>"),
+        "decoded text leaked EOS: {:?}",
+        result.text
+    );
+    let _ = std::fs::remove_file(path);
+}

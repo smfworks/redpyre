@@ -95,6 +95,8 @@ pub enum MatvecKind {
     Bf16,
     Q8_0,
     Q4K,
+    Q5K,
+    Q6K,
 }
 
 impl From<GgmlType> for MatvecKind {
@@ -105,7 +107,16 @@ impl From<GgmlType> for MatvecKind {
             GgmlType::Bf16 => Self::Bf16,
             GgmlType::Q8_0 => Self::Q8_0,
             GgmlType::Q4K => Self::Q4K,
-            _ => Self::F32,
+            GgmlType::Q5K => Self::Q5K,
+            GgmlType::Q6K => Self::Q6K,
+            GgmlType::Q4_0
+            | GgmlType::Q4_1
+            | GgmlType::Q5_0
+            | GgmlType::Q5_1
+            | GgmlType::Q8_1
+            | GgmlType::Q2K
+            | GgmlType::Q3K
+            | GgmlType::Q8K => Self::F32,
         }
     }
 }

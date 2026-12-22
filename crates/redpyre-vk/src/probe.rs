@@ -41,6 +41,11 @@ pub struct DeviceProbe {
     pub api_version: String,
     pub driver_version: u32,
     pub subgroup_size: u32,
+    pub min_subgroup_size: Option<u32>,
+    pub max_subgroup_size: Option<u32>,
+    pub max_compute_workgroup_subgroups: Option<u32>,
+    pub required_subgroup_size_stages: Option<String>,
+    pub subgroup_size_control: bool,
     pub subgroup_ops: String,
     pub shader_float16: bool,
     pub shader_int8: bool,
@@ -146,8 +151,25 @@ unsafe fn probe_one(entry: &Entry, instance: &Instance, pd: vk::PhysicalDevice) 
     let has = |n: &str| extensions.iter().any(|e| e == n);
 
     let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+    let size_control =
+        has("VK_EXT_subgroup_size_control") || props.api_version >= vk::API_VERSION_1_3;
+    let mut size_ctrl = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
     let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+    if size_control {
+        props2 = props2.push_next(&mut size_ctrl);
+    }
     instance.get_physical_device_properties2(pd, &mut props2);
+    let (min_subgroup_size, max_subgroup_size, max_compute_workgroup_subgroups, required_stages) =
+        if size_control && size_ctrl.min_subgroup_size > 0 && size_ctrl.max_subgroup_size > 0 {
+            (
+                Some(size_ctrl.min_subgroup_size),
+                Some(size_ctrl.max_subgroup_size),
+                Some(size_ctrl.max_compute_workgroup_subgroups),
+                Some(format!("{:?}", size_ctrl.required_subgroup_size_stages)),
+            )
+        } else {
+            (None, None, None, None)
+        };
 
     let mut f16i8 = vk::PhysicalDeviceShaderFloat16Int8Features::default();
     let mut feats2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut f16i8);
@@ -203,6 +225,13 @@ unsafe fn probe_one(entry: &Entry, instance: &Instance, pd: vk::PhysicalDevice) 
         api_version: api,
         driver_version: props.driver_version,
         subgroup_size: subgroup.subgroup_size,
+        min_subgroup_size,
+        max_subgroup_size,
+        max_compute_workgroup_subgroups,
+        required_subgroup_size_stages: required_stages,
+        subgroup_size_control: size_control
+            && min_subgroup_size.is_some()
+            && max_subgroup_size.is_some(),
         subgroup_ops: format!("{:?}", subgroup.supported_operations),
         shader_float16: f16i8.shader_float16 == vk::TRUE,
         shader_int8: f16i8.shader_int8 == vk::TRUE,

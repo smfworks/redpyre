@@ -49,6 +49,190 @@ pub fn write_tiny_gguf(path: &Path, spec: &TinySpec) -> std::io::Result<()> {
     std::fs::write(path, bytes)
 }
 
+/// Tiny Qwen3 GGUF with per-head Q/K RMSNorm weights of length `head_dim`.
+pub fn write_tiny_qwen3_gguf(path: &Path, spec: &TinySpec) -> std::io::Result<()> {
+    std::fs::write(path, tiny_qwen3_gguf_bytes(spec))
+}
+
+pub fn tiny_qwen3_gguf_bytes(spec: &TinySpec) -> Vec<u8> {
+    let mut w = GgufWriter::new();
+    let arch = if spec.n_expert > 0 {
+        "qwen3moe"
+    } else {
+        "qwen3"
+    };
+    w.add_meta("general.architecture", GgufValue::String(arch.into()));
+    w.add_meta("general.alignment", GgufValue::U32(32));
+    w.add_meta(
+        format!("{arch}.embedding_length"),
+        GgufValue::U32(spec.n_embd as u32),
+    );
+    w.add_meta(
+        format!("{arch}.block_count"),
+        GgufValue::U32(spec.n_layer as u32),
+    );
+    w.add_meta(
+        format!("{arch}.attention.head_count"),
+        GgufValue::U32(spec.n_head as u32),
+    );
+    w.add_meta(
+        format!("{arch}.attention.head_count_kv"),
+        GgufValue::U32(spec.n_head_kv as u32),
+    );
+    w.add_meta(
+        format!("{arch}.feed_forward_length"),
+        GgufValue::U32(spec.n_ff as u32),
+    );
+    w.add_meta(format!("{arch}.context_length"), GgufValue::U32(128));
+    w.add_meta(
+        format!("{arch}.attention.layer_norm_rms_epsilon"),
+        GgufValue::F32(1e-5),
+    );
+    w.add_meta(format!("{arch}.rope.freq_base"), GgufValue::F32(10000.0));
+    w.add_meta(
+        format!("{arch}.attention.key_length"),
+        GgufValue::U32((spec.n_embd / spec.n_head) as u32),
+    );
+    if spec.n_expert > 0 {
+        w.add_meta(
+            format!("{arch}.expert_count"),
+            GgufValue::U32(spec.n_expert as u32),
+        );
+        w.add_meta(
+            format!("{arch}.expert_used_count"),
+            GgufValue::U32(spec.n_expert_used as u32),
+        );
+    }
+    let mut tokens: Vec<GgufValue> = (0..spec.n_vocab)
+        .map(|i| GgufValue::String(format!("<{i}>")))
+        .collect();
+    tokens[0] = GgufValue::String("<unk>".into());
+    tokens[1] = GgufValue::String("<s>".into());
+    tokens[2] = GgufValue::String("</s>".into());
+    for (i, slot) in tokens.iter_mut().enumerate().skip(3) {
+        let ch = char::from_u32(i as u32).unwrap_or('?');
+        if !ch.is_control() {
+            *slot = GgufValue::String(ch.to_string());
+        }
+    }
+    w.add_meta(
+        "tokenizer.ggml.model",
+        GgufValue::String("redpyre-fixture".into()),
+    );
+    w.add_meta("tokenizer.ggml.tokens", GgufValue::Array(tokens));
+    w.add_meta("tokenizer.ggml.bos_token_id", GgufValue::U32(1));
+    w.add_meta("tokenizer.ggml.eos_token_id", GgufValue::U32(2));
+    w.add_meta("tokenizer.ggml.add_bos_token", GgufValue::Bool(true));
+
+    let mut rng = Lcg(0xC0FFEE);
+    add_f32(
+        &mut w,
+        "token_embd.weight",
+        &[spec.n_embd as u64, spec.n_vocab as u64],
+        &mut rng,
+        0.02,
+    );
+    add_norm(&mut w, "output_norm.weight", spec.n_embd);
+    add_f32(
+        &mut w,
+        "output.weight",
+        &[spec.n_embd as u64, spec.n_vocab as u64],
+        &mut rng,
+        0.02,
+    );
+
+    let hd = spec.n_embd / spec.n_head;
+    for i in 0..spec.n_layer {
+        add_norm(&mut w, &format!("blk.{i}.attn_norm.weight"), spec.n_embd);
+        add_f32(
+            &mut w,
+            &format!("blk.{i}.attn_q.weight"),
+            &[spec.n_embd as u64, (spec.n_head * hd) as u64],
+            &mut rng,
+            0.02,
+        );
+        add_f32(
+            &mut w,
+            &format!("blk.{i}.attn_k.weight"),
+            &[spec.n_embd as u64, (spec.n_head_kv * hd) as u64],
+            &mut rng,
+            0.02,
+        );
+        add_f32(
+            &mut w,
+            &format!("blk.{i}.attn_v.weight"),
+            &[spec.n_embd as u64, (spec.n_head_kv * hd) as u64],
+            &mut rng,
+            0.02,
+        );
+        add_f32(
+            &mut w,
+            &format!("blk.{i}.attn_output.weight"),
+            &[(spec.n_head * hd) as u64, spec.n_embd as u64],
+            &mut rng,
+            0.02,
+        );
+        add_norm(&mut w, &format!("blk.{i}.attn_q_norm.weight"), hd);
+        add_norm(&mut w, &format!("blk.{i}.attn_k_norm.weight"), hd);
+        add_norm(&mut w, &format!("blk.{i}.ffn_norm.weight"), spec.n_embd);
+        if spec.n_expert == 0 {
+            add_f32(
+                &mut w,
+                &format!("blk.{i}.ffn_gate.weight"),
+                &[spec.n_embd as u64, spec.n_ff as u64],
+                &mut rng,
+                0.02,
+            );
+            add_f32(
+                &mut w,
+                &format!("blk.{i}.ffn_up.weight"),
+                &[spec.n_embd as u64, spec.n_ff as u64],
+                &mut rng,
+                0.02,
+            );
+            add_f32(
+                &mut w,
+                &format!("blk.{i}.ffn_down.weight"),
+                &[spec.n_ff as u64, spec.n_embd as u64],
+                &mut rng,
+                0.02,
+            );
+        } else {
+            add_f32(
+                &mut w,
+                &format!("blk.{i}.ffn_gate_inp.weight"),
+                &[spec.n_embd as u64, spec.n_expert as u64],
+                &mut rng,
+                0.02,
+            );
+            for e in 0..spec.n_expert {
+                add_f32(
+                    &mut w,
+                    &format!("blk.{i}.ffn_gate.{e}.weight"),
+                    &[spec.n_embd as u64, spec.n_ff as u64],
+                    &mut rng,
+                    0.02,
+                );
+                add_f32(
+                    &mut w,
+                    &format!("blk.{i}.ffn_up.{e}.weight"),
+                    &[spec.n_embd as u64, spec.n_ff as u64],
+                    &mut rng,
+                    0.02,
+                );
+                add_f32(
+                    &mut w,
+                    &format!("blk.{i}.ffn_down.{e}.weight"),
+                    &[spec.n_ff as u64, spec.n_embd as u64],
+                    &mut rng,
+                    0.02,
+                );
+            }
+        }
+    }
+    w.to_bytes().expect("qwen3 gguf fixture")
+}
+
 pub fn tiny_gguf_bytes(spec: &TinySpec) -> Vec<u8> {
     let mut w = GgufWriter::new();
     let arch = if spec.n_expert > 0 {

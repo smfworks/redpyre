@@ -59,7 +59,7 @@ pub fn generate(
         let next = sampler.sample(&logits);
         tokens.push(next);
         generated += 1;
-        if Some(next) == rt.model.tokenizer.eos {
+        if rt.model.tokenizer.is_stop(next) {
             break;
         }
         logits = rt.forward_token(next)?;
