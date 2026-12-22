@@ -224,10 +224,13 @@ fn max_abs(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn logits_for(bytes: &[u8], backend: std::sync::Arc<dyn redpyre_hal::ComputeBackend>) -> Vec<f32> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
-        "redpyre-nc-{}-{}.gguf",
+        "redpyre-nc-{}-logits-{}-{}.gguf",
         std::process::id(),
-        backend.info().backend
+        backend.info().backend,
+        NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&path, bytes).unwrap();
     let mut rt = Runtime::new(backend, LoadedModel::load(&path).unwrap(), 16).unwrap();
