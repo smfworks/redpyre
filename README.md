@@ -1,4 +1,11 @@
+<p align="center">
+  <img src="docs/assets/redpyre-hero.jpg" alt="RedPyre" width="100%" />
+</p>
+
 # RedPyre
+
+> [!WARNING]
+> **Early Development.** RedPyre is in **early development**. Phase 1 is an active build: APIs, shaders, and the CLI are evolving rapidly, and the engine is not yet production-ready.
 
 MIT-licensed Rust + Vulkan (`ash` / SPIR-V) LLM inference engine engineered for **AMD Strix Halo** (`gfx1151` / RDNA 3.5, Radeon 8060S, 40 CUs, unified LPDDR5X-8000).
 
