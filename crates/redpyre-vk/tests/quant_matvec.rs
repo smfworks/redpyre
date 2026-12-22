@@ -154,8 +154,16 @@ fn mxfp4_and_packed_expert_offset_matvec_parity() {
     let xb = cpu.alloc_f32(cols).unwrap();
     xb.write_f32(&x).unwrap();
     let yb = cpu.alloc_f32(rows).unwrap();
-    cpu.matvec_at(MatvecKind::Mxfp4, cw, stride, xb.as_ref(), yb.as_ref(), rows, cols)
-        .unwrap();
+    cpu.matvec_at(
+        MatvecKind::Mxfp4,
+        cw,
+        stride,
+        xb.as_ref(),
+        yb.as_ref(),
+        rows,
+        cols,
+    )
+    .unwrap();
     let cpu_y = yb.as_f32_slice().unwrap();
 
     let vw = vk.upload_weight(&packed).unwrap();
@@ -211,16 +219,32 @@ fn gemm_matches_repeated_matvec() {
     let cx = cpu.alloc_f32(n_tokens * cols).unwrap();
     cx.write_f32(&x).unwrap();
     let cy = cpu.alloc_f32(n_tokens * rows).unwrap();
-    cpu.gemm(MatvecKind::F32, cw, cx.as_ref(), cy.as_ref(), n_tokens, rows, cols)
-        .unwrap();
+    cpu.gemm(
+        MatvecKind::F32,
+        cw,
+        cx.as_ref(),
+        cy.as_ref(),
+        n_tokens,
+        rows,
+        cols,
+    )
+    .unwrap();
     let cpu_y = cy.as_f32_slice().unwrap();
 
     let vw = vk.upload_weight(&wbytes).unwrap();
     let vx = vk.alloc_f32(n_tokens * cols).unwrap();
     vx.write_f32(&x).unwrap();
     let vy = vk.alloc_f32(n_tokens * rows).unwrap();
-    vk.gemm(MatvecKind::F32, vw, vx.as_ref(), vy.as_ref(), n_tokens, rows, cols)
-        .unwrap();
+    vk.gemm(
+        MatvecKind::F32,
+        vw,
+        vx.as_ref(),
+        vy.as_ref(),
+        n_tokens,
+        rows,
+        cols,
+    )
+    .unwrap();
     let vk_y = vy.as_f32_slice().unwrap();
     vk.release_weight(vw).unwrap();
     let mut max = 0.0f32;

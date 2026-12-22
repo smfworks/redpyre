@@ -424,6 +424,10 @@ pub fn write_tiny_nemochonk_gguf(path: &Path) -> std::io::Result<()> {
 }
 
 pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
+    tiny_nemochonk_gguf_bytes_decay(0.0)
+}
+
+pub fn tiny_nemochonk_gguf_bytes_decay(decay_min: f32) -> Vec<u8> {
     let n_vocab = 128usize;
     let n_embd = 128usize;
     let n_layer = 4usize;
@@ -448,12 +452,18 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
     let n_ff_exp = [0u32, exp_ff as u32, exp_ff as u32, 0];
 
     let mut w = GgufWriter::new();
-    w.add_meta("general.architecture", GgufValue::String("nemochonk".into()));
+    w.add_meta(
+        "general.architecture",
+        GgufValue::String("nemochonk".into()),
+    );
     w.add_meta("general.alignment", GgufValue::U32(32));
     w.add_meta("nemochonk.embedding_length", GgufValue::U32(n_embd as u32));
     w.add_meta("nemochonk.block_count", GgufValue::U32(n_layer as u32));
     w.add_meta("nemochonk.context_length", GgufValue::U32(256));
-    w.add_meta("nemochonk.attention.head_count", GgufValue::U32(n_head as u32));
+    w.add_meta(
+        "nemochonk.attention.head_count",
+        GgufValue::U32(n_head as u32),
+    );
     w.add_meta(
         "nemochonk.attention.head_count_kv",
         GgufValue::Array(kv.iter().map(|v| GgufValue::U32(*v)).collect()),
@@ -466,10 +476,22 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
         "nemochonk.expert_feed_forward_length",
         GgufValue::Array(n_ff_exp.iter().map(|v| GgufValue::U32(*v)).collect()),
     );
-    w.add_meta("nemochonk.attention.key_length", GgufValue::U32(attn_dim as u32));
-    w.add_meta("nemochonk.attention.value_length", GgufValue::U32(attn_dim as u32));
-    w.add_meta("nemochonk.attention.layer_norm_rms_epsilon", GgufValue::F32(1e-5));
-    w.add_meta("nemochonk.attention.layer_norm_epsilon", GgufValue::F32(1e-6));
+    w.add_meta(
+        "nemochonk.attention.key_length",
+        GgufValue::U32(attn_dim as u32),
+    );
+    w.add_meta(
+        "nemochonk.attention.value_length",
+        GgufValue::U32(attn_dim as u32),
+    );
+    w.add_meta(
+        "nemochonk.attention.layer_norm_rms_epsilon",
+        GgufValue::F32(1e-5),
+    );
+    w.add_meta(
+        "nemochonk.attention.layer_norm_epsilon",
+        GgufValue::F32(1e-6),
+    );
     w.add_meta("nemochonk.expert_count", GgufValue::U32(n_expert as u32));
     w.add_meta("nemochonk.expert_used_count", GgufValue::U32(n_used as u32));
     w.add_meta("nemochonk.expert_shared_count", GgufValue::U32(1));
@@ -477,16 +499,38 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
     w.add_meta("nemochonk.expert_weights_norm", GgufValue::Bool(true));
     w.add_meta("nemochonk.expert_gating_func", GgufValue::U32(2));
     w.add_meta("nemochonk.moe_latent_size", GgufValue::U32(latent as u32));
-    w.add_meta("nemochonk.attention.indexer.head_count", GgufValue::U32(idx_heads as u32));
-    w.add_meta("nemochonk.attention.indexer.key_length", GgufValue::U32(idx_dim as u32));
-    w.add_meta("nemochonk.attention.indexer.top_k", GgufValue::U32(idx_top as u32));
+    w.add_meta(
+        "nemochonk.attention.indexer.head_count",
+        GgufValue::U32(idx_heads as u32),
+    );
+    w.add_meta(
+        "nemochonk.attention.indexer.key_length",
+        GgufValue::U32(idx_dim as u32),
+    );
+    w.add_meta(
+        "nemochonk.attention.indexer.top_k",
+        GgufValue::U32(idx_top as u32),
+    );
     w.add_meta("nemochonk.ssm.conv_kernel", GgufValue::U32(conv_k as u32));
-    w.add_meta("nemochonk.ssm.group_count", GgufValue::U32(ssm_heads as u32));
+    w.add_meta(
+        "nemochonk.ssm.group_count",
+        GgufValue::U32(ssm_heads as u32),
+    );
     w.add_meta("nemochonk.ssm.state_size", GgufValue::U32(ssm_state as u32));
-    w.add_meta("nemochonk.ssm.time_step_rank", GgufValue::U32(ssm_heads as u32));
+    w.add_meta(
+        "nemochonk.ssm.time_step_rank",
+        GgufValue::U32(ssm_heads as u32),
+    );
     w.add_meta("nemochonk.ssm.inner_size", GgufValue::U32(ssm_inner as u32));
-    w.add_meta("nemochonk.router_bias_space", GgufValue::String("score".into()));
-    w.add_meta("nemochonk.hyper_connection.count", GgufValue::U32(hc as u32));
+    w.add_meta("nemochonk.ssm.decay_min", GgufValue::F32(decay_min));
+    w.add_meta(
+        "nemochonk.router_bias_space",
+        GgufValue::String("score".into()),
+    );
+    w.add_meta(
+        "nemochonk.hyper_connection.count",
+        GgufValue::U32(hc as u32),
+    );
     w.add_meta("nemochonk.vocab_size", GgufValue::U32(n_vocab as u32));
 
     let (byte_encoder, _) = crate::tokenizer::gpt2_bytes_for_fixture();
@@ -504,7 +548,10 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
         }
     }
     w.add_meta("tokenizer.ggml.model", GgufValue::String("gpt2".into()));
-    w.add_meta("tokenizer.ggml.pre", GgufValue::String("tekken-num3".into()));
+    w.add_meta(
+        "tokenizer.ggml.pre",
+        GgufValue::String("tekken-num3".into()),
+    );
     w.add_meta("tokenizer.ggml.tokens", GgufValue::Array(tokens));
     // llama.cpp refuses GPT-2/Tekken vocabs that omit the merges key.
     w.add_meta("tokenizer.ggml.merges", GgufValue::Array(Vec::new()));
@@ -522,10 +569,27 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
     );
 
     let mut rng = Lcg(0xC0FFEE);
-    add_q8(&mut w, "token_embd.weight", &[n_embd as u64, n_vocab as u64], &mut rng, 0.05);
+    add_q8(
+        &mut w,
+        "token_embd.weight",
+        &[n_embd as u64, n_vocab as u64],
+        &mut rng,
+        0.05,
+    );
     add_norm(&mut w, "output_norm.weight", n_embd);
-    add_q8(&mut w, "output.weight", &[n_embd as u64, n_vocab as u64], &mut rng, 0.05);
-    add_f32_vals(&mut w, "hc_head_read.weight", &[hc as u64], &[0.4, 0.3, 0.3]);
+    add_q8(
+        &mut w,
+        "output.weight",
+        &[n_embd as u64, n_vocab as u64],
+        &mut rng,
+        0.05,
+    );
+    add_f32_vals(
+        &mut w,
+        "hc_head_read.weight",
+        &[hc as u64],
+        &[0.4, 0.3, 0.3],
+    );
 
     let conv_ch = ssm_heads * (ssm_state + 3 * (ssm_state + ssm_inner / ssm_heads));
     for i in 0..n_layer {
@@ -564,7 +628,13 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
         if kv[i] == 0 {
             let d = ssm_state * ssm_heads;
             let v = ssm_inner;
-            add_q8(&mut w, &format!("blk.{i}.attn_q.weight"), &[n_embd as u64, d as u64], &mut rng, 0.04);
+            add_q8(
+                &mut w,
+                &format!("blk.{i}.attn_q.weight"),
+                &[n_embd as u64, d as u64],
+                &mut rng,
+                0.04,
+            );
             add_q8(
                 &mut w,
                 &format!("blk.{i}.attn_k.weight"),
@@ -579,10 +649,34 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
                 &mut rng,
                 0.04,
             );
-            add_q8(&mut w, &format!("blk.{i}.attn_output.weight"), &[v as u64, n_embd as u64], &mut rng, 0.04);
-            add_q8(&mut w, &format!("blk.{i}.attn_gate.weight"), &[n_embd as u64, v as u64], &mut rng, 0.04);
-            add_f32(&mut w, &format!("blk.{i}.ssm_conv1d.weight"), &[conv_k as u64, conv_ch as u64], &mut rng, 0.1);
-            add_q8(&mut w, &format!("blk.{i}.ssm_alpha.weight"), &[n_embd as u64, ssm_heads as u64], &mut rng, 0.04);
+            add_q8(
+                &mut w,
+                &format!("blk.{i}.attn_output.weight"),
+                &[v as u64, n_embd as u64],
+                &mut rng,
+                0.04,
+            );
+            add_q8(
+                &mut w,
+                &format!("blk.{i}.attn_gate.weight"),
+                &[n_embd as u64, v as u64],
+                &mut rng,
+                0.04,
+            );
+            add_f32(
+                &mut w,
+                &format!("blk.{i}.ssm_conv1d.weight"),
+                &[conv_k as u64, conv_ch as u64],
+                &mut rng,
+                0.1,
+            );
+            add_q8(
+                &mut w,
+                &format!("blk.{i}.ssm_alpha.weight"),
+                &[n_embd as u64, ssm_heads as u64],
+                &mut rng,
+                0.04,
+            );
             add_q8(
                 &mut w,
                 &format!("blk.{i}.ssm_beta.weight"),
@@ -611,8 +705,20 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
                 &mut rng,
                 0.04,
             );
-            add_q8(&mut w, &format!("blk.{i}.attn_k.weight"), &[n_embd as u64, attn_dim as u64], &mut rng, 0.04);
-            add_q8(&mut w, &format!("blk.{i}.attn_v.weight"), &[n_embd as u64, attn_dim as u64], &mut rng, 0.04);
+            add_q8(
+                &mut w,
+                &format!("blk.{i}.attn_k.weight"),
+                &[n_embd as u64, attn_dim as u64],
+                &mut rng,
+                0.04,
+            );
+            add_q8(
+                &mut w,
+                &format!("blk.{i}.attn_v.weight"),
+                &[n_embd as u64, attn_dim as u64],
+                &mut rng,
+                0.04,
+            );
             add_q8(
                 &mut w,
                 &format!("blk.{i}.attn_output.weight"),
@@ -677,7 +783,13 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
                 &mut rng,
                 0.05,
             );
-            add_f32(&mut w, &format!("blk.{i}.exp_probs_b.bias"), &[n_expert as u64], &mut rng, 0.01);
+            add_f32(
+                &mut w,
+                &format!("blk.{i}.exp_probs_b.bias"),
+                &[n_expert as u64],
+                &mut rng,
+                0.01,
+            );
             add_q8(
                 &mut w,
                 &format!("blk.{i}.ffn_latent_down.weight"),

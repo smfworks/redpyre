@@ -1,0 +1,13 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Sb { float streams[]; };
+layout(set = 0, binding = 1) readonly buffer Wb { float w[]; };
+layout(set = 0, binding = 2) buffer Ob { float outv[]; };
+layout(push_constant) uniform PC { uint n_embd; uint hc; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_embd) return;
+    float acc = 0.0;
+    for (uint h = 0u; h < pc.hc; ++h) acc += streams[h * pc.n_embd + i] * w[h];
+    outv[i] = acc;
+}

@@ -261,6 +261,7 @@ fn cmd_run(
             },
         },
     )?;
+    // `generate` decodes only the new tokens and keeps control pieces such as [THINK].
     println!("{}", result.text);
     if dump_tokens {
         println!();

@@ -262,4 +262,275 @@ pub trait ComputeBackend: Send + Sync {
     fn axpy(&self, y: &dyn Buffer, x: &dyn Buffer, alpha: f32, n: usize) -> Result<()>;
 
     fn sync(&self) -> Result<()>;
+
+    /// RMSNorm with the weight stored in a device buffer rather than a weight handle.
+    fn rmsnorm_buf(
+        &self,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        y: &dyn Buffer,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let _ = (x, weight, y, cols, eps);
+        Err(crate::error::HalError::Message(
+            "rmsnorm_buf is not implemented for this backend".into(),
+        ))
+    }
+
+    fn layernorm(
+        &self,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        bias: &dyn Buffer,
+        y: &dyn Buffer,
+        n: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let _ = (x, weight, bias, y, n, eps);
+        Err(crate::error::HalError::Message(
+            "layernorm is not implemented for this backend".into(),
+        ))
+    }
+
+    fn l2norm_heads(&self, x: &dyn Buffer, heads: usize, dim: usize, eps: f32) -> Result<()> {
+        let _ = (x, heads, dim, eps);
+        Err(crate::error::HalError::Message(
+            "l2norm_heads is not implemented for this backend".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn causal_conv_silu(
+        &self,
+        state: &dyn Buffer,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        y: &dyn Buffer,
+        channels: usize,
+        k: usize,
+    ) -> Result<()> {
+        let _ = (state, x, weight, y, channels, k);
+        Err(crate::error::HalError::Message(
+            "causal_conv_silu is not implemented for this backend".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdp_recurrent(
+        &self,
+        state: &dyn Buffer,
+        q: &dyn Buffer,
+        k: &dyn Buffer,
+        v: &dyn Buffer,
+        decay: &dyn Buffer,
+        beta: &dyn Buffer,
+        out: &dyn Buffer,
+        heads: usize,
+        dim: usize,
+        vdim: usize,
+        steps: usize,
+    ) -> Result<()> {
+        let _ = (state, q, k, v, decay, beta, out, heads, dim, vdim, steps);
+        Err(crate::error::HalError::Message(
+            "gdp_recurrent is not implemented for this backend".into(),
+        ))
+    }
+
+    fn hc_read(
+        &self,
+        streams: &dyn Buffer,
+        weights: &dyn Buffer,
+        out: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+    ) -> Result<()> {
+        let _ = (streams, weights, out, n_embd, hc);
+        Err(crate::error::HalError::Message(
+            "hc_read is not implemented for this backend".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_write(
+        &self,
+        streams: &dyn Buffer,
+        mix: &dyn Buffer,
+        write: &dyn Buffer,
+        update: &dyn Buffer,
+        prev: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+    ) -> Result<()> {
+        let _ = (streams, mix, write, update, prev, n_embd, hc);
+        Err(crate::error::HalError::Message(
+            "hc_write is not implemented for this backend".into(),
+        ))
+    }
+
+    fn relu_sqr_clamp(&self, x: &dyn Buffer, n: usize, scale: f32) -> Result<()> {
+        let _ = (x, n, scale);
+        Err(crate::error::HalError::Message(
+            "relu_sqr_clamp is not implemented for this backend".into(),
+        ))
+    }
+
+    fn sigmoid_inplace(&self, x: &dyn Buffer, n: usize) -> Result<()> {
+        let _ = (x, n);
+        Err(crate::error::HalError::Message(
+            "sigmoid_inplace is not implemented for this backend".into(),
+        ))
+    }
+
+    fn softplus_decay(
+        &self,
+        alpha: &dyn Buffer,
+        dt_bias: &dyn Buffer,
+        a: &dyn Buffer,
+        n: usize,
+        decay_min: f32,
+    ) -> Result<()> {
+        let _ = (alpha, dt_bias, a, n, decay_min);
+        Err(crate::error::HalError::Message(
+            "softplus_decay is not implemented for this backend".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gated_rmsnorm(
+        &self,
+        x: &dyn Buffer,
+        gate: &dyn Buffer,
+        weight: &dyn Buffer,
+        out: &dyn Buffer,
+        heads: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let _ = (x, gate, weight, out, heads, dim, eps);
+        Err(crate::error::HalError::Message(
+            "gated_rmsnorm is not implemented for this backend".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn indexer_scores(
+        &self,
+        iq: &dyn Buffer,
+        ik_cache: &dyn Buffer,
+        weights: &dyn Buffer,
+        scores: &dyn Buffer,
+        heads: usize,
+        dim: usize,
+        seq: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let _ = (iq, ik_cache, weights, scores, heads, dim, seq, scale);
+        Err(crate::error::HalError::Message(
+            "indexer_scores is not implemented for this backend".into(),
+        ))
+    }
+
+    fn topk_indices(
+        &self,
+        scores: &dyn Buffer,
+        indices: &dyn Buffer,
+        seq: usize,
+        k: usize,
+    ) -> Result<()> {
+        let _ = (scores, indices, seq, k);
+        Err(crate::error::HalError::Message(
+            "topk_indices is not implemented for this backend".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_mqa(
+        &self,
+        q: &dyn Buffer,
+        k_cache: &dyn Buffer,
+        v_cache: &dyn Buffer,
+        indices: &dyn Buffer,
+        out: &dyn Buffer,
+        heads: usize,
+        dim: usize,
+        k: usize,
+    ) -> Result<()> {
+        let _ = (q, k_cache, v_cache, indices, out, heads, dim, k);
+        Err(crate::error::HalError::Message(
+            "sparse_mqa is not implemented for this backend".into(),
+        ))
+    }
+
+    fn write_row(&self, src: &dyn Buffer, cache: &dyn Buffer, row: usize, n: usize) -> Result<()> {
+        let _ = (src, cache, row, n);
+        Err(crate::error::HalError::Message(
+            "write_row is not implemented for this backend".into(),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route(
+        &self,
+        logits: &dyn Buffer,
+        bias: &dyn Buffer,
+        ids: &dyn Buffer,
+        weights: &dyn Buffer,
+        n_expert: usize,
+        n_used: usize,
+        bias_on_logits: bool,
+    ) -> Result<()> {
+        let _ = (logits, bias, ids, weights, n_expert, n_used, bias_on_logits);
+        Err(crate::error::HalError::Message(
+            "moe_route is not implemented for this backend".into(),
+        ))
+    }
+
+    fn fill_iota(&self, indices: &dyn Buffer, n: usize) -> Result<()> {
+        let _ = (indices, n);
+        Err(crate::error::HalError::Message(
+            "fill_iota is not implemented for this backend".into(),
+        ))
+    }
+
+    fn fill_streams(
+        &self,
+        streams: &dyn Buffer,
+        x: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+    ) -> Result<()> {
+        let _ = (streams, x, n_embd, hc);
+        Err(crate::error::HalError::Message(
+            "fill_streams is not implemented for this backend".into(),
+        ))
+    }
+
+    fn add_scaled(
+        &self,
+        a: &dyn Buffer,
+        b: &dyn Buffer,
+        out: &dyn Buffer,
+        n: usize,
+        scale_b: f32,
+    ) -> Result<()> {
+        let _ = (a, b, out, n, scale_b);
+        Err(crate::error::HalError::Message(
+            "add_scaled is not implemented for this backend".into(),
+        ))
+    }
+
+    fn copy_slice(
+        &self,
+        src: &dyn Buffer,
+        src_off: usize,
+        dst: &dyn Buffer,
+        dst_off: usize,
+        n: usize,
+    ) -> Result<()> {
+        let _ = (src, src_off, dst, dst_off, n);
+        Err(crate::error::HalError::Message(
+            "copy_slice is not implemented for this backend".into(),
+        ))
+    }
 }

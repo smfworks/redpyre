@@ -58,8 +58,11 @@ pub fn generate(
     let prompt_tokens = tokens.len();
     let t0 = Instant::now();
     let mut logits = Vec::new();
-    for &tok in &tokens {
-        logits = rt.forward_token(tok)?;
+    for (i, &tok) in tokens.iter().enumerate() {
+        // Prefill keeps every prompt token on the device and reads logits only
+        // after the last prompt token. GDP state stays recurrent on the GPU.
+        let last = i + 1 == tokens.len();
+        logits = rt.forward_token_ex(tok, last)?;
     }
     let prefill_s = t0.elapsed().as_secs_f64().max(1e-9);
     let mut sampler = Sampler::new(req.sample.clone());
@@ -75,7 +78,8 @@ pub fn generate(
         logits = rt.forward_token(next)?;
     }
     let decode_s = t1.elapsed().as_secs_f64().max(1e-9);
-    let text = rt.model.tokenizer.decode(&tokens);
+    let generated_ids = &tokens[prompt_tokens.min(tokens.len())..];
+    let text = rt.model.tokenizer.decode_generation(generated_ids);
     Ok(GenerateResult {
         text,
         tokens,

@@ -1,0 +1,18 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer St { float state[]; };
+layout(set = 0, binding = 1) readonly buffer Xb { float x[]; };
+layout(set = 0, binding = 2) readonly buffer Wb { float w[]; };
+layout(set = 0, binding = 3) buffer Yb { float y[]; };
+layout(push_constant) uniform PC { uint channels; uint k; } pc;
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.channels) return;
+    uint hist = pc.k - 1u;
+    float sum = 0.0;
+    for (uint t = 0u; t < hist; ++t) {
+        sum += state[t * pc.channels + c] * w[c * pc.k + t];
+    }
+    sum += x[c] * w[c * pc.k + hist];
+    y[c] = sum / (1.0 + exp(-sum));
+}

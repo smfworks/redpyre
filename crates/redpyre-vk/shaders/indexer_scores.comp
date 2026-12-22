@@ -1,0 +1,20 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Qb { float iq[]; };
+layout(set = 0, binding = 1) readonly buffer Kb { float ik[]; };
+layout(set = 0, binding = 2) readonly buffer Wb { float w[]; };
+layout(set = 0, binding = 3) buffer Sb { float scores[]; };
+layout(push_constant) uniform PC { uint heads; uint dim; uint seq; float scale; } pc;
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.seq) return;
+    float acc = 0.0;
+    for (uint h = 0u; h < pc.heads; ++h) {
+        float dot = 0.0;
+        for (uint d = 0u; d < pc.dim; ++d) {
+            dot += iq[h * pc.dim + d] * ik[t * pc.dim + d];
+        }
+        acc += (w[h] * pc.scale) * max(dot, 0.0);
+    }
+    scores[t] = acc;
+}

@@ -3,7 +3,7 @@
 pub mod backend;
 pub mod probe;
 
-pub use backend::VulkanBackend;
+pub use backend::{cooperative_matrix_config_supported, VulkanBackend};
 pub use probe::{probe_report, ProbeReport};
 
 use std::sync::Arc;

@@ -55,7 +55,10 @@ fn tiny_nemochonk_loads_tokenizes_and_generates_several_tokens() {
         logits = rt.forward_token(next).unwrap();
         assert!(logits.iter().all(|v| v.is_finite()));
     }
-    assert!(greedy.len() >= 3, "expected multi-token decode, got {greedy:?}");
+    assert!(
+        greedy.len() >= 3,
+        "expected multi-token decode, got {greedy:?}"
+    );
 
     let result = generate(
         be,
@@ -147,10 +150,8 @@ fn tekken_num3_splits_digit_groups() {
 
 #[test]
 fn chat_template_matches_llama_cpp_nomtp_baseline() {
-    let factual = redpyre_core::nemochonk::apply_chat_template(
-        "What is the capital of France?",
-        "high",
-    );
+    let factual =
+        redpyre_core::nemochonk::apply_chat_template("What is the capital of France?", "high");
     assert_eq!(
         factual,
         "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is the capital of France?[/INST]"
@@ -171,8 +172,44 @@ fn tokenizer_split_specials_keeps_utf8() {
     let model = LoadedModel::load(&path).unwrap();
     // Fixture vocab is ASCII-only; UTF-8 must not panic the special-token scanner.
     let err = model.tokenizer.encode("café 1234 🚀").unwrap_err();
-    assert!(err.to_string().contains("BPE") || err.to_string().contains("vocab") || err.to_string().contains("piece"));
+    assert!(
+        err.to_string().contains("BPE")
+            || err.to_string().contains("vocab")
+            || err.to_string().contains("piece")
+    );
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn decay_min_clamp_changes_gdp_logits() {
+    let path = temp("decay");
+    let mut rt = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 16).unwrap();
+    let _ = rt.forward_token(1).unwrap();
+    let unclamped = rt.forward_token(100).unwrap();
+    // Patch is not available; write a second fixture and then overwrite the key
+    // by reconstructing config through the loader after a raw metadata rewrite.
+    let clamped_path =
+        std::env::temp_dir().join(format!("redpyre-nc-{}-decay2.gguf", std::process::id()));
+    std::fs::write(
+        &clamped_path,
+        redpyre_core::fixture::tiny_nemochonk_gguf_bytes_decay(-1.0e-4),
+    )
+    .unwrap();
+    let mut rt2 =
+        Runtime::new(cpu_backend(), LoadedModel::load(&clamped_path).unwrap(), 16).unwrap();
+    let _ = rt2.forward_token(1).unwrap();
+    let clamped = rt2.forward_token(100).unwrap();
+    let max = unclamped
+        .iter()
+        .zip(clamped.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max > 1e-5,
+        "decay_min clamp should change logits, max {max}"
+    );
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(clamped_path);
 }
 
 #[test]
@@ -184,14 +221,15 @@ fn real_gguf_prefix_matches_baseline_input_ids_when_present() {
     }
     let g = redpyre_formats::GgufFile::open(&path).expect("tokenizer prefix");
     let tok = redpyre_core::Tokenizer::from_gguf(&g).expect("tekken tokenizer");
-    let prompt = redpyre_core::nemochonk::apply_chat_template(
-        "What is the capital of France?",
-        "high",
-    );
+    let prompt =
+        redpyre_core::nemochonk::apply_chat_template("What is the capital of France?", "high");
     let ids = tok.encode(&prompt).unwrap();
     let expect = [
         1u32, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 14603,
         1460, 1327, 9056, 1398, 10188, 1063, 4,
     ];
-    assert_eq!(ids, expect, "factual chat input ids must match llama.cpp b13517");
+    assert_eq!(
+        ids, expect,
+        "factual chat input ids must match llama.cpp b13517"
+    );
 }

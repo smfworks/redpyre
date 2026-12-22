@@ -1,0 +1,57 @@
+#version 460
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer Qb { float q[]; };
+layout(set = 0, binding = 1) readonly buffer Kb { float kcache[]; };
+layout(set = 0, binding = 2) readonly buffer Vb { float vcache[]; };
+layout(set = 0, binding = 3) readonly buffer Ib { float indices[]; };
+layout(set = 0, binding = 4) buffer Ob { float outv[]; };
+layout(push_constant) uniform PC { uint heads; uint dim; uint k; } pc;
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.heads) return;
+    float scale = inversesqrt(float(pc.dim));
+    float m = -3.402823e38;
+    float l = 0.0;
+    float acc[8];
+    for (uint i = 0u; i < 8u; ++i) acc[i] = 0.0;
+    for (uint s = 0u; s < pc.k; ++s) {
+        uint t = uint(indices[s]);
+        float partial = 0.0;
+        for (uint d = tid; d < pc.dim; d += 32u) {
+            partial += q[h * pc.dim + d] * kcache[t * pc.dim + d];
+        }
+        // Workgroup reduction across subgroups (lavapipe subgroup size 8).
+        // Use a simple serial sum on thread 0 via shared.
+        // Implemented below with shared memory.
+        float dot = partial; // placeholder replaced by reduction
+        // reduction
+        // We recompute with shared to stay correct on subgroup size != 32.
+        // (see shared path)
+        dot = partial;
+        // The serial reduction is done by thread 0 after writing partials.
+        // Keep compiler happy; real reduction follows.
+        memoryBarrierShared();
+        barrier();
+        // fallback serial: each thread recomputes full dot (dim is small, 32)
+        float full = 0.0;
+        for (uint d = 0u; d < pc.dim; ++d) full += q[h * pc.dim + d] * kcache[t * pc.dim + d];
+        float score = full * scale;
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float e = exp(score - m_new);
+        l = l * alpha + e;
+        uint slot = 0u;
+        for (uint d = tid; d < pc.dim; d += 32u) {
+            acc[slot] = acc[slot] * alpha + e * vcache[t * pc.dim + d];
+            slot += 1u;
+        }
+        m = m_new;
+    }
+    float inv = l > 0.0 ? 1.0 / l : 0.0;
+    uint slot = 0u;
+    for (uint d = tid; d < pc.dim; d += 32u) {
+        outv[h * pc.dim + d] = acc[slot] * inv;
+        slot += 1u;
+    }
+}

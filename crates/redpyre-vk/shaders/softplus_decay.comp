@@ -1,0 +1,15 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Ab { float alpha[]; };
+layout(set = 0, binding = 1) readonly buffer Db { float dt[]; };
+layout(set = 0, binding = 2) readonly buffer Bb { float a[]; };
+layout(push_constant) uniform PC { uint n; float decay_min; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    float x = alpha[i] + dt[i];
+    float sp = x > 20.0 ? x : log(1.0 + exp(x));
+    float g = sp * a[i];
+    if (pc.decay_min < 0.0) g = clamp(g, pc.decay_min, 0.0);
+    alpha[i] = g;
+}

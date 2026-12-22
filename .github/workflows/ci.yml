@@ -49,3 +49,9 @@ jobs:
         run: |
           test -f CREDITS.md
           grep -q "Credits" README.md
+      - name: no private home paths
+        run: |
+          if git grep -nE '/home/|/Users/' -- '*.md' '*.rs' '*.comp' ; then
+            echo "tracked files must not contain private home paths"
+            exit 1
+          fi

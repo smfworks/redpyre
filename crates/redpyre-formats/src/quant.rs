@@ -563,7 +563,7 @@ pub fn quantize_mxfp4(values: &[f32]) -> Result<Vec<u8>> {
             let scale = amax / 12.0;
             let bits = scale.to_bits();
             let exp = ((bits >> 23) & 0xFF) as i32;
-            // e8m0_to_fp32_half ~= 2^(e-128) for e>=2, so e ~= exp+128? 
+            // e8m0_to_fp32_half ~= 2^(e-128) for e>=2, so e ~= exp+128?
             // half scale is 2^(e-128) for e>=2. We want 12 * half ~= amax => half ~= amax/12.
             let target = scale.max(f32::MIN_POSITIVE);
             let tbits = target.to_bits();

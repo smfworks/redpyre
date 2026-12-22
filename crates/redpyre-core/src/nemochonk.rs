@@ -40,6 +40,8 @@ pub struct NemoChonkConfig {
     pub ssm_heads: usize,
     pub ssm_state: usize,
     pub ssm_inner: usize,
+    pub ssm_decay_min: f32,
+    pub router_bias_on_logits: bool,
     pub hc: usize,
     pub attn_heads: usize,
     pub attn_dim: usize,
@@ -151,13 +153,75 @@ pub struct NemoCache {
     pub mqa: Vec<Option<MqaState>>,
     pub len: usize,
     pub max_seq: usize,
+    dev: Option<NemoDevCache>,
+}
+
+struct DevGdp {
+    conv: Box<dyn redpyre_hal::Buffer>,
+    ssm: Box<dyn redpyre_hal::Buffer>,
+}
+
+struct DevMqa {
+    k: Box<dyn redpyre_hal::Buffer>,
+    v: Box<dyn redpyre_hal::Buffer>,
+    idx_k: Box<dyn redpyre_hal::Buffer>,
+}
+
+struct NemoDevCache {
+    streams: Box<dyn redpyre_hal::Buffer>,
+    prev: Box<dyn redpyre_hal::Buffer>,
+    gdp: Vec<Option<DevGdp>>,
+    mqa: Vec<Option<DevMqa>>,
+    scratch: NemoScratch,
+}
+
+struct NemoScratch {
+    x: Box<dyn redpyre_hal::Buffer>,
+    cur: Box<dyn redpyre_hal::Buffer>,
+    shortcut: Box<dyn redpyre_hal::Buffer>,
+    mixed: Box<dyn redpyre_hal::Buffer>,
+    update: Box<dyn redpyre_hal::Buffer>,
+    hidden: Box<dyn redpyre_hal::Buffer>,
+    logits: Box<dyn redpyre_hal::Buffer>,
+    qkv: Box<dyn redpyre_hal::Buffer>,
+    conv_out: Box<dyn redpyre_hal::Buffer>,
+    q: Box<dyn redpyre_hal::Buffer>,
+    k: Box<dyn redpyre_hal::Buffer>,
+    v: Box<dyn redpyre_hal::Buffer>,
+    mqa_q: Box<dyn redpyre_hal::Buffer>,
+    mqa_k: Box<dyn redpyre_hal::Buffer>,
+    mqa_v: Box<dyn redpyre_hal::Buffer>,
+    idx_row: Box<dyn redpyre_hal::Buffer>,
+    alpha: Box<dyn redpyre_hal::Buffer>,
+    beta: Box<dyn redpyre_hal::Buffer>,
+    gdp_out: Box<dyn redpyre_hal::Buffer>,
+    gate: Box<dyn redpyre_hal::Buffer>,
+    packed: Box<dyn redpyre_hal::Buffer>,
+    gated: Box<dyn redpyre_hal::Buffer>,
+    iq: Box<dyn redpyre_hal::Buffer>,
+    idx_w: Box<dyn redpyre_hal::Buffer>,
+    scores: Box<dyn redpyre_hal::Buffer>,
+    indices: Box<dyn redpyre_hal::Buffer>,
+    attn: Box<dyn redpyre_hal::Buffer>,
+    route_logits: Box<dyn redpyre_hal::Buffer>,
+    latent: Box<dyn redpyre_hal::Buffer>,
+    ids: Box<dyn redpyre_hal::Buffer>,
+    expert_w: Box<dyn redpyre_hal::Buffer>,
+    expert_up: Box<dyn redpyre_hal::Buffer>,
+    expert_down: Box<dyn redpyre_hal::Buffer>,
+    acc: Box<dyn redpyre_hal::Buffer>,
+    shared: Box<dyn redpyre_hal::Buffer>,
+    up: Box<dyn redpyre_hal::Buffer>,
+    dense_up: Box<dyn redpyre_hal::Buffer>,
 }
 
 impl NemoCache {
     pub fn new(cfg: &NemoChonkConfig, n_embd: usize, n_layer: usize, max_seq: usize) -> Self {
         let mut gdp = Vec::with_capacity(n_layer);
         let mut mqa = Vec::with_capacity(n_layer);
-        let conv_ch = cfg.ssm_heads * (cfg.ssm_state + HOUSEHOLDER * (cfg.ssm_state + cfg.ssm_inner / cfg.ssm_heads.max(1)));
+        let conv_ch = cfg.ssm_heads
+            * (cfg.ssm_state
+                + HOUSEHOLDER * (cfg.ssm_state + cfg.ssm_inner / cfg.ssm_heads.max(1)));
         let v_dim = cfg.ssm_inner / cfg.ssm_heads.max(1);
         let _ = v_dim;
         for i in 0..n_layer {
@@ -182,7 +246,155 @@ impl NemoCache {
             mqa,
             len: 0,
             max_seq,
+            dev: None,
         }
+    }
+
+    pub fn pull_device(&mut self) -> Result<()> {
+        let Some(dev) = &self.dev else {
+            return Ok(());
+        };
+        self.streams = dev.streams.as_f32_slice()?;
+        for (host, gpu) in self.gdp.iter_mut().zip(dev.gdp.iter()) {
+            if let (Some(h), Some(g)) = (host, gpu) {
+                h.conv = g.conv.as_f32_slice()?;
+                h.ssm = g.ssm.as_f32_slice()?;
+            }
+        }
+        for (host, gpu) in self.mqa.iter_mut().zip(dev.mqa.iter()) {
+            if let (Some(h), Some(g)) = (host, gpu) {
+                h.k = g.k.as_f32_slice()?;
+                h.v = g.v.as_f32_slice()?;
+                h.idx_k = g.idx_k.as_f32_slice()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn push_device(&mut self) -> Result<()> {
+        let Some(dev) = &self.dev else {
+            return Ok(());
+        };
+        dev.streams.write_f32(&self.streams)?;
+        for (host, gpu) in self.gdp.iter().zip(dev.gdp.iter()) {
+            if let (Some(h), Some(g)) = (host, gpu) {
+                g.conv.write_f32(&h.conv)?;
+                g.ssm.write_f32(&h.ssm)?;
+            }
+        }
+        for (host, gpu) in self.mqa.iter().zip(dev.mqa.iter()) {
+            if let (Some(h), Some(g)) = (host, gpu) {
+                g.k.write_f32(&h.k)?;
+                g.v.write_f32(&h.v)?;
+                g.idx_k.write_f32(&h.idx_k)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_device(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        weights: &NemoChonkWeights,
+        n_embd: usize,
+        n_vocab: usize,
+    ) -> Result<()> {
+        if self.dev.is_some() {
+            return Ok(());
+        }
+        let cfg = &weights.cfg;
+        let h = cfg.ssm_heads.max(1);
+        let d = cfg.ssm_state.max(1);
+        let v = cfg.ssm_inner / h;
+        let r = HOUSEHOLDER;
+        let qkv = h * d + r * h * d + r * h * v;
+        let conv_hist = cfg.ssm_conv.saturating_sub(1) * qkv;
+        let mut gdp = Vec::new();
+        let mut mqa = Vec::new();
+        for i in 0..weights.layers.len() {
+            if cfg.is_gdp(i) {
+                gdp.push(Some(DevGdp {
+                    conv: zero_buf(backend, conv_hist.max(1))?,
+                    ssm: zero_buf(backend, h * d * d)?,
+                }));
+                mqa.push(None);
+            } else {
+                gdp.push(None);
+                mqa.push(Some(DevMqa {
+                    k: zero_buf(backend, self.max_seq * cfg.attn_dim)?,
+                    v: zero_buf(backend, self.max_seq * cfg.attn_dim)?,
+                    idx_k: zero_buf(backend, self.max_seq * cfg.indexer_dim)?,
+                }));
+            }
+        }
+        let expert_up = weights
+            .layers
+            .iter()
+            .filter_map(|l| l.moe.as_ref().map(|m| m.up_exps.rows / cfg.n_expert.max(1)))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let shared_up = weights
+            .layers
+            .iter()
+            .filter_map(|l| l.moe.as_ref().map(|m| m.up_shexp.rows))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let dense_up = weights
+            .layers
+            .iter()
+            .filter_map(|l| l.dense.as_ref().map(|d| d.up.rows))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let scratch = NemoScratch {
+            x: backend.alloc_f32(n_embd)?,
+            cur: backend.alloc_f32(n_embd)?,
+            shortcut: backend.alloc_f32(n_embd)?,
+            mixed: backend.alloc_f32(n_embd)?,
+            update: backend.alloc_f32(n_embd)?,
+            hidden: backend.alloc_f32(n_embd)?,
+            logits: backend.alloc_f32(n_vocab.max(1))?,
+            qkv: backend.alloc_f32(qkv.max(1))?,
+            conv_out: backend.alloc_f32(qkv.max(1))?,
+            q: backend.alloc_f32((h * d).max(1))?,
+            k: backend.alloc_f32((r * h * d).max(1))?,
+            v: backend.alloc_f32((r * h * v).max(1))?,
+            mqa_q: backend.alloc_f32((cfg.attn_heads * cfg.attn_dim).max(1))?,
+            mqa_k: backend.alloc_f32(cfg.attn_dim.max(1))?,
+            mqa_v: backend.alloc_f32(cfg.attn_dim.max(1))?,
+            idx_row: backend.alloc_f32(cfg.indexer_dim.max(1))?,
+            alpha: backend.alloc_f32(h)?,
+            beta: backend.alloc_f32((r * h).max(1))?,
+            gdp_out: backend.alloc_f32((h * d).max(1))?,
+            gate: backend.alloc_f32((h * v).max(1))?,
+            packed: backend.alloc_f32((h * d).max(h * v).max(1))?,
+            gated: backend.alloc_f32((h * v).max(1))?,
+            iq: backend.alloc_f32((cfg.indexer_heads * cfg.indexer_dim).max(1))?,
+            idx_w: backend.alloc_f32(cfg.indexer_heads.max(1))?,
+            scores: backend.alloc_f32(self.max_seq.max(1))?,
+            indices: backend.alloc_f32(cfg.indexer_top_k.max(1))?,
+            attn: backend.alloc_f32((cfg.attn_heads * cfg.attn_dim).max(1))?,
+            route_logits: backend.alloc_f32(cfg.n_expert.max(1))?,
+            latent: backend.alloc_f32(cfg.latent.max(1))?,
+            ids: backend.alloc_f32(cfg.n_expert_used.max(1))?,
+            expert_w: backend.alloc_f32(cfg.n_expert_used.max(1))?,
+            expert_up: backend.alloc_f32(expert_up)?,
+            expert_down: backend.alloc_f32(cfg.latent.max(1))?,
+            acc: backend.alloc_f32(cfg.latent.max(1))?,
+            shared: backend.alloc_f32(shared_up)?,
+            up: backend.alloc_f32(n_embd)?,
+            dense_up: backend.alloc_f32(dense_up)?,
+        };
+        self.dev = Some(NemoDevCache {
+            streams: zero_buf(backend, cfg.hc * n_embd)?,
+            prev: backend.alloc_f32(cfg.hc * n_embd)?,
+            gdp,
+            mqa,
+            scratch,
+        });
+        Ok(())
     }
 
     pub fn reset(&mut self) {
@@ -197,6 +409,7 @@ impl NemoCache {
             s.v.fill(0.0);
             s.idx_k.fill(0.0);
         }
+        let _ = self.push_device();
     }
 
     pub fn snapshot(&self) -> Self {
@@ -225,6 +438,7 @@ impl NemoCache {
                 .collect(),
             len: self.len,
             max_seq: self.max_seq,
+            dev: None,
         }
     }
 
@@ -272,17 +486,24 @@ pub fn parse_config(g: &GgufFile, n_layer: usize, n_embd: usize) -> Result<NemoC
         None => vec![0; n_layer],
     };
     if n_head_kv.len() < n_layer || n_ff.len() < n_layer || n_ff_exp.len() < n_layer {
-        return Err(error_map("nemochonk per-layer arrays shorter than block_count"));
+        return Err(error_map(
+            "nemochonk per-layer arrays shorter than block_count",
+        ));
     }
     let hc = g.metadata_u64(&key("hyper_connection.count")).unwrap_or(3) as usize;
     if hc != 3 {
-        return Err(error_map(format!("unsupported hyper_connection.count {hc}")));
+        return Err(error_map(format!(
+            "unsupported hyper_connection.count {hc}"
+        )));
     }
     let ssm_heads = g.metadata_u64(&key("ssm.group_count")).unwrap_or(0) as usize;
     let ssm_state = g.metadata_u64(&key("ssm.state_size")).unwrap_or(0) as usize;
     let ssm_inner = g.metadata_u64(&key("ssm.inner_size")).unwrap_or(0) as usize;
     let ssm_conv = g.metadata_u64(&key("ssm.conv_kernel")).unwrap_or(4) as usize;
-    if ssm_heads == 0 || ssm_state == 0 || ssm_inner != 64 * ssm_heads && ssm_inner != ssm_heads * (ssm_inner / ssm_heads.max(1)) {
+    if ssm_heads == 0
+        || ssm_state == 0
+        || ssm_inner != 64 * ssm_heads && ssm_inner != ssm_heads * (ssm_inner / ssm_heads.max(1))
+    {
         // Allow tiny fixtures whose v head dim is not 64, but require inner divisible by heads.
     }
     if ssm_heads == 0 || !ssm_inner.is_multiple_of(ssm_heads.max(1)) {
@@ -291,11 +512,6 @@ pub fn parse_config(g: &GgufFile, n_layer: usize, n_embd: usize) -> Result<NemoC
     let bias = g.metadata_str(&key("router_bias_space")).unwrap_or("score");
     if bias != "score" && bias != "logit" {
         return Err(error_map("unsupported NemoChonk router bias space"));
-    }
-    if bias == "logit" {
-        return Err(error_map(
-            "NemoChonk GGUF uses score-space router bias; logit space is not used by the published Nano checkpoint",
-        ));
     }
     Ok(NemoChonkConfig {
         n_head_kv,
@@ -306,8 +522,12 @@ pub fn parse_config(g: &GgufFile, n_layer: usize, n_embd: usize) -> Result<NemoC
         expert_scale: g.metadata_f32(&key("expert_weights_scale")).unwrap_or(1.0),
         expert_norm: g.metadata_bool(&key("expert_weights_norm")).unwrap_or(true),
         latent: g.metadata_u64(&key("moe_latent_size")).unwrap_or(0) as usize,
-        indexer_heads: g.metadata_u64(&key("attention.indexer.head_count")).unwrap_or(0) as usize,
-        indexer_dim: g.metadata_u64(&key("attention.indexer.key_length")).unwrap_or(0) as usize,
+        indexer_heads: g
+            .metadata_u64(&key("attention.indexer.head_count"))
+            .unwrap_or(0) as usize,
+        indexer_dim: g
+            .metadata_u64(&key("attention.indexer.key_length"))
+            .unwrap_or(0) as usize,
         indexer_top_k: g.metadata_u64(&key("attention.indexer.top_k")).unwrap_or(0) as usize,
         norm_eps: g
             .metadata_f32(&key("attention.layer_norm_epsilon"))
@@ -319,10 +539,16 @@ pub fn parse_config(g: &GgufFile, n_layer: usize, n_embd: usize) -> Result<NemoC
         ssm_heads,
         ssm_state,
         ssm_inner,
+        ssm_decay_min: g.metadata_f32(&key("ssm.decay_min")).unwrap_or(0.0),
+        router_bias_on_logits: bias == "logit",
         hc,
         attn_heads: g.metadata_u64(&key("attention.head_count")).unwrap_or(1) as usize,
-        attn_dim: g.metadata_u64(&key("attention.key_length")).unwrap_or(n_embd as u64) as usize,
-        chat_template: g.metadata_str("tokenizer.chat_template").map(ToOwned::to_owned),
+        attn_dim: g
+            .metadata_u64(&key("attention.key_length"))
+            .unwrap_or(n_embd as u64) as usize,
+        chat_template: g
+            .metadata_str("tokenizer.chat_template")
+            .map(ToOwned::to_owned),
     })
 }
 
@@ -331,7 +557,13 @@ impl NemoChonkWeights {
         for layer in &mut self.layers {
             if let Some(g) = &mut layer.gdp {
                 for w in [
-                    &mut g.wq, &mut g.wk, &mut g.wv, &mut g.wo, &mut g.wg, &mut g.alpha, &mut g.beta,
+                    &mut g.wq,
+                    &mut g.wk,
+                    &mut g.wv,
+                    &mut g.wo,
+                    &mut g.wg,
+                    &mut g.alpha,
+                    &mut g.beta,
                 ] {
                     w.bytes.clear();
                     w.bytes.shrink_to_fit();
@@ -373,7 +605,11 @@ impl NemoChonkWeights {
     }
 }
 
-pub fn load_weights(g: &GgufFile, n_layer: usize, cfg: &NemoChonkConfig) -> Result<NemoChonkWeights> {
+pub fn load_weights(
+    g: &GgufFile,
+    n_layer: usize,
+    cfg: &NemoChonkConfig,
+) -> Result<NemoChonkWeights> {
     let hc_head_read = tensor_f32(g, "hc_head_read.weight")?;
     let mut layers = Vec::with_capacity(n_layer);
     for i in 0..n_layer {
@@ -482,13 +718,24 @@ pub fn fill_model_config(g: &GgufFile, tokenizer: &Tokenizer) -> Result<ModelCon
         n_expert: g.metadata_u64("nemochonk.expert_count").unwrap_or(0) as usize,
         n_expert_used: g.metadata_u64("nemochonk.expert_used_count").unwrap_or(1) as usize,
         n_ff_shared: 0,
-        head_dim: g.metadata_u64("nemochonk.attention.key_length").unwrap_or(1) as usize,
+        head_dim: g
+            .metadata_u64("nemochonk.attention.key_length")
+            .unwrap_or(1) as usize,
         rope_kind: redpyre_hal::ops::RopeKind::Interleaved,
         qk_norm: false,
     })
 }
 
-pub fn load_from_gguf(path: &Path) -> Result<(ModelConfig, Tokenizer, Weight, Vec<f32>, Weight, NemoChonkWeights)> {
+pub fn load_from_gguf(
+    path: &Path,
+) -> Result<(
+    ModelConfig,
+    Tokenizer,
+    Weight,
+    Vec<f32>,
+    Weight,
+    NemoChonkWeights,
+)> {
     let g = GgufFile::open(path)?;
     let tokenizer = Tokenizer::from_gguf(&g)?;
     let mut config = fill_model_config(&g, &tokenizer)?;
@@ -503,14 +750,15 @@ pub fn load_from_gguf(path: &Path) -> Result<(ModelConfig, Tokenizer, Weight, Ve
     Ok((config, tokenizer, embed, output_norm, lm_head, weights))
 }
 
-/// Host-side NemoChonk decode. Matvecs go through `backend` so Vulkan can run
-/// quantized GEMV while the hybrid control flow stays identical to the CPU path.
+/// Device-resident NemoChonk decode. Activations stay in backend buffers for the
+/// whole token. The host reads expert ids (to pick packed expert slices) and the
+/// final logits. Recurrent GDP / MQA state stays on the device between tokens.
 #[allow(clippy::too_many_arguments)]
-pub fn forward_token(
+pub(crate) fn forward_token_ex(
     backend: &dyn ComputeBackend,
     embed: &Weight,
     embed_h: WeightHandle,
-    output_norm: &[f32],
+    _output_norm: &[f32],
     lm_head: &Weight,
     lm_head_h: WeightHandle,
     weights: &NemoChonkWeights,
@@ -519,132 +767,710 @@ pub fn forward_token(
     token: u32,
     n_embd: usize,
     n_vocab: usize,
+    read_logits: bool,
 ) -> Result<Vec<f32>> {
     if cache.len >= cache.max_seq {
         return Err(HalError::Shape("context overflow".into()));
     }
-    let xb = backend.alloc_f32(n_embd)?;
-    backend.embed(
-        if embed.kind == MatvecKind::Bf16 {
-            MatvecKind::F32
-        } else {
-            embed.kind
-        },
-        embed_h,
-        token,
-        xb.as_ref(),
-        n_embd,
-        n_vocab,
-    )?;
-    let x = xb.as_f32_slice()?;
-    for v in cache.streams.chunks_mut(n_embd) {
-        v.copy_from_slice(&x);
+    cache.ensure_device(backend, weights, n_embd, n_vocab.max(lm_head.rows))?;
+    let cfg = &weights.cfg;
+    let pos = cache.len;
+    {
+        let dev = cache.dev.as_ref().unwrap();
+        backend.embed(
+            if embed.kind == MatvecKind::Bf16 {
+                MatvecKind::F32
+            } else {
+                embed.kind
+            },
+            embed_h,
+            token,
+            dev.scratch.x.as_ref(),
+            n_embd,
+            n_vocab,
+        )?;
+        backend.fill_streams(dev.streams.as_ref(), dev.scratch.x.as_ref(), n_embd, cfg.hc)?;
     }
 
-    let cfg = &weights.cfg;
     for (il, layer) in weights.layers.iter().enumerate() {
-        let mut cur = hc_read(&cache.streams, &layer.hc_attn_read, n_embd, cfg.hc);
-        rmsnorm_inplace(&mut cur, &layer.attn_norm, cfg.rms_eps);
-        let shortcut = if let Some(moe) = &layer.moe {
-            let mut s = hc_read(&cache.streams, &moe.hc_moe_read, n_embd, cfg.hc);
-            rmsnorm_inplace(&mut s, &moe.pre_exp_norm, cfg.rms_eps);
-            Some(s)
-        } else {
-            None
-        };
-        let mixed = if let Some(gdp) = &layer.gdp {
-            gdp_forward(backend, gdp, &bound.layers[il], cache.gdp[il].as_mut().unwrap(), &cur, cfg, n_embd)?
-        } else {
-            mqa_forward(
-                backend,
-                layer.mqa.as_ref().unwrap(),
-                &bound.layers[il],
-                cache.mqa[il].as_mut().unwrap(),
-                &cur,
-                cfg,
-                n_embd,
-                cache.len,
-            )?
-        };
-        hc_write(&mut cache.streams, &layer.hc_attn_mix, &layer.hc_attn_write, &mixed, n_embd, cfg.hc);
-
-        if let Some(ffn_norm) = &layer.ffn_norm {
-            let mut h = hc_read(&cache.streams, layer.hc_ffn_read.as_ref().unwrap(), n_embd, cfg.hc);
-            rmsnorm_inplace(&mut h, ffn_norm, cfg.rms_eps);
-            let update = if let (Some(moe), Some(routed)) = (&layer.moe, shortcut.as_ref()) {
-                moe_forward(backend, moe, &bound.layers[il], &h, routed, cfg, n_embd)?
-            } else if let Some(dense) = &layer.dense {
-                dense_ffn(backend, dense, &bound.layers[il], &h)?
-            } else {
-                vec![0.0; n_embd]
-            };
-            hc_write(
-                &mut cache.streams,
-                layer.hc_ffn_mix.as_ref().unwrap(),
-                layer.hc_ffn_write.as_ref().unwrap(),
-                &update,
+        let b = &bound.layers[il];
+        {
+            let dev = cache.dev.as_ref().unwrap();
+            backend.hc_read(
+                dev.streams.as_ref(),
+                b.hc_attn_read.as_ref(),
+                dev.scratch.cur.as_ref(),
                 n_embd,
                 cfg.hc,
-            );
+            )?;
+            backend.rmsnorm_buf(
+                dev.scratch.cur.as_ref(),
+                b.attn_norm.as_ref(),
+                dev.scratch.cur.as_ref(),
+                n_embd,
+                cfg.rms_eps,
+            )?;
+            if let (Some(moe), Some(side)) = (&layer.moe, &b.moe_side) {
+                let _ = moe;
+                backend.hc_read(
+                    dev.streams.as_ref(),
+                    side.hc_moe_read.as_ref(),
+                    dev.scratch.shortcut.as_ref(),
+                    n_embd,
+                    cfg.hc,
+                )?;
+                backend.rmsnorm_buf(
+                    dev.scratch.shortcut.as_ref(),
+                    side.pre_exp_norm.as_ref(),
+                    dev.scratch.shortcut.as_ref(),
+                    n_embd,
+                    cfg.rms_eps,
+                )?;
+            }
+        }
+        if layer.gdp.is_some() {
+            gdp_device(backend, layer, b, cache, cfg, n_embd, il)?;
+        } else {
+            mqa_device(backend, layer, b, cache, cfg, n_embd, il, pos)?;
+        }
+        {
+            let dev = cache.dev.as_ref().unwrap();
+            backend.hc_write(
+                dev.streams.as_ref(),
+                b.hc_attn_mix.as_ref(),
+                b.hc_attn_write.as_ref(),
+                dev.scratch.mixed.as_ref(),
+                dev.prev.as_ref(),
+                n_embd,
+                cfg.hc,
+            )?;
+        }
+        if layer.ffn_norm.is_some() {
+            {
+                let dev = cache.dev.as_ref().unwrap();
+                backend.hc_read(
+                    dev.streams.as_ref(),
+                    b.hc_ffn_read.as_ref().unwrap().as_ref(),
+                    dev.scratch.cur.as_ref(),
+                    n_embd,
+                    cfg.hc,
+                )?;
+                backend.rmsnorm_buf(
+                    dev.scratch.cur.as_ref(),
+                    b.ffn_norm.as_ref().unwrap().as_ref(),
+                    dev.scratch.cur.as_ref(),
+                    n_embd,
+                    cfg.rms_eps,
+                )?;
+            }
+            if layer.moe.is_some() {
+                moe_device(backend, layer, b, cache, cfg, n_embd)?;
+            } else if let Some(dense) = &layer.dense {
+                dense_device(backend, dense, b, cache)?;
+            }
+            let dev = cache.dev.as_ref().unwrap();
+            backend.hc_write(
+                dev.streams.as_ref(),
+                b.hc_ffn_mix.as_ref().unwrap().as_ref(),
+                b.hc_ffn_write.as_ref().unwrap().as_ref(),
+                dev.scratch.update.as_ref(),
+                dev.prev.as_ref(),
+                n_embd,
+                cfg.hc,
+            )?;
         }
     }
 
-    let mut hidden = hc_read(&cache.streams, &weights.hc_head_read, n_embd, cfg.hc);
-    rmsnorm_inplace(&mut hidden, output_norm, cfg.rms_eps);
-    let logits = matvec_w(backend, lm_head, lm_head_h, &hidden)?;
     cache.len += 1;
+    if !read_logits {
+        return Ok(Vec::new());
+    }
+    let dev = cache.dev.as_ref().unwrap();
+    backend.hc_read(
+        dev.streams.as_ref(),
+        bound.hc_head_read.as_ref(),
+        dev.scratch.hidden.as_ref(),
+        n_embd,
+        cfg.hc,
+    )?;
+    backend.rmsnorm_buf(
+        dev.scratch.hidden.as_ref(),
+        bound.output_norm.as_ref(),
+        dev.scratch.hidden.as_ref(),
+        n_embd,
+        cfg.rms_eps,
+    )?;
+    mv_buf(
+        backend,
+        lm_head,
+        lm_head_h,
+        dev.scratch.hidden.as_ref(),
+        dev.scratch.logits.as_ref(),
+    )?;
+    let logits = dev.scratch.logits.as_f32_slice()?;
     Ok(logits.into_iter().take(n_vocab.max(1)).collect())
 }
 
-pub struct BoundLayer {
+fn kind_of(w: &Weight) -> MatvecKind {
+    if w.kind == MatvecKind::Bf16 {
+        MatvecKind::F32
+    } else {
+        w.kind
+    }
+}
+
+fn mv_buf(
+    backend: &dyn ComputeBackend,
+    w: &Weight,
+    handle: WeightHandle,
+    x: &dyn redpyre_hal::Buffer,
+    y: &dyn redpyre_hal::Buffer,
+) -> Result<()> {
+    backend.matvec_at(kind_of(w), handle, 0, x, y, w.rows, w.cols)
+}
+
+fn gdp_device(
+    backend: &dyn ComputeBackend,
+    layer: &NemoLayer,
+    bound: &BoundLayer,
+    cache: &mut NemoCache,
+    cfg: &NemoChonkConfig,
+    _n_embd: usize,
+    il: usize,
+) -> Result<()> {
+    let w = layer.gdp.as_ref().unwrap();
+    let b = bound.gdp.as_ref().unwrap();
+    let side = bound.gdp_side.as_ref().unwrap();
+    let h = cfg.ssm_heads;
+    let d = cfg.ssm_state;
+    let v = cfg.ssm_inner / h.max(1);
+    let r = HOUSEHOLDER;
+    let dev = cache.dev.as_ref().unwrap();
+    let st = cache.dev.as_ref().unwrap().gdp[il].as_ref().unwrap();
+    mv_buf(
+        backend,
+        &w.wq,
+        b.wq.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.q.as_ref(),
+    )?;
+    mv_buf(
+        backend,
+        &w.wk,
+        b.wk.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.k.as_ref(),
+    )?;
+    mv_buf(
+        backend,
+        &w.wv,
+        b.wv.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.v.as_ref(),
+    )?;
+    let qn = h * d;
+    let kn = r * h * d;
+    let vn = r * h * v;
+    backend.copy_slice(dev.scratch.q.as_ref(), 0, dev.scratch.qkv.as_ref(), 0, qn)?;
+    backend.copy_slice(dev.scratch.k.as_ref(), 0, dev.scratch.qkv.as_ref(), qn, kn)?;
+    backend.copy_slice(
+        dev.scratch.v.as_ref(),
+        0,
+        dev.scratch.qkv.as_ref(),
+        qn + kn,
+        vn,
+    )?;
+    backend.causal_conv_silu(
+        st.conv.as_ref(),
+        dev.scratch.qkv.as_ref(),
+        side.conv.as_ref(),
+        dev.scratch.conv_out.as_ref(),
+        qn + kn + vn,
+        cfg.ssm_conv,
+    )?;
+    backend.copy_slice(
+        dev.scratch.conv_out.as_ref(),
+        0,
+        dev.scratch.q.as_ref(),
+        0,
+        qn,
+    )?;
+    backend.copy_slice(
+        dev.scratch.conv_out.as_ref(),
+        qn,
+        dev.scratch.k.as_ref(),
+        0,
+        kn,
+    )?;
+    backend.copy_slice(
+        dev.scratch.conv_out.as_ref(),
+        qn + kn,
+        dev.scratch.v.as_ref(),
+        0,
+        vn,
+    )?;
+    backend.l2norm_heads(dev.scratch.q.as_ref(), h, d, GDN_L2_EPS)?;
+    for step in 0..r {
+        // l2norm_heads works on contiguous [heads, dim]; each Householder step is that layout.
+        let tmp_off = step * h * d;
+        let _ = tmp_off;
+    }
+    // Normalize each rank slice in place by copying to q-sized scratch, normalizing, copying back.
+    for step in 0..r {
+        backend.copy_slice(
+            dev.scratch.k.as_ref(),
+            step * h * d,
+            dev.scratch.packed.as_ref(),
+            0,
+            h * d,
+        )?;
+        backend.l2norm_heads(dev.scratch.packed.as_ref(), h, d, GDN_L2_EPS)?;
+        backend.copy_slice(
+            dev.scratch.packed.as_ref(),
+            0,
+            dev.scratch.k.as_ref(),
+            step * h * d,
+            h * d,
+        )?;
+    }
+    mv_buf(
+        backend,
+        &w.beta,
+        b.beta.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.beta.as_ref(),
+    )?;
+    backend.sigmoid_inplace(dev.scratch.beta.as_ref(), r * h)?;
+    mv_buf(
+        backend,
+        &w.alpha,
+        b.alpha.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.alpha.as_ref(),
+    )?;
+    backend.softplus_decay(
+        dev.scratch.alpha.as_ref(),
+        side.dt_bias.as_ref(),
+        side.a.as_ref(),
+        h,
+        cfg.ssm_decay_min,
+    )?;
+    backend.gdp_recurrent(
+        st.ssm.as_ref(),
+        dev.scratch.q.as_ref(),
+        dev.scratch.k.as_ref(),
+        dev.scratch.v.as_ref(),
+        dev.scratch.alpha.as_ref(),
+        dev.scratch.beta.as_ref(),
+        dev.scratch.gdp_out.as_ref(),
+        h,
+        d,
+        v,
+        r,
+    )?;
+    mv_buf(
+        backend,
+        &w.wg,
+        b.wg.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.gate.as_ref(),
+    )?;
+    for head in 0..h {
+        backend.copy_slice(
+            dev.scratch.gdp_out.as_ref(),
+            head * d,
+            dev.scratch.packed.as_ref(),
+            head * v,
+            v,
+        )?;
+    }
+    backend.gated_rmsnorm(
+        dev.scratch.packed.as_ref(),
+        dev.scratch.gate.as_ref(),
+        side.norm.as_ref(),
+        dev.scratch.gated.as_ref(),
+        h,
+        v,
+        cfg.rms_eps,
+    )?;
+    mv_buf(
+        backend,
+        &w.wo,
+        b.wo.h(),
+        dev.scratch.gated.as_ref(),
+        dev.scratch.mixed.as_ref(),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mqa_device(
+    backend: &dyn ComputeBackend,
+    layer: &NemoLayer,
+    bound: &BoundLayer,
+    cache: &mut NemoCache,
+    cfg: &NemoChonkConfig,
+    n_embd: usize,
+    il: usize,
+    pos: usize,
+) -> Result<()> {
+    let w = layer.mqa.as_ref().unwrap();
+    let b = bound.mqa.as_ref().unwrap();
+    let side = bound.mqa_side.as_ref().unwrap();
+    let hd = cfg.attn_dim;
+    let dev = cache.dev.as_ref().unwrap();
+    let st = dev.mqa[il].as_ref().unwrap();
+    mv_buf(
+        backend,
+        &w.wq,
+        b.wq.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.mqa_q.as_ref(),
+    )?;
+    mv_buf(
+        backend,
+        &w.wk,
+        b.wk.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.mqa_k.as_ref(),
+    )?;
+    mv_buf(
+        backend,
+        &w.wv,
+        b.wv.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.mqa_v.as_ref(),
+    )?;
+    backend.write_row(dev.scratch.mqa_k.as_ref(), st.k.as_ref(), pos, hd)?;
+    backend.write_row(dev.scratch.mqa_v.as_ref(), st.v.as_ref(), pos, hd)?;
+    mv_buf(
+        backend,
+        &w.idx_k,
+        b.idx_k.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.idx_row.as_ref(),
+    )?;
+    backend.layernorm(
+        dev.scratch.idx_row.as_ref(),
+        side.idx_k_norm.as_ref(),
+        side.idx_k_bias.as_ref(),
+        dev.scratch.idx_row.as_ref(),
+        cfg.indexer_dim,
+        cfg.norm_eps,
+    )?;
+    backend.write_row(
+        dev.scratch.idx_row.as_ref(),
+        st.idx_k.as_ref(),
+        pos,
+        cfg.indexer_dim,
+    )?;
+    let n_kv = pos + 1;
+    let ksel = if n_kv <= cfg.indexer_top_k {
+        backend.fill_iota(dev.scratch.indices.as_ref(), n_kv)?;
+        n_kv
+    } else {
+        backend.layernorm(
+            dev.scratch.cur.as_ref(),
+            side.idx_q_norm.as_ref(),
+            side.idx_q_bias.as_ref(),
+            dev.scratch.hidden.as_ref(),
+            n_embd,
+            cfg.norm_eps,
+        )?;
+        mv_buf(
+            backend,
+            &w.idx_q_b,
+            b.idx_q_b.h(),
+            dev.scratch.hidden.as_ref(),
+            dev.scratch.iq.as_ref(),
+        )?;
+        mv_buf(
+            backend,
+            &w.idx_proj,
+            b.idx_proj.h(),
+            dev.scratch.cur.as_ref(),
+            dev.scratch.idx_w.as_ref(),
+        )?;
+        let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
+        backend.indexer_scores(
+            dev.scratch.iq.as_ref(),
+            st.idx_k.as_ref(),
+            dev.scratch.idx_w.as_ref(),
+            dev.scratch.scores.as_ref(),
+            cfg.indexer_heads,
+            cfg.indexer_dim,
+            n_kv,
+            scale,
+        )?;
+        backend.topk_indices(
+            dev.scratch.scores.as_ref(),
+            dev.scratch.indices.as_ref(),
+            n_kv,
+            cfg.indexer_top_k,
+        )?;
+        cfg.indexer_top_k
+    };
+    backend.sparse_mqa(
+        dev.scratch.mqa_q.as_ref(),
+        st.k.as_ref(),
+        st.v.as_ref(),
+        dev.scratch.indices.as_ref(),
+        dev.scratch.attn.as_ref(),
+        cfg.attn_heads,
+        hd,
+        ksel,
+    )?;
+    mv_buf(
+        backend,
+        &w.wo,
+        b.wo.h(),
+        dev.scratch.attn.as_ref(),
+        dev.scratch.mixed.as_ref(),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_device(
+    backend: &dyn ComputeBackend,
+    layer: &NemoLayer,
+    bound: &BoundLayer,
+    cache: &mut NemoCache,
+    cfg: &NemoChonkConfig,
+    n_embd: usize,
+) -> Result<()> {
+    let w = layer.moe.as_ref().unwrap();
+    let b = bound.moe.as_ref().unwrap();
+    let side = bound.moe_side.as_ref().unwrap();
+    let dev = cache.dev.as_ref().unwrap();
+    mv_buf(
+        backend,
+        &w.gate_inp,
+        b.gate_inp.h(),
+        dev.scratch.shortcut.as_ref(),
+        dev.scratch.route_logits.as_ref(),
+    )?;
+    mv_buf(
+        backend,
+        &w.latent_down,
+        b.latent_down.h(),
+        dev.scratch.shortcut.as_ref(),
+        dev.scratch.latent.as_ref(),
+    )?;
+    backend.moe_route(
+        dev.scratch.route_logits.as_ref(),
+        side.exp_probs_b.as_ref(),
+        dev.scratch.ids.as_ref(),
+        dev.scratch.expert_w.as_ref(),
+        cfg.n_expert,
+        cfg.n_expert_used,
+        cfg.router_bias_on_logits,
+    )?;
+    // Host reads only the selected expert ids. Activations stay on device.
+    let ids = dev.scratch.ids.as_f32_slice()?;
+    let mut ew = dev.scratch.expert_w.as_f32_slice()?;
+    if cfg.expert_scale != 0.0 && cfg.expert_scale != 1.0 {
+        for ww in &mut ew {
+            *ww *= cfg.expert_scale;
+        }
+        dev.scratch.expert_w.write_f32(&ew)?;
+    }
+    let n_expert = cfg.n_expert.max(1);
+    let up_rows = w.up_exps.rows / n_expert;
+    let up_cols = w.up_exps.cols;
+    let down_rows = w.down_exps.rows / n_expert;
+    let down_cols = w.down_exps.cols;
+    // Zero the accumulator.
+    backend.copy_slice(
+        dev.scratch.latent.as_ref(),
+        0,
+        dev.scratch.acc.as_ref(),
+        0,
+        0,
+    )?;
+    let zeros = vec![0.0f32; cfg.latent];
+    dev.scratch.acc.write_f32(&zeros)?;
+    for slot in 0..cfg.n_expert_used {
+        let e = ids[slot] as usize;
+        backend.matvec_at(
+            kind_of(&w.up_exps),
+            b.up_exps.h(),
+            e * b.up_stride,
+            dev.scratch.latent.as_ref(),
+            dev.scratch.expert_up.as_ref(),
+            up_rows,
+            up_cols,
+        )?;
+        backend.relu_sqr_clamp(dev.scratch.expert_up.as_ref(), up_rows, RELU_CLAMP)?;
+        backend.matvec_at(
+            kind_of(&w.down_exps),
+            b.down_exps.h(),
+            e * b.down_stride,
+            dev.scratch.expert_up.as_ref(),
+            dev.scratch.expert_down.as_ref(),
+            down_rows,
+            down_cols,
+        )?;
+        backend.add_scaled(
+            dev.scratch.acc.as_ref(),
+            dev.scratch.expert_down.as_ref(),
+            dev.scratch.acc.as_ref(),
+            cfg.latent,
+            ew[slot],
+        )?;
+    }
+    backend.rmsnorm_buf(
+        dev.scratch.acc.as_ref(),
+        side.routed_norm.as_ref(),
+        dev.scratch.latent.as_ref(),
+        cfg.latent,
+        cfg.rms_eps,
+    )?;
+    mv_buf(
+        backend,
+        &w.up_shexp,
+        b.up_shexp.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.shared.as_ref(),
+    )?;
+    backend.relu_sqr_clamp(dev.scratch.shared.as_ref(), w.up_shexp.rows, RELU_CLAMP)?;
+    mv_buf(
+        backend,
+        &w.down_shexp,
+        b.down_shexp.h(),
+        dev.scratch.shared.as_ref(),
+        dev.scratch.update.as_ref(),
+    )?;
+    mv_buf(
+        backend,
+        &w.latent_up,
+        b.latent_up.h(),
+        dev.scratch.latent.as_ref(),
+        dev.scratch.up.as_ref(),
+    )?;
+    backend.add_scaled(
+        dev.scratch.update.as_ref(),
+        dev.scratch.up.as_ref(),
+        dev.scratch.update.as_ref(),
+        n_embd,
+        1.0,
+    )?;
+    Ok(())
+}
+
+fn dense_device(
+    backend: &dyn ComputeBackend,
+    w: &DenseFfnWeights,
+    bound: &BoundLayer,
+    cache: &mut NemoCache,
+) -> Result<()> {
+    let b = bound.dense.as_ref().unwrap();
+    let dev = cache.dev.as_ref().unwrap();
+    mv_buf(
+        backend,
+        &w.up,
+        b.up.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.dense_up.as_ref(),
+    )?;
+    backend.relu_sqr_clamp(dev.scratch.dense_up.as_ref(), w.up.rows, RELU_CLAMP)?;
+    mv_buf(
+        backend,
+        &w.down,
+        b.down.h(),
+        dev.scratch.dense_up.as_ref(),
+        dev.scratch.update.as_ref(),
+    )?;
+    Ok(())
+}
+
+pub(crate) struct BoundLayer {
     pub gdp: Option<BoundGdp>,
     pub mqa: Option<BoundMqa>,
     pub moe: Option<BoundMoe>,
     pub dense: Option<BoundDense>,
+    pub attn_norm: Box<dyn redpyre_hal::Buffer>,
+    pub ffn_norm: Option<Box<dyn redpyre_hal::Buffer>>,
+    pub hc_attn_read: Box<dyn redpyre_hal::Buffer>,
+    pub hc_attn_write: Box<dyn redpyre_hal::Buffer>,
+    pub hc_attn_mix: Box<dyn redpyre_hal::Buffer>,
+    pub hc_ffn_read: Option<Box<dyn redpyre_hal::Buffer>>,
+    pub hc_ffn_write: Option<Box<dyn redpyre_hal::Buffer>>,
+    pub hc_ffn_mix: Option<Box<dyn redpyre_hal::Buffer>>,
+    pub gdp_side: Option<BoundGdpSide>,
+    pub mqa_side: Option<BoundMqaSide>,
+    pub moe_side: Option<BoundMoeSide>,
 }
 
-pub struct BoundGdp {
-    pub wq: WeightHandle,
-    pub wk: WeightHandle,
-    pub wv: WeightHandle,
-    pub wo: WeightHandle,
-    pub wg: WeightHandle,
-    pub alpha: WeightHandle,
-    pub beta: WeightHandle,
+pub struct BoundGdpSide {
+    pub conv: Box<dyn redpyre_hal::Buffer>,
+    pub a: Box<dyn redpyre_hal::Buffer>,
+    pub dt_bias: Box<dyn redpyre_hal::Buffer>,
+    pub norm: Box<dyn redpyre_hal::Buffer>,
 }
 
-pub struct BoundMqa {
-    pub wq: WeightHandle,
-    pub wk: WeightHandle,
-    pub wv: WeightHandle,
-    pub wo: WeightHandle,
-    pub idx_q_b: WeightHandle,
-    pub idx_k: WeightHandle,
-    pub idx_proj: WeightHandle,
+pub struct BoundMqaSide {
+    pub idx_q_norm: Box<dyn redpyre_hal::Buffer>,
+    pub idx_q_bias: Box<dyn redpyre_hal::Buffer>,
+    pub idx_k_norm: Box<dyn redpyre_hal::Buffer>,
+    pub idx_k_bias: Box<dyn redpyre_hal::Buffer>,
 }
 
-pub struct BoundMoe {
-    pub gate_inp: WeightHandle,
-    pub latent_down: WeightHandle,
-    pub latent_up: WeightHandle,
-    pub up_exps: WeightHandle,
-    pub down_exps: WeightHandle,
+pub struct BoundMoeSide {
+    pub pre_exp_norm: Box<dyn redpyre_hal::Buffer>,
+    pub exp_probs_b: Box<dyn redpyre_hal::Buffer>,
+    pub routed_norm: Box<dyn redpyre_hal::Buffer>,
+    pub hc_moe_read: Box<dyn redpyre_hal::Buffer>,
+}
+
+pub(crate) struct BoundGdp {
+    pub wq: crate::model::BoundWeight,
+    pub wk: crate::model::BoundWeight,
+    pub wv: crate::model::BoundWeight,
+    pub wo: crate::model::BoundWeight,
+    pub wg: crate::model::BoundWeight,
+    pub alpha: crate::model::BoundWeight,
+    pub beta: crate::model::BoundWeight,
+}
+
+pub(crate) struct BoundMqa {
+    pub wq: crate::model::BoundWeight,
+    pub wk: crate::model::BoundWeight,
+    pub wv: crate::model::BoundWeight,
+    pub wo: crate::model::BoundWeight,
+    pub idx_q_b: crate::model::BoundWeight,
+    pub idx_k: crate::model::BoundWeight,
+    pub idx_proj: crate::model::BoundWeight,
+}
+
+pub(crate) struct BoundMoe {
+    pub gate_inp: crate::model::BoundWeight,
+    pub latent_down: crate::model::BoundWeight,
+    pub latent_up: crate::model::BoundWeight,
+    pub up_exps: crate::model::BoundWeight,
+    pub down_exps: crate::model::BoundWeight,
     pub up_stride: usize,
     pub down_stride: usize,
-    pub up_shexp: WeightHandle,
-    pub down_shexp: WeightHandle,
+    pub up_shexp: crate::model::BoundWeight,
+    pub down_shexp: crate::model::BoundWeight,
 }
 
-pub struct BoundDense {
-    pub up: WeightHandle,
-    pub down: WeightHandle,
+pub(crate) struct BoundDense {
+    pub up: crate::model::BoundWeight,
+    pub down: crate::model::BoundWeight,
 }
 
-pub struct NemoBound {
+pub(crate) struct NemoBound {
     pub layers: Vec<BoundLayer>,
+    pub hc_head_read: Box<dyn redpyre_hal::Buffer>,
+    pub output_norm: Box<dyn redpyre_hal::Buffer>,
 }
 
-pub fn bind_weights(backend: &dyn ComputeBackend, weights: &NemoChonkWeights) -> Result<NemoBound> {
+pub(crate) fn bind_weights(
+    backend: &std::sync::Arc<dyn ComputeBackend>,
+    weights: &NemoChonkWeights,
+    output_norm: &[f32],
+) -> Result<NemoBound> {
     let mut layers = Vec::new();
     for layer in &weights.layers {
         layers.push(BoundLayer {
@@ -653,13 +1479,13 @@ pub fn bind_weights(backend: &dyn ComputeBackend, weights: &NemoChonkWeights) ->
                 .as_ref()
                 .map(|g| {
                     Ok::<_, HalError>(BoundGdp {
-                        wq: upload(backend, &g.wq)?,
-                        wk: upload(backend, &g.wk)?,
-                        wv: upload(backend, &g.wv)?,
-                        wo: upload(backend, &g.wo)?,
-                        wg: upload(backend, &g.wg)?,
-                        alpha: upload(backend, &g.alpha)?,
-                        beta: upload(backend, &g.beta)?,
+                        wq: bind_one(backend, &g.wq)?,
+                        wk: bind_one(backend, &g.wk)?,
+                        wv: bind_one(backend, &g.wv)?,
+                        wo: bind_one(backend, &g.wo)?,
+                        wg: bind_one(backend, &g.wg)?,
+                        alpha: bind_one(backend, &g.alpha)?,
+                        beta: bind_one(backend, &g.beta)?,
                     })
                 })
                 .transpose()?,
@@ -668,13 +1494,13 @@ pub fn bind_weights(backend: &dyn ComputeBackend, weights: &NemoChonkWeights) ->
                 .as_ref()
                 .map(|m| {
                     Ok::<_, HalError>(BoundMqa {
-                        wq: upload(backend, &m.wq)?,
-                        wk: upload(backend, &m.wk)?,
-                        wv: upload(backend, &m.wv)?,
-                        wo: upload(backend, &m.wo)?,
-                        idx_q_b: upload(backend, &m.idx_q_b)?,
-                        idx_k: upload(backend, &m.idx_k)?,
-                        idx_proj: upload(backend, &m.idx_proj)?,
+                        wq: bind_one(backend, &m.wq)?,
+                        wk: bind_one(backend, &m.wk)?,
+                        wv: bind_one(backend, &m.wv)?,
+                        wo: bind_one(backend, &m.wo)?,
+                        idx_q_b: bind_one(backend, &m.idx_q_b)?,
+                        idx_k: bind_one(backend, &m.idx_k)?,
+                        idx_proj: bind_one(backend, &m.idx_proj)?,
                     })
                 })
                 .transpose()?,
@@ -684,15 +1510,15 @@ pub fn bind_weights(backend: &dyn ComputeBackend, weights: &NemoChonkWeights) ->
                 .map(|m| {
                     let n_expert = weights.cfg.n_expert.max(1);
                     Ok::<_, HalError>(BoundMoe {
-                        gate_inp: upload(backend, &m.gate_inp)?,
-                        latent_down: upload(backend, &m.latent_down)?,
-                        latent_up: upload(backend, &m.latent_up)?,
-                        up_exps: upload(backend, &m.up_exps)?,
-                        down_exps: upload(backend, &m.down_exps)?,
+                        gate_inp: bind_one(backend, &m.gate_inp)?,
+                        latent_down: bind_one(backend, &m.latent_down)?,
+                        latent_up: bind_one(backend, &m.latent_up)?,
+                        up_exps: bind_one(backend, &m.up_exps)?,
+                        down_exps: bind_one(backend, &m.down_exps)?,
                         up_stride: expert_stride(&m.up_exps, n_expert)?,
                         down_stride: expert_stride(&m.down_exps, n_expert)?,
-                        up_shexp: upload(backend, &m.up_shexp)?,
-                        down_shexp: upload(backend, &m.down_shexp)?,
+                        up_shexp: bind_one(backend, &m.up_shexp)?,
+                        down_shexp: bind_one(backend, &m.down_shexp)?,
                     })
                 })
                 .transpose()?,
@@ -701,46 +1527,78 @@ pub fn bind_weights(backend: &dyn ComputeBackend, weights: &NemoChonkWeights) ->
                 .as_ref()
                 .map(|d| {
                     Ok::<_, HalError>(BoundDense {
-                        up: upload(backend, &d.up)?,
-                        down: upload(backend, &d.down)?,
+                        up: bind_one(backend, &d.up)?,
+                        down: bind_one(backend, &d.down)?,
+                    })
+                })
+                .transpose()?,
+            attn_norm: upload_f32(backend, &layer.attn_norm)?,
+            ffn_norm: layer
+                .ffn_norm
+                .as_ref()
+                .map(|v| upload_f32(backend, v))
+                .transpose()?,
+            hc_attn_read: upload_f32(backend, &layer.hc_attn_read)?,
+            hc_attn_write: upload_f32(backend, &layer.hc_attn_write)?,
+            hc_attn_mix: upload_f32(backend, &layer.hc_attn_mix)?,
+            hc_ffn_read: layer
+                .hc_ffn_read
+                .as_ref()
+                .map(|v| upload_f32(backend, v))
+                .transpose()?,
+            hc_ffn_write: layer
+                .hc_ffn_write
+                .as_ref()
+                .map(|v| upload_f32(backend, v))
+                .transpose()?,
+            hc_ffn_mix: layer
+                .hc_ffn_mix
+                .as_ref()
+                .map(|v| upload_f32(backend, v))
+                .transpose()?,
+            gdp_side: layer
+                .gdp
+                .as_ref()
+                .map(|g| {
+                    Ok::<_, HalError>(BoundGdpSide {
+                        conv: upload_f32(backend, &g.conv)?,
+                        a: upload_f32(backend, &g.a)?,
+                        dt_bias: upload_f32(backend, &g.dt_bias)?,
+                        norm: upload_f32(backend, &g.norm)?,
+                    })
+                })
+                .transpose()?,
+            mqa_side: layer
+                .mqa
+                .as_ref()
+                .map(|m| {
+                    Ok::<_, HalError>(BoundMqaSide {
+                        idx_q_norm: upload_f32(backend, &m.idx_q_norm)?,
+                        idx_q_bias: upload_f32(backend, &m.idx_q_bias)?,
+                        idx_k_norm: upload_f32(backend, &m.idx_k_norm)?,
+                        idx_k_bias: upload_f32(backend, &m.idx_k_bias)?,
+                    })
+                })
+                .transpose()?,
+            moe_side: layer
+                .moe
+                .as_ref()
+                .map(|m| {
+                    Ok::<_, HalError>(BoundMoeSide {
+                        pre_exp_norm: upload_f32(backend, &m.pre_exp_norm)?,
+                        exp_probs_b: upload_f32(backend, &m.exp_probs_b)?,
+                        routed_norm: upload_f32(backend, &m.routed_norm)?,
+                        hc_moe_read: upload_f32(backend, &m.hc_moe_read)?,
                     })
                 })
                 .transpose()?,
         });
     }
-    Ok(NemoBound { layers })
-}
-
-pub fn release_bound(backend: &dyn ComputeBackend, bound: &NemoBound) {
-    for layer in &bound.layers {
-        if let Some(g) = &layer.gdp {
-            for h in [g.wq, g.wk, g.wv, g.wo, g.wg, g.alpha, g.beta] {
-                let _ = backend.release_weight(h);
-            }
-        }
-        if let Some(m) = &layer.mqa {
-            for h in [m.wq, m.wk, m.wv, m.wo, m.idx_q_b, m.idx_k, m.idx_proj] {
-                let _ = backend.release_weight(h);
-            }
-        }
-        if let Some(m) = &layer.moe {
-            for h in [
-                m.gate_inp,
-                m.latent_down,
-                m.latent_up,
-                m.up_exps,
-                m.down_exps,
-                m.up_shexp,
-                m.down_shexp,
-            ] {
-                let _ = backend.release_weight(h);
-            }
-        }
-        if let Some(d) = &layer.dense {
-            let _ = backend.release_weight(d.up);
-            let _ = backend.release_weight(d.down);
-        }
-    }
+    Ok(NemoBound {
+        layers,
+        hc_head_read: upload_f32(backend, &weights.hc_head_read)?,
+        output_norm: upload_f32(backend, output_norm)?,
+    })
 }
 
 fn expert_stride(w: &Weight, n_expert: usize) -> Result<usize> {
@@ -754,300 +1612,37 @@ fn expert_stride(w: &Weight, n_expert: usize) -> Result<usize> {
     Ok(w.bytes.len() / n_expert)
 }
 
-fn upload(backend: &dyn ComputeBackend, w: &Weight) -> Result<WeightHandle> {
+fn bind_one(
+    backend: &std::sync::Arc<dyn ComputeBackend>,
+    w: &Weight,
+) -> Result<crate::model::BoundWeight> {
     if w.kind == MatvecKind::Bf16 {
         let f = dequantize_tensor(GgmlType::Bf16, &w.bytes, w.rows * w.cols)
             .map_err(|e| error_map(e.to_string()))?;
         let bytes: Vec<u8> = f.iter().flat_map(|x| x.to_le_bytes()).collect();
-        backend.upload_weight(&bytes)
+        crate::model::BoundWeight::bind(backend, &bytes)
     } else {
-        backend.upload_weight(&w.bytes)
+        crate::model::BoundWeight::bind(backend, &w.bytes)
     }
 }
 
-fn gdp_forward(
-    backend: &dyn ComputeBackend,
-    w: &GdpWeights,
-    bound: &BoundLayer,
-    state: &mut GdpState,
-    x: &[f32],
-    cfg: &NemoChonkConfig,
-    n_embd: usize,
-) -> Result<Vec<f32>> {
-    let b = bound.gdp.as_ref().unwrap();
-    let h = cfg.ssm_heads;
-    let d = cfg.ssm_state;
-    let v = cfg.ssm_inner / h;
-    let r = HOUSEHOLDER;
-    let q = matvec_w(backend, &w.wq, b.wq, x)?;
-    let k = matvec_w(backend, &w.wk, b.wk, x)?;
-    let vv = matvec_w(backend, &w.wv, b.wv, x)?;
-    let mut qkv = Vec::with_capacity(q.len() + k.len() + vv.len());
-    qkv.extend_from_slice(&q);
-    qkv.extend_from_slice(&k);
-    qkv.extend_from_slice(&vv);
-    let channels = qkv.len();
-    let mixed = causal_conv_silu(&mut state.conv, &qkv, &w.conv, cfg.ssm_conv, channels);
-
-    // Layout after conv: q [h, d], k [r, h, d] wait — llama.cpp views:
-    // q: part(0, d, 1) -> [d, h]
-    // k: part(h*d, d, r) -> [d, h, r]
-    // v: part(h*d*(1+r), v, r) -> [v, h, r]
-    let mut qh = mixed[0..h * d].to_vec();
-    let mut kh = mixed[h * d..h * d + r * h * d].to_vec();
-    let vh = mixed[h * d + r * h * d..].to_vec();
-    gdn_l2_norm_heads(&mut qh, h, d);
-    for step in 0..r {
-        let off = step * h * d;
-        gdn_l2_norm_heads(&mut kh[off..off + h * d], h, d);
-    }
-
-    let mut beta = matvec_w(backend, &w.beta, b.beta, x)?;
-    for bta in &mut beta {
-        *bta = sigmoid(*bta);
-    }
-    let mut alpha = matvec_w(backend, &w.alpha, b.alpha, x)?;
-    for (i, a) in alpha.iter_mut().enumerate() {
-        *a = softplus(*a + w.dt_bias[i]) * w.a[i];
-    }
-
-    let mut out_heads = vec![0.0f32; h * d];
-    for head in 0..h {
-        let s_off = head * d * d;
-        // decay on first update
-        let decay = alpha[head].exp();
-        for s in &mut state.ssm[s_off..s_off + d * d] {
-            *s *= decay;
-        }
-        for step in 0..r {
-            let k_off = step * h * d + head * d;
-            let v_off = step * h * v + head * v;
-            let beta_h = beta[step * h + head];
-            // pad v to d with zeros (llama.cpp square state)
-            let mut vpad = vec![0.0f32; d];
-            vpad[..v].copy_from_slice(&vh[v_off..v_off + v]);
-            gated_delta_update(&mut state.ssm[s_off..s_off + d * d], &kh[k_off..k_off + d], &vpad, beta_h, d);
-        }
-        // read on last update; q lives on the last of r padded steps
-        let q_off = head * d;
-        let scale = 1.0 / (d as f32).sqrt();
-        for j in 0..d {
-            let mut sum = 0.0f32;
-            for i in 0..d {
-                // state stored as llama.cpp: s[j*d + i] = S[i][j]
-                sum += state.ssm[s_off + j * d + i] * qh[q_off + i];
-            }
-            out_heads[head * d + j] = sum * scale;
-        }
-    }
-    let mut gated = vec![0.0f32; h * v];
-    let gate = matvec_w(backend, &w.wg, b.wg, x)?;
-    for head in 0..h {
-        for j in 0..v {
-            gated[head * v + j] = out_heads[head * d + j] * silu(gate[head * v + j]);
-        }
-        rmsnorm_inplace(&mut gated[head * v..head * v + v], &vec![1.0; v], cfg.rms_eps);
-    }
-    // Converted GGUF stores ssm_norm as [inner] = [heads * v], matching llama.cpp.
-    if w.norm.len() != h * v {
-        return Err(HalError::Shape(format!(
-            "ssm_norm length {} != inner {}",
-            w.norm.len(),
-            h * v
-        )));
-    }
-    for i in 0..h * v {
-        gated[i] *= w.norm[i];
-    }
-    let _ = n_embd;
-    matvec_w(backend, &w.wo, b.wo, &gated)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn mqa_forward(
-    backend: &dyn ComputeBackend,
-    w: &MqaWeights,
-    bound: &BoundLayer,
-    state: &mut MqaState,
-    x: &[f32],
-    cfg: &NemoChonkConfig,
-    n_embd: usize,
-    pos: usize,
-) -> Result<Vec<f32>> {
-    let b = bound.mqa.as_ref().unwrap();
-    let q = matvec_w(backend, &w.wq, b.wq, x)?;
-    let k = matvec_w(backend, &w.wk, b.wk, x)?;
-    let v = matvec_w(backend, &w.wv, b.wv, x)?;
-    let hd = cfg.attn_dim;
-    state.k[pos * hd..(pos + 1) * hd].copy_from_slice(&k[..hd]);
-    state.v[pos * hd..(pos + 1) * hd].copy_from_slice(&v[..hd]);
-
-    let mut ik = matvec_w(backend, &w.idx_k, b.idx_k, x)?;
-    layernorm_inplace(&mut ik, &w.idx_k_norm, &w.idx_k_bias, cfg.norm_eps);
-    state.idx_k[pos * cfg.indexer_dim..(pos + 1) * cfg.indexer_dim]
-        .copy_from_slice(&ik[..cfg.indexer_dim]);
-
-    let n_kv = pos + 1;
-    let selected: Vec<usize> = if n_kv <= cfg.indexer_top_k {
-        (0..n_kv).collect()
+fn upload_f32(
+    backend: &std::sync::Arc<dyn ComputeBackend>,
+    data: &[f32],
+) -> Result<Box<dyn redpyre_hal::Buffer>> {
+    let buf = backend.alloc_f32(data.len().max(1))?;
+    if data.is_empty() {
+        buf.write_f32(&[0.0])?;
     } else {
-        let mut xn = x.to_vec();
-        layernorm_inplace(&mut xn, &w.idx_q_norm, &w.idx_q_bias, cfg.norm_eps);
-        let mut iq = matvec_w(backend, &w.idx_q_b, b.idx_q_b, &xn)?;
-        let mut weights = matvec_w(backend, &w.idx_proj, b.idx_proj, x)?;
-        let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
-        for ww in &mut weights {
-            *ww *= scale;
-        }
-        let mut scores = vec![0.0f32; n_kv];
-        for t in 0..n_kv {
-            let krow = &state.idx_k[t * cfg.indexer_dim..(t + 1) * cfg.indexer_dim];
-            let mut score = 0.0f32;
-            for h in 0..cfg.indexer_heads {
-                let qrow = &iq[h * cfg.indexer_dim..(h + 1) * cfg.indexer_dim];
-                let mut dot = 0.0f32;
-                for d in 0..cfg.indexer_dim {
-                    dot += qrow[d] * krow[d];
-                }
-                score += dot.max(0.0) * weights[h];
-            }
-            scores[t] = score;
-        }
-        let _ = &mut iq;
-        top_k_indices(&scores, cfg.indexer_top_k)
-    };
-
-    let mut attn = vec![0.0f32; cfg.attn_heads * hd];
-    let scale = 1.0 / (hd as f32).sqrt();
-    for h in 0..cfg.attn_heads {
-        let qh = &q[h * hd..(h + 1) * hd];
-        let mut sc = Vec::with_capacity(selected.len());
-        for &t in &selected {
-            let kh = &state.k[t * hd..(t + 1) * hd];
-            let mut dot = 0.0f32;
-            for d in 0..hd {
-                dot += qh[d] * kh[d];
-            }
-            sc.push(dot * scale);
-        }
-        softmax_inplace(&mut sc);
-        for (si, &t) in selected.iter().enumerate() {
-            let vh = &state.v[t * hd..(t + 1) * hd];
-            for d in 0..hd {
-                attn[h * hd + d] += sc[si] * vh[d];
-            }
-        }
+        buf.write_f32(data)?;
     }
-    let _ = n_embd;
-    matvec_w(backend, &w.wo, b.wo, &attn)
+    Ok(buf)
 }
 
-fn moe_forward(
-    backend: &dyn ComputeBackend,
-    w: &MoeWeights,
-    bound: &BoundLayer,
-    x: &[f32],
-    routed: &[f32],
-    cfg: &NemoChonkConfig,
-    n_embd: usize,
-) -> Result<Vec<f32>> {
-    let b = bound.moe.as_ref().unwrap();
-    let logits = matvec_w(backend, &w.gate_inp, b.gate_inp, routed)?;
-    let mut latent = matvec_w(backend, &w.latent_down, b.latent_down, routed)?;
-    let mut probs: Vec<f32> = logits.iter().map(|v| sigmoid(*v)).collect();
-    let mut selection = probs.clone();
-    for (s, bias) in selection.iter_mut().zip(w.exp_probs_b.iter()) {
-        *s += *bias;
-    }
-    let chosen = top_k_indices(&selection, cfg.n_expert_used);
-    let mut expert_w: Vec<f32> = chosen.iter().map(|&i| probs[i]).collect();
-    if cfg.expert_norm {
-        let sum: f32 = expert_w.iter().sum::<f32>().max(6.103_515_6e-5);
-        for ww in &mut expert_w {
-            *ww /= sum;
-        }
-    }
-    if cfg.expert_scale != 0.0 && cfg.expert_scale != 1.0 {
-        for ww in &mut expert_w {
-            *ww *= cfg.expert_scale;
-        }
-    }
-    let _ = &mut probs;
-    let n_expert = cfg.n_expert.max(1);
-    let up_cols = w.up_exps.cols;
-    let up_rows = w.up_exps.rows / n_expert;
-    let down_cols = w.down_exps.cols;
-    let down_rows = w.down_exps.rows / n_expert;
-    let mut acc = vec![0.0f32; cfg.latent];
-    for (slot, &e) in chosen.iter().enumerate() {
-        let up_w = Weight {
-            kind: w.up_exps.kind,
-            bytes: Vec::new(),
-            rows: up_rows,
-            cols: up_cols,
-        };
-        let up = matvec_at(backend, &up_w, b.up_exps, e * b.up_stride, &latent)?;
-        let mut hid = up;
-        relu_sqr_clamp(&mut hid, RELU_CLAMP);
-        let down_w = Weight {
-            kind: w.down_exps.kind,
-            bytes: Vec::new(),
-            rows: down_rows,
-            cols: down_cols,
-        };
-        let down = matvec_at(backend, &down_w, b.down_exps, e * b.down_stride, &hid)?;
-        for i in 0..cfg.latent {
-            acc[i] += expert_w[slot] * down[i];
-        }
-    }
-    rmsnorm_inplace(&mut acc, &w.routed_norm, cfg.rms_eps);
-    latent = acc;
-    let mut shared = matvec_w(backend, &w.up_shexp, b.up_shexp, x)?;
-    relu_sqr_clamp(&mut shared, RELU_CLAMP);
-    let shared = matvec_w(backend, &w.down_shexp, b.down_shexp, &shared)?;
-    let up = matvec_w(backend, &w.latent_up, b.latent_up, &latent)?;
-    let mut out = shared;
-    for i in 0..n_embd {
-        out[i] += up[i];
-    }
-    Ok(out)
-}
-
-fn dense_ffn(
-    backend: &dyn ComputeBackend,
-    w: &DenseFfnWeights,
-    bound: &BoundLayer,
-    x: &[f32],
-) -> Result<Vec<f32>> {
-    let b = bound.dense.as_ref().unwrap();
-    let mut up = matvec_w(backend, &w.up, b.up, x)?;
-    relu_sqr_clamp(&mut up, RELU_CLAMP);
-    matvec_w(backend, &w.down, b.down, &up)
-}
-
-fn matvec_w(backend: &dyn ComputeBackend, w: &Weight, handle: WeightHandle, x: &[f32]) -> Result<Vec<f32>> {
-    matvec_at(backend, w, handle, 0, x)
-}
-
-fn matvec_at(
-    backend: &dyn ComputeBackend,
-    w: &Weight,
-    handle: WeightHandle,
-    byte_offset: usize,
-    x: &[f32],
-) -> Result<Vec<f32>> {
-    let kind = if w.kind == MatvecKind::Bf16 {
-        MatvecKind::F32
-    } else {
-        w.kind
-    };
-    let xb = backend.alloc_f32(w.cols)?;
-    let mut xv = vec![0.0f32; w.cols];
-    xv[..x.len().min(w.cols)].copy_from_slice(&x[..x.len().min(w.cols)]);
-    xb.write_f32(&xv)?;
-    let yb = backend.alloc_f32(w.rows)?;
-    backend.matvec_at(kind, handle, byte_offset, xb.as_ref(), yb.as_ref(), w.rows, w.cols)?;
-    yb.as_f32_slice()
+fn zero_buf(backend: &dyn ComputeBackend, n: usize) -> Result<Box<dyn redpyre_hal::Buffer>> {
+    let buf = backend.alloc_f32(n.max(1))?;
+    buf.write_f32(&vec![0.0f32; n.max(1)])?;
+    Ok(buf)
 }
 
 fn kind_dtype(kind: MatvecKind) -> GgmlType {
@@ -1063,178 +1658,6 @@ fn kind_dtype(kind: MatvecKind) -> GgmlType {
     }
 }
 
-fn hc_read(streams: &[f32], weights: &[f32], n_embd: usize, hc: usize) -> Vec<f32> {
-    let mut out = vec![0.0f32; n_embd];
-    for s in 0..hc {
-        let w = weights[s];
-        for i in 0..n_embd {
-            out[i] += w * streams[s * n_embd + i];
-        }
-    }
-    out
-}
-
-fn hc_write(streams: &mut [f32], mix: &[f32], write: &[f32], update: &[f32], n_embd: usize, hc: usize) {
-    // mix is [hc, hc] column-major? GGUF dims [3,3] = ne0=3, ne1=3. llama.cpp
-    // build_lora_mm(mix, streams) with streams shaped [hc, n_embd*n_tokens] after reshape.
-    // streams layout from ggml_repeat_4d of reshape_2d(x, 1, n_embd): ne = [hc, n_embd].
-    // Memory: for each embd i, hc stream values contiguous? reshape_2d(x, 1, n_embd) is [1, n_embd],
-    // repeat_4d to [hc, n_embd] so ne0=hc, ne1=n_embd. Memory: stream index fastest.
-    // Our cache.streams is [hc][n_embd] with embd fastest — opposite!
-    // llama.cpp read: build_lora_mm(weights, streams) with weights [hc] (ne0=hc) so
-    // y[j] = sum_i W[i] * X[i, j] with X ne0=hc. So for each embd j, streams of hc.
-    // I'll keep cache as [n_embd][hc] internally... currently I used [hc][n_embd].
-    // hc_read above assumes [s * n_embd + i], i.e. [hc][n_embd]. Mix matmul:
-    // new[dst, i] = sum_src mix[dst, src] * old[src, i] + write[dst] * update[i]
-    let mut next = vec![0.0f32; hc * n_embd];
-    for dst in 0..hc {
-        for i in 0..n_embd {
-            let mut acc = write[dst] * update[i];
-            for src in 0..hc {
-                // ggml mul_mat: mix ne0 is the contraction (src), ne1 is dst.
-                acc += mix[dst * hc + src] * streams[src * n_embd + i];
-            }
-            next[dst * n_embd + i] = acc;
-        }
-    }
-    streams.copy_from_slice(&next);
-}
-
-fn causal_conv_silu(state: &mut [f32], x: &[f32], w: &[f32], k: usize, channels: usize) -> Vec<f32> {
-    // conv weight ggml [k, channels], memory: for each channel, k taps.
-    let hist = k - 1;
-    let mut out = vec![0.0f32; channels];
-    for c in 0..channels {
-        let mut sum = 0.0f32;
-        for t in 0..hist {
-            sum += state[t * channels + c] * w[c * k + t];
-        }
-        sum += x[c] * w[c * k + hist];
-        out[c] = silu(sum);
-    }
-    if hist > 0 {
-        for t in 0..hist - 1 {
-            for c in 0..channels {
-                state[t * channels + c] = state[(t + 1) * channels + c];
-            }
-        }
-        for c in 0..channels {
-            state[(hist - 1) * channels + c] = x[c];
-        }
-    }
-    out
-}
-
-fn gated_delta_update(state: &mut [f32], k: &[f32], v: &[f32], beta: f32, d: usize) {
-    let mut delta = vec![0.0f32; d];
-    for j in 0..d {
-        let mut sum = 0.0f32;
-        for i in 0..d {
-            sum += state[j * d + i] * k[i];
-        }
-        delta[j] = (v[j] - sum) * beta;
-    }
-    for j in 0..d {
-        for i in 0..d {
-            state[j * d + i] += delta[j] * k[i];
-        }
-    }
-}
-
-fn gdn_l2_norm_heads(x: &mut [f32], heads: usize, dim: usize) {
-    // llama.cpp: scale(rms_norm(x, eps/n), 1/sqrt(n)) == L2 normalize with eps.
-    for h in 0..heads {
-        let row = &mut x[h * dim..(h + 1) * dim];
-        let mut ss = 0.0f32;
-        for &v in row.iter() {
-            ss += v * v;
-        }
-        let inv = 1.0 / (ss + GDN_L2_EPS).sqrt();
-        for v in row.iter_mut() {
-            *v *= inv;
-        }
-    }
-}
-
-fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
-    let n = x.len() as f32;
-    let mut ss = 0.0f32;
-    for &v in x.iter() {
-        ss += v * v;
-    }
-    let inv = 1.0 / (ss / n + eps).sqrt();
-    for (v, ww) in x.iter_mut().zip(w.iter()) {
-        *v = *v * inv * *ww;
-    }
-}
-
-fn layernorm_inplace(x: &mut [f32], w: &[f32], b: &[f32], eps: f32) {
-    let n = x.len() as f32;
-    let mean = x.iter().sum::<f32>() / n;
-    let mut var = 0.0f32;
-    for &v in x.iter() {
-        let d = v - mean;
-        var += d * d;
-    }
-    let inv = 1.0 / (var / n + eps).sqrt();
-    for i in 0..x.len() {
-        x[i] = (x[i] - mean) * inv * w[i] + b[i];
-    }
-}
-
-fn relu_sqr_clamp(x: &mut [f32], limit: f32) {
-    for v in x.iter_mut() {
-        let t = if limit > 0.0 {
-            (*v / limit).tanh() * limit
-        } else {
-            *v
-        };
-        let r = t.max(0.0);
-        *v = r * r;
-    }
-}
-
-fn softmax_inplace(x: &mut [f32]) {
-    let m = x.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0f32;
-    for v in x.iter_mut() {
-        *v = (*v - m).exp();
-        sum += *v;
-    }
-    let inv = if sum == 0.0 { 0.0 } else { 1.0 / sum };
-    for v in x.iter_mut() {
-        *v *= inv;
-    }
-}
-
-fn top_k_indices(scores: &[f32], k: usize) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..scores.len()).collect();
-    idx.sort_by(|&a, &b| {
-        scores[b]
-            .partial_cmp(&scores[a])
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.cmp(&b))
-    });
-    idx.truncate(k.min(scores.len()));
-    idx
-}
-
-fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
-}
-
-fn silu(x: f32) -> f32 {
-    x * sigmoid(x)
-}
-
-fn softplus(x: f32) -> f32 {
-    if x > 20.0 {
-        x
-    } else {
-        (1.0 + x.exp()).ln()
-    }
-}
-
 fn tensor_weight(g: &GgufFile, name: &str) -> Result<Weight> {
     let t = g
         .tensor(name)
@@ -1247,7 +1670,10 @@ fn tensor_weight(g: &GgufFile, name: &str) -> Result<Weight> {
     }
     Ok(Weight {
         kind: t.dtype.into(),
-        bytes: g.tensor_data(t).map_err(|e| error_map(e.to_string()))?.to_vec(),
+        bytes: g
+            .tensor_data(t)
+            .map_err(|e| error_map(e.to_string()))?
+            .to_vec(),
         rows: t.nrows(),
         cols: t.ncols(),
     })
@@ -1255,7 +1681,8 @@ fn tensor_weight(g: &GgufFile, name: &str) -> Result<Weight> {
 
 fn tensor_f32(g: &GgufFile, name: &str) -> Result<Vec<f32>> {
     let w = tensor_weight(g, name)?;
-    dequantize_tensor(kind_dtype(w.kind), &w.bytes, w.rows * w.cols).map_err(|e| error_map(e.to_string()))
+    dequantize_tensor(kind_dtype(w.kind), &w.bytes, w.rows * w.cols)
+        .map_err(|e| error_map(e.to_string()))
 }
 
 fn tensor_f32_opt(g: &GgufFile, name: &str) -> Result<Option<Vec<f32>>> {

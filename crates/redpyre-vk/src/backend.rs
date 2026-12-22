@@ -28,6 +28,27 @@ const SHADER_MV_MXFP4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_
 const SHADER_GEMM_F32: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32.spv"));
 const SHADER_GEMM_F32_FALLBACK: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32_fallback.spv"));
+const SHADER_CAUSAL_CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/causal_conv.spv"));
+const SHADER_CAUSAL_SHIFT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/causal_conv_shift.spv"));
+const SHADER_GDP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_recurrent.spv"));
+const SHADER_HC_READ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hc_read.spv"));
+const SHADER_HC_WRITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hc_write.spv"));
+const SHADER_ELEM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elem.spv"));
+const SHADER_SOFTPLUS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/softplus_decay.spv"));
+const SHADER_RMS_BUF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm_buf.spv"));
+const SHADER_LAYERNORM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layernorm.spv"));
+const SHADER_L2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/l2norm_heads.spv"));
+const SHADER_GATED_RMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gated_rmsnorm.spv"));
+const SHADER_INDEXER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/indexer_scores.spv"));
+const SHADER_TOPK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk.spv"));
+const SHADER_SPARSE_MQA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sparse_mqa.spv"));
+const SHADER_WRITE_ROW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/write_row.spv"));
+const SHADER_MOE_ROUTE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_route.spv"));
+const SHADER_FILL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fill_streams.spv"));
+const SHADER_COPY_SLICE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/copy_slice.spv"));
+const SHADER_ADD_BUF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_buf.spv"));
+const SHADER_FILL_IOTA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fill_iota.spv"));
 
 struct RecordState {
     cmd: vk::CommandBuffer,
@@ -56,29 +77,39 @@ impl AllocState {
         if !rec.recording {
             return Ok(());
         }
-        unsafe {
-            self.device
-                .end_command_buffer(rec.cmd)
-                .map_err(|e| HalError::Message(format!("end cmd: {e}")))?;
-            let cmds = [rec.cmd];
-            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| HalError::Message(format!("fence: {e}")))?;
-            self.device
-                .queue_submit(self.queue, std::slice::from_ref(&submit), fence)
-                .map_err(|e| HalError::Message(format!("submit: {e}")))?;
+        let result = unsafe { self.flush_recorded(&mut rec) };
+        rec.pending_sets.clear();
+        rec.recording = false;
+        result
+    }
+
+    unsafe fn flush_recorded(&self, rec: &mut RecordState) -> Result<()> {
+        self.device
+            .end_command_buffer(rec.cmd)
+            .map_err(|e| HalError::Message(format!("end cmd: {e}")))?;
+        let cmds = [rec.cmd];
+        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        let fence = self
+            .device
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .map_err(|e| HalError::Message(format!("fence: {e}")))?;
+        let submitted = self
+            .device
+            .queue_submit(self.queue, std::slice::from_ref(&submit), fence)
+            .map_err(|e| HalError::Message(format!("submit: {e}")));
+        let waited = if submitted.is_ok() {
             self.device
                 .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(|e| HalError::Message(format!("wait fence: {e}")))?;
-            self.device.destroy_fence(fence, None);
-            self.device
-                .reset_descriptor_pool(self.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
-                .map_err(|e| HalError::Message(format!("reset descriptors: {e}")))?;
-            rec.pending_sets.clear();
-            rec.recording = false;
-        }
+                .map_err(|e| HalError::Message(format!("wait fence: {e}")))
+        } else {
+            Ok(())
+        };
+        self.device.destroy_fence(fence, None);
+        submitted?;
+        waited?;
+        self.device
+            .reset_descriptor_pool(self.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
+            .map_err(|e| HalError::Message(format!("reset descriptors: {e}")))?;
         Ok(())
     }
 }
@@ -173,6 +204,26 @@ struct Pipelines {
     mv_mxfp4: Pipe,
     gemm_f32: Pipe,
     gemm_coop: bool,
+    causal_conv: Pipe,
+    causal_shift: Pipe,
+    gdp: Pipe,
+    hc_read: Pipe,
+    hc_write: Pipe,
+    elem: Pipe,
+    softplus: Pipe,
+    rms_buf: Pipe,
+    layernorm: Pipe,
+    l2: Pipe,
+    gated_rms: Pipe,
+    indexer: Pipe,
+    topk: Pipe,
+    sparse_mqa: Pipe,
+    write_row: Pipe,
+    moe_route: Pipe,
+    fill: Pipe,
+    copy_slice: Pipe,
+    add_buf: Pipe,
+    fill_iota: Pipe,
 }
 
 struct Pipe {
@@ -307,8 +358,14 @@ impl VulkanBackend {
         let mut coop_query = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
         let mut feat_query = vk::PhysicalDeviceFeatures2::default().push_next(&mut coop_query);
         instance.get_physical_device_features2(chosen, &mut feat_query);
+        let coop_shape_ok = if ext_names.iter().any(|e| e == "VK_KHR_cooperative_matrix") {
+            cooperative_matrix_f16_16x16x16(&entry, &instance, chosen)
+        } else {
+            false
+        };
         let has_coop = ext_names.iter().any(|e| e == "VK_KHR_cooperative_matrix")
-            && coop_query.cooperative_matrix != 0;
+            && coop_query.cooperative_matrix != 0
+            && coop_shape_ok;
         let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
         let mut s16 =
             vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
@@ -388,8 +445,32 @@ impl VulkanBackend {
             mv_mxfp4: create_pipe(&device, SHADER_MV_MXFP4, 3, 12)?,
             gemm_f32: create_pipe(&device, SHADER_GEMM_F32_FALLBACK, 3, 12)?,
             gemm_coop: false,
+            causal_conv: create_pipe(&device, SHADER_CAUSAL_CONV, 4, 8)?,
+            causal_shift: create_pipe(&device, SHADER_CAUSAL_SHIFT, 2, 8)?,
+            gdp: create_pipe(&device, SHADER_GDP, 7, 16)?,
+            hc_read: create_pipe(&device, SHADER_HC_READ, 3, 8)?,
+            hc_write: create_pipe(&device, SHADER_HC_WRITE, 5, 8)?,
+            elem: create_pipe(&device, SHADER_ELEM, 1, 12)?,
+            softplus: create_pipe(&device, SHADER_SOFTPLUS, 3, 8)?,
+            rms_buf: create_pipe(&device, SHADER_RMS_BUF, 3, 8)?,
+            layernorm: create_pipe(&device, SHADER_LAYERNORM, 4, 8)?,
+            l2: create_pipe(&device, SHADER_L2, 1, 12)?,
+            gated_rms: create_pipe(&device, SHADER_GATED_RMS, 4, 16)?,
+            indexer: create_pipe(&device, SHADER_INDEXER, 4, 16)?,
+            topk: create_pipe(&device, SHADER_TOPK, 2, 8)?,
+            sparse_mqa: create_pipe(&device, SHADER_SPARSE_MQA, 5, 12)?,
+            write_row: create_pipe(&device, SHADER_WRITE_ROW, 2, 8)?,
+            moe_route: create_pipe(&device, SHADER_MOE_ROUTE, 4, 12)?,
+            fill: create_pipe(&device, SHADER_FILL, 2, 8)?,
+            copy_slice: create_pipe(&device, SHADER_COPY_SLICE, 2, 12)?,
+            add_buf: create_pipe(&device, SHADER_ADD_BUF, 3, 8)?,
+            fill_iota: create_pipe(&device, SHADER_FILL_IOTA, 1, 4)?,
         };
-        let pipelines = if has_coop {
+        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+        instance.get_physical_device_properties2(chosen, &mut props2);
+
+        let pipelines = if has_coop && subgroup.subgroup_size == 32 {
             match create_pipe(&device, SHADER_GEMM_F32, 3, 12) {
                 Ok(coop) => {
                     destroy_pipe(&device, &pipelines.gemm_f32);
@@ -404,10 +485,6 @@ impl VulkanBackend {
         } else {
             pipelines
         };
-
-        let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
-        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
-        instance.get_physical_device_properties2(chosen, &mut props2);
 
         let info = BackendInfo {
             backend: "vk".into(),
@@ -696,6 +773,7 @@ impl VulkanBackend {
 
 impl Drop for VulkanBackend {
     fn drop(&mut self) {
+        let _ = self.alloc.flush();
         unsafe {
             let _ = self.device.device_wait_idle();
             if let Ok(mut cache) = self.weights.lock() {
@@ -719,8 +797,73 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.mv_q6k);
             destroy_pipe(&self.device, &self.pipelines.mv_mxfp4);
             destroy_pipe(&self.device, &self.pipelines.gemm_f32);
+            destroy_pipe(&self.device, &self.pipelines.causal_conv);
+            destroy_pipe(&self.device, &self.pipelines.causal_shift);
+            destroy_pipe(&self.device, &self.pipelines.gdp);
+            destroy_pipe(&self.device, &self.pipelines.hc_read);
+            destroy_pipe(&self.device, &self.pipelines.hc_write);
+            destroy_pipe(&self.device, &self.pipelines.elem);
+            destroy_pipe(&self.device, &self.pipelines.softplus);
+            destroy_pipe(&self.device, &self.pipelines.rms_buf);
+            destroy_pipe(&self.device, &self.pipelines.layernorm);
+            destroy_pipe(&self.device, &self.pipelines.l2);
+            destroy_pipe(&self.device, &self.pipelines.gated_rms);
+            destroy_pipe(&self.device, &self.pipelines.indexer);
+            destroy_pipe(&self.device, &self.pipelines.topk);
+            destroy_pipe(&self.device, &self.pipelines.sparse_mqa);
+            destroy_pipe(&self.device, &self.pipelines.write_row);
+            destroy_pipe(&self.device, &self.pipelines.moe_route);
+            destroy_pipe(&self.device, &self.pipelines.fill);
+            destroy_pipe(&self.device, &self.pipelines.copy_slice);
+            destroy_pipe(&self.device, &self.pipelines.add_buf);
+            destroy_pipe(&self.device, &self.pipelines.fill_iota);
         }
     }
+}
+
+/// True when the device reports the cooperative-matrix shape used by `gemm_f32.comp`.
+#[allow(clippy::too_many_arguments)]
+pub fn cooperative_matrix_config_supported(
+    m: u32,
+    n: u32,
+    k: u32,
+    a_type: &str,
+    b_type: &str,
+    c_type: &str,
+    result_type: &str,
+    scope: &str,
+    subgroup_size: u32,
+) -> bool {
+    m == 16
+        && n == 16
+        && k == 16
+        && a_type.contains("FLOAT16")
+        && b_type.contains("FLOAT16")
+        && c_type.contains("FLOAT32")
+        && result_type.contains("FLOAT32")
+        && scope.to_ascii_lowercase().contains("subgroup")
+        && subgroup_size == 32
+}
+
+fn cooperative_matrix_f16_16x16x16(
+    entry: &Entry,
+    instance: &Instance,
+    pd: vk::PhysicalDevice,
+) -> bool {
+    let fp = ash::khr::cooperative_matrix::Instance::new(entry, instance);
+    let Ok(props) = (unsafe { fp.get_physical_device_cooperative_matrix_properties(pd) }) else {
+        return false;
+    };
+    props.into_iter().any(|p| {
+        p.m_size == 16
+            && p.n_size == 16
+            && p.k_size == 16
+            && p.a_type == vk::ComponentTypeKHR::FLOAT16
+            && p.b_type == vk::ComponentTypeKHR::FLOAT16
+            && p.c_type == vk::ComponentTypeKHR::FLOAT32
+            && p.result_type == vk::ComponentTypeKHR::FLOAT32
+            && p.scope == vk::ScopeKHR::SUBGROUP
+    })
 }
 
 fn pick_memory_type(props: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
@@ -1013,9 +1156,15 @@ impl ComputeBackend for VulkanBackend {
                 p.pos0 + p.n_tokens
             )));
         }
-        if p.head_dim > 512 {
+        if p.head_dim == 0 || p.head_dim > 512 {
             return Err(HalError::Shape(format!(
                 "attention head_dim {} exceeds kernel limit 512",
+                p.head_dim
+            )));
+        }
+        if p.head_dim.div_ceil(32) > 16 {
+            return Err(HalError::Shape(format!(
+                "attention head_dim {} exceeds per-thread accumulator slots",
                 p.head_dim
             )));
         }
@@ -1083,6 +1232,24 @@ impl ComputeBackend for VulkanBackend {
                 ));
             }
         };
+        if byte_offset > u32::MAX as usize {
+            return Err(HalError::Shape(format!(
+                "matvec byte_offset {byte_offset} exceeds u32"
+            )));
+        }
+        match kind {
+            MatvecKind::F32 if !byte_offset.is_multiple_of(4) => {
+                return Err(HalError::Shape(
+                    "F32 matvec offset must be 4-byte aligned".into(),
+                ));
+            }
+            MatvecKind::F16 if !byte_offset.is_multiple_of(2) => {
+                return Err(HalError::Shape(
+                    "F16 matvec offset must be 2-byte aligned".into(),
+                ));
+            }
+            _ => {}
+        }
         let wb = self.weight_buf(weights)?;
         let mut pc = Vec::new();
         pc.extend_from_slice(&(rows as u32).to_le_bytes());
@@ -1264,5 +1431,490 @@ impl ComputeBackend for VulkanBackend {
                 .map_err(|e| HalError::Message(format!("wait idle: {e}")))?;
         }
         Ok(())
+    }
+
+    fn rmsnorm_buf(
+        &self,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        y: &dyn Buffer,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(cols as u32).to_le_bytes());
+        pc.extend_from_slice(&eps.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.rms_buf,
+            &[self.lookup(x)?, self.lookup(weight)?, self.lookup(y)?],
+            &pc,
+            1,
+            1,
+            1,
+        )
+    }
+
+    fn layernorm(
+        &self,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        bias: &dyn Buffer,
+        y: &dyn Buffer,
+        n: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n as u32).to_le_bytes());
+        pc.extend_from_slice(&eps.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.layernorm,
+            &[
+                self.lookup(x)?,
+                self.lookup(weight)?,
+                self.lookup(bias)?,
+                self.lookup(y)?,
+            ],
+            &pc,
+            1,
+            1,
+            1,
+        )
+    }
+
+    fn l2norm_heads(&self, x: &dyn Buffer, heads: usize, dim: usize, eps: f32) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(heads as u32).to_le_bytes());
+        pc.extend_from_slice(&(dim as u32).to_le_bytes());
+        pc.extend_from_slice(&eps.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.l2,
+            &[self.lookup(x)?],
+            &pc,
+            heads as u32,
+            1,
+            1,
+        )
+    }
+
+    fn causal_conv_silu(
+        &self,
+        state: &dyn Buffer,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        y: &dyn Buffer,
+        channels: usize,
+        k: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(channels as u32).to_le_bytes());
+        pc.extend_from_slice(&(k as u32).to_le_bytes());
+        let gx = channels.div_ceil(64) as u32;
+        self.dispatch(
+            &self.pipelines.causal_conv,
+            &[
+                self.lookup(state)?,
+                self.lookup(x)?,
+                self.lookup(weight)?,
+                self.lookup(y)?,
+            ],
+            &pc,
+            gx,
+            1,
+            1,
+        )?;
+        self.dispatch(
+            &self.pipelines.causal_shift,
+            &[self.lookup(state)?, self.lookup(x)?],
+            &pc,
+            gx,
+            1,
+            1,
+        )
+    }
+
+    fn gdp_recurrent(
+        &self,
+        state: &dyn Buffer,
+        q: &dyn Buffer,
+        k: &dyn Buffer,
+        v: &dyn Buffer,
+        decay: &dyn Buffer,
+        beta: &dyn Buffer,
+        out: &dyn Buffer,
+        heads: usize,
+        dim: usize,
+        vdim: usize,
+        steps: usize,
+    ) -> Result<()> {
+        if dim > 128 {
+            return Err(HalError::Shape("gdp dim exceeds 128".into()));
+        }
+        let mut pc = Vec::new();
+        for val in [heads as u32, dim as u32, vdim as u32, steps as u32] {
+            pc.extend_from_slice(&val.to_le_bytes());
+        }
+        self.dispatch(
+            &self.pipelines.gdp,
+            &[
+                self.lookup(state)?,
+                self.lookup(q)?,
+                self.lookup(k)?,
+                self.lookup(v)?,
+                self.lookup(decay)?,
+                self.lookup(beta)?,
+                self.lookup(out)?,
+            ],
+            &pc,
+            heads as u32,
+            1,
+            1,
+        )
+    }
+
+    fn hc_read(
+        &self,
+        streams: &dyn Buffer,
+        weights: &dyn Buffer,
+        out: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n_embd as u32).to_le_bytes());
+        pc.extend_from_slice(&(hc as u32).to_le_bytes());
+        self.dispatch(
+            &self.pipelines.hc_read,
+            &[
+                self.lookup(streams)?,
+                self.lookup(weights)?,
+                self.lookup(out)?,
+            ],
+            &pc,
+            n_embd.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    fn hc_write(
+        &self,
+        streams: &dyn Buffer,
+        mix: &dyn Buffer,
+        write: &dyn Buffer,
+        update: &dyn Buffer,
+        prev: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+    ) -> Result<()> {
+        self.copy_slice(streams, 0, prev, 0, n_embd * hc)?;
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n_embd as u32).to_le_bytes());
+        pc.extend_from_slice(&(hc as u32).to_le_bytes());
+        self.dispatch(
+            &self.pipelines.hc_write,
+            &[
+                self.lookup(streams)?,
+                self.lookup(mix)?,
+                self.lookup(write)?,
+                self.lookup(update)?,
+                self.lookup(prev)?,
+            ],
+            &pc,
+            n_embd.div_ceil(64) as u32,
+            hc as u32,
+            1,
+        )
+    }
+
+    fn relu_sqr_clamp(&self, x: &dyn Buffer, n: usize, scale: f32) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n as u32).to_le_bytes());
+        pc.extend_from_slice(&1u32.to_le_bytes());
+        pc.extend_from_slice(&scale.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.elem,
+            &[self.lookup(x)?],
+            &pc,
+            n.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    fn sigmoid_inplace(&self, x: &dyn Buffer, n: usize) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n as u32).to_le_bytes());
+        pc.extend_from_slice(&0u32.to_le_bytes());
+        pc.extend_from_slice(&0f32.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.elem,
+            &[self.lookup(x)?],
+            &pc,
+            n.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    fn softplus_decay(
+        &self,
+        alpha: &dyn Buffer,
+        dt_bias: &dyn Buffer,
+        a: &dyn Buffer,
+        n: usize,
+        decay_min: f32,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n as u32).to_le_bytes());
+        pc.extend_from_slice(&decay_min.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.softplus,
+            &[self.lookup(alpha)?, self.lookup(dt_bias)?, self.lookup(a)?],
+            &pc,
+            n.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gated_rmsnorm(
+        &self,
+        x: &dyn Buffer,
+        gate: &dyn Buffer,
+        weight: &dyn Buffer,
+        out: &dyn Buffer,
+        heads: usize,
+        dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        // `dim` here is the per-head value width (v), and `x` is stored with
+        // stride `state_dim` which the shader receives as `dim` in push...
+        // The resident path packs x as [heads, v] before this call.
+        if dim > 128 {
+            return Err(HalError::Shape("gated rmsnorm dim exceeds 128".into()));
+        }
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(heads as u32).to_le_bytes());
+        pc.extend_from_slice(&(dim as u32).to_le_bytes());
+        pc.extend_from_slice(&(dim as u32).to_le_bytes());
+        pc.extend_from_slice(&eps.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.gated_rms,
+            &[
+                self.lookup(x)?,
+                self.lookup(gate)?,
+                self.lookup(weight)?,
+                self.lookup(out)?,
+            ],
+            &pc,
+            heads as u32,
+            1,
+            1,
+        )
+    }
+
+    fn indexer_scores(
+        &self,
+        iq: &dyn Buffer,
+        ik_cache: &dyn Buffer,
+        weights: &dyn Buffer,
+        scores: &dyn Buffer,
+        heads: usize,
+        dim: usize,
+        seq: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        for val in [heads as u32, dim as u32, seq as u32] {
+            pc.extend_from_slice(&val.to_le_bytes());
+        }
+        pc.extend_from_slice(&scale.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.indexer,
+            &[
+                self.lookup(iq)?,
+                self.lookup(ik_cache)?,
+                self.lookup(weights)?,
+                self.lookup(scores)?,
+            ],
+            &pc,
+            seq.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    fn topk_indices(
+        &self,
+        scores: &dyn Buffer,
+        indices: &dyn Buffer,
+        seq: usize,
+        k: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(seq as u32).to_le_bytes());
+        pc.extend_from_slice(&(k as u32).to_le_bytes());
+        self.dispatch(
+            &self.pipelines.topk,
+            &[self.lookup(scores)?, self.lookup(indices)?],
+            &pc,
+            1,
+            1,
+            1,
+        )
+    }
+
+    fn sparse_mqa(
+        &self,
+        q: &dyn Buffer,
+        k_cache: &dyn Buffer,
+        v_cache: &dyn Buffer,
+        indices: &dyn Buffer,
+        out: &dyn Buffer,
+        heads: usize,
+        dim: usize,
+        k: usize,
+    ) -> Result<()> {
+        if dim.div_ceil(32) > 8 {
+            return Err(HalError::Shape("sparse mqa head dim exceeds 256".into()));
+        }
+        let mut pc = Vec::new();
+        for val in [heads as u32, dim as u32, k as u32] {
+            pc.extend_from_slice(&val.to_le_bytes());
+        }
+        self.dispatch(
+            &self.pipelines.sparse_mqa,
+            &[
+                self.lookup(q)?,
+                self.lookup(k_cache)?,
+                self.lookup(v_cache)?,
+                self.lookup(indices)?,
+                self.lookup(out)?,
+            ],
+            &pc,
+            heads as u32,
+            1,
+            1,
+        )
+    }
+
+    fn write_row(&self, src: &dyn Buffer, cache: &dyn Buffer, row: usize, n: usize) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(row as u32).to_le_bytes());
+        pc.extend_from_slice(&(n as u32).to_le_bytes());
+        self.dispatch(
+            &self.pipelines.write_row,
+            &[self.lookup(src)?, self.lookup(cache)?],
+            &pc,
+            n.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_route(
+        &self,
+        logits: &dyn Buffer,
+        bias: &dyn Buffer,
+        ids: &dyn Buffer,
+        weights: &dyn Buffer,
+        n_expert: usize,
+        n_used: usize,
+        bias_on_logits: bool,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n_expert as u32).to_le_bytes());
+        pc.extend_from_slice(&(n_used as u32).to_le_bytes());
+        pc.extend_from_slice(&(u32::from(bias_on_logits)).to_le_bytes());
+        self.dispatch(
+            &self.pipelines.moe_route,
+            &[
+                self.lookup(logits)?,
+                self.lookup(bias)?,
+                self.lookup(ids)?,
+                self.lookup(weights)?,
+            ],
+            &pc,
+            1,
+            1,
+            1,
+        )
+    }
+
+    fn fill_iota(&self, indices: &dyn Buffer, n: usize) -> Result<()> {
+        let pc = (n as u32).to_le_bytes();
+        self.dispatch(
+            &self.pipelines.fill_iota,
+            &[self.lookup(indices)?],
+            &pc,
+            n.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    fn fill_streams(
+        &self,
+        streams: &dyn Buffer,
+        x: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n_embd as u32).to_le_bytes());
+        pc.extend_from_slice(&(hc as u32).to_le_bytes());
+        self.dispatch(
+            &self.pipelines.fill,
+            &[self.lookup(streams)?, self.lookup(x)?],
+            &pc,
+            n_embd.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    fn add_scaled(
+        &self,
+        a: &dyn Buffer,
+        b: &dyn Buffer,
+        out: &dyn Buffer,
+        n: usize,
+        scale_b: f32,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n as u32).to_le_bytes());
+        pc.extend_from_slice(&scale_b.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.add_buf,
+            &[self.lookup(a)?, self.lookup(b)?, self.lookup(out)?],
+            &pc,
+            n.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    fn copy_slice(
+        &self,
+        src: &dyn Buffer,
+        src_off: usize,
+        dst: &dyn Buffer,
+        dst_off: usize,
+        n: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(src_off as u32).to_le_bytes());
+        pc.extend_from_slice(&(dst_off as u32).to_le_bytes());
+        pc.extend_from_slice(&(n as u32).to_le_bytes());
+        self.dispatch(
+            &self.pipelines.copy_slice,
+            &[self.lookup(src)?, self.lookup(dst)?],
+            &pc,
+            n.div_ceil(64) as u32,
+            1,
+            1,
+        )
     }
 }

@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
+use redpyre_formats::dequant_mxfp4;
 use redpyre_formats::quant::{
     pack_q5_k_block, pack_q6_k_block, quantize_mxfp4, quantize_q4_k, quantize_q5_k, quantize_q6_k,
     quantize_q8_0,
 };
-use redpyre_formats::dequant_mxfp4;
 use redpyre_formats::writer::{write_safetensors, GgufWriter};
 use redpyre_formats::{
     dequant_q4_k, dequant_q5_k, dequant_q6_k, dequant_q8_0, GgmlType, GgufFile, GgufValue,
@@ -357,4 +357,24 @@ fn mxfp4_roundtrip_matches_codebook() {
     assert!(back[16].abs() < 0.2);
     assert!(back[0] < 0.0);
     assert!(back[31] > 0.0);
+}
+
+#[test]
+fn mxfp4_e8m0_and_codebook_are_exact() {
+    use redpyre_formats::quant::{e8m0_to_fp32_half, KVALUES_MXFP4};
+    assert_eq!(e8m0_to_fp32_half(0), f32::from_bits(0x0020_0000));
+    assert_eq!(e8m0_to_fp32_half(1), f32::from_bits(0x0040_0000));
+    assert_eq!(e8m0_to_fp32_half(2), f32::from_bits(1 << 23));
+    assert_eq!(e8m0_to_fp32_half(127), f32::from_bits(126 << 23));
+    assert_eq!(
+        KVALUES_MXFP4,
+        [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]
+    );
+    // One block: scale e=127 (0.5) and nibble 7 -> 12 * 0.5 = 6.
+    let mut block = vec![0u8; 17];
+    block[0] = 127;
+    block[1] = 0x07;
+    let back = dequant_mxfp4(&block, 32).unwrap();
+    assert_eq!(back[0], 6.0);
+    assert_eq!(back[16], 0.0);
 }

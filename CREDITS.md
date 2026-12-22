@@ -5,7 +5,7 @@ quantization layouts; it does not vendor those projects' source.
 
 ## Formats and layouts
 
-- **GGUF / GGML** file format, tensor type codes, and the `Q8_0` / `Q4_K` / `MXFP4`
+- **GGUF / GGML** file format, tensor type codes, and the `Q8_0` / `Q4_K` / `Q5_K` / `Q6_K` / `MXFP4`
   block layouts follow the public specifications from
   [ggml](https://github.com/ggml-org/ggml) and
   [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT).

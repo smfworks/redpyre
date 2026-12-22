@@ -407,6 +407,17 @@ impl Tokenizer {
         self.decode_with_specials(ids, false)
     }
 
+    /// Decode generated tokens, keeping control pieces such as `[THINK]` but
+    /// omitting BOS/EOS stop ids.
+    pub fn decode_generation(&self, ids: &[u32]) -> String {
+        let kept: Vec<u32> = ids
+            .iter()
+            .copied()
+            .filter(|&id| Some(id) != self.bos && !self.is_stop(id))
+            .collect();
+        self.decode_with_specials(&kept, true)
+    }
+
     pub fn decode_with_specials(&self, ids: &[u32], keep_specials: bool) -> String {
         match self.kind {
             TokenizerKind::ByteBpe | TokenizerKind::Tekken { .. } => {
@@ -705,11 +716,7 @@ fn is_letter_or_number(c: char) -> bool {
 fn match_tekken_words(chars: &[char], i: usize) -> Option<usize> {
     let start = i;
     let mut j = i;
-    if j < chars.len()
-        && chars[j] != '\r'
-        && chars[j] != '\n'
-        && !is_letter_or_number(chars[j])
-    {
+    if j < chars.len() && chars[j] != '\r' && chars[j] != '\n' && !is_letter_or_number(chars[j]) {
         j += 1;
     }
     let after_prefix = j;
@@ -764,10 +771,7 @@ fn match_tekken_punct(chars: &[char], i: usize) -> Option<usize> {
         j += 1;
     }
     let start_body = j;
-    while j < chars.len()
-        && !chars[j].is_whitespace()
-        && !is_letter_or_number(chars[j])
-    {
+    while j < chars.len() && !chars[j].is_whitespace() && !is_letter_or_number(chars[j]) {
         j += 1;
     }
     if j == start_body {

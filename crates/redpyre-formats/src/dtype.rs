@@ -69,9 +69,13 @@ impl GgmlType {
     /// Elements per quantization block (1 for dense types).
     pub fn block_size(self) -> usize {
         match self {
-            Self::Q8_0 | Self::Q8_1 | Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 | Self::Mxfp4 => {
-                32
-            }
+            Self::Q8_0
+            | Self::Q8_1
+            | Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Mxfp4 => 32,
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => 256,
             Self::F32 | Self::F16 | Self::Bf16 => 1,
         }

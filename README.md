@@ -70,19 +70,19 @@ NemoChonk Nano (`general.architecture = nemochonk`) loads from the ggml-org MXFP
 ```bash
 # Real checkpoint on Strix Halo
 ./target/release/redpyre tokenize \
-  --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --prompt "What is the capital of France?" --chat --reasoning-effort high
 
 ./target/release/redpyre run \
-  --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --prompt "What is the capital of France?" --max-tokens 64 --backend vk --chat --reasoning-effort high --dump-tokens
 
 ./target/release/redpyre bench \
-  --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --pp 512 --tg 128 --backend vk
 
 ./target/release/redpyre verify \
-  --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --prompt "Hello" --backend vk
 ```
 

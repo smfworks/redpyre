@@ -1,5 +1,20 @@
-use redpyre_hal::ops::{ComputeBackend, RopeKind, RopeParams};
-use redpyre_vk::VulkanBackend;
+use redpyre_hal::cpu::CpuBackend;
+use redpyre_hal::ops::{AttentionGqa, ComputeBackend, MatvecKind, RopeKind, RopeParams};
+use redpyre_vk::{cooperative_matrix_config_supported, VulkanBackend};
+
+fn assert_vk_matches_cpu(cpu: &[f32], vk: &[f32]) {
+    assert_eq!(cpu.len(), vk.len());
+    let mut max = 0.0f32;
+    for (a, b) in cpu.iter().zip(vk.iter()) {
+        max = max.max((a - b).abs());
+    }
+    assert!(max < 1e-4, "vk vs cpu max abs diff {max}");
+    assert!(cpu.iter().any(|v| v.abs() > 1e-6), "cpu output stayed zero");
+}
+
+fn f32_bytes(vals: &[f32]) -> Vec<u8> {
+    vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
 
 fn vulkan_required() -> bool {
     std::env::var("REDPYRE_REQUIRE_VULKAN").ok().as_deref() == Some("1")
@@ -73,7 +88,19 @@ fn chained_dispatches_without_host_read() {
     be.rmsnorm(x.as_ref(), w, y.as_ref(), 1, 4, 1e-6).unwrap();
     be.rmsnorm(y.as_ref(), w, z.as_ref(), 1, 4, 1e-6).unwrap();
     let out = z.as_f32_slice().unwrap();
-    assert!(out.iter().all(|v| v.is_finite()));
+    let cpu = CpuBackend::new();
+    let cw = cpu
+        .upload_weight(&f32_bytes(&[1.0, 1.0, 1.0, 1.0]))
+        .unwrap();
+    let cx = cpu.alloc_f32(4).unwrap();
+    cx.write_f32(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let cy = cpu.alloc_f32(4).unwrap();
+    let cz = cpu.alloc_f32(4).unwrap();
+    cpu.rmsnorm(cx.as_ref(), cw, cy.as_ref(), 1, 4, 1e-6)
+        .unwrap();
+    cpu.rmsnorm(cy.as_ref(), cw, cz.as_ref(), 1, 4, 1e-6)
+        .unwrap();
+    assert_vk_matches_cpu(&cz.as_f32_slice().unwrap(), &out);
     be.release_weight(w).unwrap();
 }
 
@@ -113,7 +140,22 @@ fn rmsnorm_then_matvec_without_host_read() {
     )
     .unwrap();
     let out = z.as_f32_slice().unwrap();
-    assert!(out.iter().all(|v| v.is_finite()), "{out:?}");
+    let cpu = CpuBackend::new();
+    let cn = cpu
+        .upload_weight(&f32_bytes(&[1.0, 1.0, 1.0, 1.0]))
+        .unwrap();
+    let cm = cpu
+        .upload_weight(&f32_bytes(&[0.5, 0.0, 0.0, 0.5, 0.25, 0.25, 0.25, 0.25]))
+        .unwrap();
+    let cx = cpu.alloc_f32(4).unwrap();
+    cx.write_f32(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let cy = cpu.alloc_f32(4).unwrap();
+    let cz = cpu.alloc_f32(2).unwrap();
+    cpu.rmsnorm(cx.as_ref(), cn, cy.as_ref(), 1, 4, 1e-6)
+        .unwrap();
+    cpu.matvec(MatvecKind::F32, cm, cy.as_ref(), cz.as_ref(), 2, 4)
+        .unwrap();
+    assert_vk_matches_cpu(&cz.as_f32_slice().unwrap(), &out);
     be.release_weight(nw).unwrap();
     be.release_weight(mw).unwrap();
 }
@@ -139,7 +181,19 @@ fn command_buffer_reuse_across_flushes() {
         be.rmsnorm(x.as_ref(), w, y.as_ref(), 1, 4, 1e-6).unwrap();
         be.rmsnorm(y.as_ref(), w, z.as_ref(), 1, 4, 1e-6).unwrap();
         let out = z.as_f32_slice().unwrap();
-        assert!(out.iter().all(|v| v.is_finite()));
+        let cpu = CpuBackend::new();
+        let cw = cpu
+            .upload_weight(&f32_bytes(&[1.0, 1.0, 1.0, 1.0]))
+            .unwrap();
+        let cx = cpu.alloc_f32(4).unwrap();
+        cx.write_f32(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let cy = cpu.alloc_f32(4).unwrap();
+        let cz = cpu.alloc_f32(4).unwrap();
+        cpu.rmsnorm(cx.as_ref(), cw, cy.as_ref(), 1, 4, 1e-6)
+            .unwrap();
+        cpu.rmsnorm(cy.as_ref(), cw, cz.as_ref(), 1, 4, 1e-6)
+            .unwrap();
+        assert_vk_matches_cpu(&cz.as_f32_slice().unwrap(), &out);
     }
     be.release_weight(w).unwrap();
 }
@@ -175,28 +229,93 @@ fn ffn_chain_without_host_read() {
         dw.extend_from_slice(&(0.01f32 * ((i % 5) as f32)).to_le_bytes());
     }
     let down_w = be.upload_weight(&dw).unwrap();
-    be.rmsnorm(x.as_ref(), nw, xn.as_ref(), 1, 16, 1e-5).unwrap();
-    be.matvec(redpyre_hal::ops::MatvecKind::F32, gate_w, xn.as_ref(), gate.as_ref(), 32, 16)
+    be.rmsnorm(x.as_ref(), nw, xn.as_ref(), 1, 16, 1e-5)
         .unwrap();
-    be.matvec(redpyre_hal::ops::MatvecKind::F32, up_w, xn.as_ref(), up.as_ref(), 32, 16)
+    be.matvec(
+        redpyre_hal::ops::MatvecKind::F32,
+        gate_w,
+        xn.as_ref(),
+        gate.as_ref(),
+        32,
+        16,
+    )
+    .unwrap();
+    be.matvec(
+        redpyre_hal::ops::MatvecKind::F32,
+        up_w,
+        xn.as_ref(),
+        up.as_ref(),
+        32,
+        16,
+    )
+    .unwrap();
+    be.swiglu(gate.as_ref(), up.as_ref(), hid.as_ref(), 32)
         .unwrap();
-    be.swiglu(gate.as_ref(), up.as_ref(), hid.as_ref(), 32).unwrap();
-    be.matvec(redpyre_hal::ops::MatvecKind::F32, down_w, hid.as_ref(), out.as_ref(), 16, 32)
-        .unwrap();
-    let got = out.as_f32_slice().unwrap();
-    assert!(got.iter().all(|v| v.is_finite()), "{got:?}");
+    be.matvec(
+        redpyre_hal::ops::MatvecKind::F32,
+        down_w,
+        hid.as_ref(),
+        out.as_ref(),
+        16,
+        32,
+    )
+    .unwrap();
     for _ in 0..6 {
-        be.rmsnorm(x.as_ref(), nw, xn.as_ref(), 1, 16, 1e-5).unwrap();
-        be.matvec(redpyre_hal::ops::MatvecKind::F32, gate_w, xn.as_ref(), gate.as_ref(), 32, 16)
+        be.rmsnorm(x.as_ref(), nw, xn.as_ref(), 1, 16, 1e-5)
             .unwrap();
-        be.matvec(redpyre_hal::ops::MatvecKind::F32, up_w, xn.as_ref(), up.as_ref(), 32, 16)
+        be.matvec(
+            redpyre_hal::ops::MatvecKind::F32,
+            gate_w,
+            xn.as_ref(),
+            gate.as_ref(),
+            32,
+            16,
+        )
+        .unwrap();
+        be.matvec(
+            redpyre_hal::ops::MatvecKind::F32,
+            up_w,
+            xn.as_ref(),
+            up.as_ref(),
+            32,
+            16,
+        )
+        .unwrap();
+        be.swiglu(gate.as_ref(), up.as_ref(), hid.as_ref(), 32)
             .unwrap();
-        be.swiglu(gate.as_ref(), up.as_ref(), hid.as_ref(), 32).unwrap();
-        be.matvec(redpyre_hal::ops::MatvecKind::F32, down_w, hid.as_ref(), out.as_ref(), 16, 32)
-            .unwrap();
-        let got = out.as_f32_slice().unwrap();
-        assert!(got.iter().all(|v| v.is_finite()), "{got:?}");
+        be.matvec(
+            redpyre_hal::ops::MatvecKind::F32,
+            down_w,
+            hid.as_ref(),
+            out.as_ref(),
+            16,
+            32,
+        )
+        .unwrap();
     }
+    let got = out.as_f32_slice().unwrap();
+    let cpu = CpuBackend::new();
+    let cn = cpu.upload_weight(&f32_bytes(&[1.0f32; 16])).unwrap();
+    let cgw = cpu.upload_weight(&gw).unwrap();
+    let cdw = cpu.upload_weight(&dw).unwrap();
+    let cx = cpu.alloc_f32(16).unwrap();
+    cx.write_f32(&[0.1f32; 16]).unwrap();
+    let cxn = cpu.alloc_f32(16).unwrap();
+    let cgate = cpu.alloc_f32(32).unwrap();
+    let cup = cpu.alloc_f32(32).unwrap();
+    let chid = cpu.alloc_f32(32).unwrap();
+    let cout = cpu.alloc_f32(16).unwrap();
+    cpu.rmsnorm(cx.as_ref(), cn, cxn.as_ref(), 1, 16, 1e-5)
+        .unwrap();
+    cpu.matvec(MatvecKind::F32, cgw, cxn.as_ref(), cgate.as_ref(), 32, 16)
+        .unwrap();
+    cpu.matvec(MatvecKind::F32, cgw, cxn.as_ref(), cup.as_ref(), 32, 16)
+        .unwrap();
+    cpu.swiglu(cgate.as_ref(), cup.as_ref(), chid.as_ref(), 32)
+        .unwrap();
+    cpu.matvec(MatvecKind::F32, cdw, chid.as_ref(), cout.as_ref(), 16, 32)
+        .unwrap();
+    assert_vk_matches_cpu(&cout.as_f32_slice().unwrap(), &got);
     be.release_weight(nw).unwrap();
     be.release_weight(gate_w).unwrap();
     be.release_weight(up_w).unwrap();
@@ -218,13 +337,41 @@ fn matvec_then_swiglu_without_host_read() {
         wbytes.extend_from_slice(&(0.01f32 * (i as f32 + 1.0)).to_le_bytes());
     }
     let w = be.upload_weight(&wbytes).unwrap();
-    be.matvec(redpyre_hal::ops::MatvecKind::F32, w, x.as_ref(), gate.as_ref(), 8, 4)
+    be.matvec(
+        redpyre_hal::ops::MatvecKind::F32,
+        w,
+        x.as_ref(),
+        gate.as_ref(),
+        8,
+        4,
+    )
+    .unwrap();
+    be.matvec(
+        redpyre_hal::ops::MatvecKind::F32,
+        w,
+        x.as_ref(),
+        up.as_ref(),
+        8,
+        4,
+    )
+    .unwrap();
+    be.swiglu(gate.as_ref(), up.as_ref(), hid.as_ref(), 8)
         .unwrap();
-    be.matvec(redpyre_hal::ops::MatvecKind::F32, w, x.as_ref(), up.as_ref(), 8, 4)
-        .unwrap();
-    be.swiglu(gate.as_ref(), up.as_ref(), hid.as_ref(), 8).unwrap();
     let got = hid.as_f32_slice().unwrap();
-    assert!(got.iter().all(|v| v.is_finite()), "{got:?}");
+    let cpu = CpuBackend::new();
+    let cw = cpu.upload_weight(&wbytes).unwrap();
+    let cx = cpu.alloc_f32(4).unwrap();
+    cx.write_f32(&[0.1, 0.2, 0.3, 0.4]).unwrap();
+    let cg = cpu.alloc_f32(8).unwrap();
+    let cu = cpu.alloc_f32(8).unwrap();
+    let ch = cpu.alloc_f32(8).unwrap();
+    cpu.matvec(MatvecKind::F32, cw, cx.as_ref(), cg.as_ref(), 8, 4)
+        .unwrap();
+    cpu.matvec(MatvecKind::F32, cw, cx.as_ref(), cu.as_ref(), 8, 4)
+        .unwrap();
+    cpu.swiglu(cg.as_ref(), cu.as_ref(), ch.as_ref(), 8)
+        .unwrap();
+    assert_vk_matches_cpu(&ch.as_f32_slice().unwrap(), &got);
     be.release_weight(w).unwrap();
 }
 
@@ -276,7 +423,37 @@ fn attention_then_matvec_without_host_read() {
     )
     .unwrap();
     let got = out.as_f32_slice().unwrap();
-    assert!(got.iter().all(|v| v.is_finite()), "{got:?}");
+    let cpu = CpuBackend::new();
+    let ident = [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let cw = cpu.upload_weight(&f32_bytes(&ident)).unwrap();
+    let cq = cpu.alloc_f32(4).unwrap();
+    let ck = cpu.alloc_f32(4).unwrap();
+    let cv = cpu.alloc_f32(4).unwrap();
+    let ca = cpu.alloc_f32(4).unwrap();
+    let co = cpu.alloc_f32(4).unwrap();
+    cq.write_f32(&[0.1, 0.2, 0.3, 0.4]).unwrap();
+    ck.write_f32(&[0.2, 0.1, 0.0, 0.3]).unwrap();
+    cv.write_f32(&[0.4, 0.3, 0.2, 0.1]).unwrap();
+    cpu.attention_gqa(
+        cq.as_ref(),
+        ck.as_ref(),
+        cv.as_ref(),
+        ca.as_ref(),
+        AttentionGqa {
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 4,
+            seq_len: 1,
+            n_tokens: 1,
+            pos0: 0,
+        },
+    )
+    .unwrap();
+    cpu.matvec(MatvecKind::F32, cw, ca.as_ref(), co.as_ref(), 4, 4)
+        .unwrap();
+    assert_vk_matches_cpu(&co.as_f32_slice().unwrap(), &got);
     be.release_weight(w).unwrap();
 }
 
@@ -340,6 +517,498 @@ fn attention_accepts_context_past_2048() {
     .unwrap();
     let got = out.as_f32_slice().unwrap();
     assert!(got.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn attention_head_dim_64_matches_cpu() {
+    let Some(be) = vk() else {
+        return;
+    };
+    let heads = 2usize;
+    let dim = 64usize;
+    let seq = 4usize;
+    let n = heads * dim;
+    let mut qv = vec![0.0f32; n];
+    let mut kv = vec![0.0f32; seq * dim];
+    let mut vv = vec![0.0f32; seq * dim];
+    for (i, slot) in qv.iter_mut().enumerate() {
+        *slot = ((i % 11) as f32 - 5.0) * 0.03;
+    }
+    for (i, (k, v)) in kv.iter_mut().zip(vv.iter_mut()).enumerate() {
+        *k = ((i % 7) as f32 - 3.0) * 0.04;
+        *v = ((i % 5) as f32 - 2.0) * 0.05;
+    }
+    let params = AttentionGqa {
+        n_heads: heads,
+        n_kv_heads: 1,
+        head_dim: dim,
+        seq_len: seq,
+        n_tokens: 1,
+        pos0: seq - 1,
+    };
+    let vq = be.alloc_f32(n).unwrap();
+    let vk = be.alloc_f32(seq * dim).unwrap();
+    let vvbuf = be.alloc_f32(seq * dim).unwrap();
+    let vo = be.alloc_f32(n).unwrap();
+    vq.write_f32(&qv).unwrap();
+    vk.write_f32(&kv).unwrap();
+    vvbuf.write_f32(&vv).unwrap();
+    be.attention_gqa(
+        vq.as_ref(),
+        vk.as_ref(),
+        vvbuf.as_ref(),
+        vo.as_ref(),
+        params,
+    )
+    .unwrap();
+
+    let cpu = CpuBackend::new();
+    let cq = cpu.alloc_f32(n).unwrap();
+    let ck = cpu.alloc_f32(seq * dim).unwrap();
+    let cv = cpu.alloc_f32(seq * dim).unwrap();
+    let co = cpu.alloc_f32(n).unwrap();
+    cq.write_f32(&qv).unwrap();
+    ck.write_f32(&kv).unwrap();
+    cv.write_f32(&vv).unwrap();
+    cpu.attention_gqa(cq.as_ref(), ck.as_ref(), cv.as_ref(), co.as_ref(), params)
+        .unwrap();
+    assert_vk_matches_cpu(&co.as_f32_slice().unwrap(), &vo.as_f32_slice().unwrap());
+}
+
+#[test]
+fn attention_rejects_head_dim_above_accumulator() {
+    let Some(be) = vk() else {
+        return;
+    };
+    let q = be.alloc_f32(544).unwrap();
+    let err = be.attention_gqa(
+        q.as_ref(),
+        q.as_ref(),
+        q.as_ref(),
+        q.as_ref(),
+        AttentionGqa {
+            n_heads: 1,
+            n_kv_heads: 1,
+            head_dim: 544,
+            seq_len: 1,
+            n_tokens: 1,
+            pos0: 0,
+        },
+    );
+    assert!(err.is_err());
+}
+
+#[test]
+fn drop_backend_with_unflushed_batch() {
+    let Some(be) = vk() else {
+        return;
+    };
+    let x = be.alloc_f32(4).unwrap();
+    x.write_f32(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let y = be.alloc_f32(4).unwrap();
+    let w = be.upload_weight(&f32_bytes(&[1.0, 1.0, 1.0, 1.0])).unwrap();
+    be.rmsnorm(x.as_ref(), w, y.as_ref(), 1, 4, 1e-6).unwrap();
+    be.release_weight(w).unwrap();
+    drop(be);
+
+    let Some(be) = vk() else {
+        return;
+    };
+    let x = be.alloc_f32(4).unwrap();
+    x.write_f32(&[1.0, 0.5, 0.25, 0.125]).unwrap();
+    let y = be.alloc_f32(4).unwrap();
+    let w = be.upload_weight(&f32_bytes(&[1.0, 1.0, 1.0, 1.0])).unwrap();
+    be.rmsnorm(x.as_ref(), w, y.as_ref(), 1, 4, 1e-6).unwrap();
+    drop(be);
+    let got = y.as_f32_slice().unwrap();
+    assert!(got.iter().any(|v| v.abs() > 1e-6));
+}
+
+#[test]
+fn cooperative_matrix_gate_requires_16x16x16_f16_subgroup32() {
+    assert!(cooperative_matrix_config_supported(
+        16, 16, 16, "FLOAT16", "FLOAT16", "FLOAT32", "FLOAT32", "SUBGROUP", 32
+    ));
+    assert!(!cooperative_matrix_config_supported(
+        16, 16, 16, "FLOAT16", "FLOAT16", "FLOAT32", "FLOAT32", "SUBGROUP", 8
+    ));
+    assert!(!cooperative_matrix_config_supported(
+        8, 8, 8, "FLOAT16", "FLOAT16", "FLOAT32", "FLOAT32", "SUBGROUP", 32
+    ));
+}
+
+#[test]
+fn nemochonk_device_ops_match_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let check = |name: &str, a: &[f32], b: &[f32]| {
+        let mut max = 0.0f32;
+        for (x, y) in a.iter().zip(b.iter()) {
+            max = max.max((x - y).abs());
+        }
+        assert!(
+            max < 1e-4,
+            "{name} max diff {max} cpu {:?} vk {:?}",
+            &a[..a.len().min(4)],
+            &b[..b.len().min(4)]
+        );
+    };
+
+    let xdata: Vec<f32> = (0..8).map(|i| (i as f32 - 3.0) * 0.2).collect();
+    let wdata = vec![1.0f32; 8];
+    let cx = cpu.alloc_f32(8).unwrap();
+    let cw = cpu.alloc_f32(8).unwrap();
+    let cy = cpu.alloc_f32(8).unwrap();
+    cx.write_f32(&xdata).unwrap();
+    cw.write_f32(&wdata).unwrap();
+    cpu.rmsnorm_buf(cx.as_ref(), cw.as_ref(), cy.as_ref(), 8, 1e-6)
+        .unwrap();
+    let vx = vk.alloc_f32(8).unwrap();
+    let vw = vk.alloc_f32(8).unwrap();
+    let vy = vk.alloc_f32(8).unwrap();
+    vx.write_f32(&xdata).unwrap();
+    vw.write_f32(&wdata).unwrap();
+    vk.rmsnorm_buf(vx.as_ref(), vw.as_ref(), vy.as_ref(), 8, 1e-6)
+        .unwrap();
+    check(
+        "rmsnorm_buf",
+        &cy.as_f32_slice().unwrap(),
+        &vy.as_f32_slice().unwrap(),
+    );
+
+    let streams: Vec<f32> = (0..12).map(|i| i as f32 * 0.1).collect();
+    let hw = vec![0.2f32, 0.3, 0.5];
+    let cs = cpu.alloc_f32(12).unwrap();
+    let chw = cpu.alloc_f32(3).unwrap();
+    let co = cpu.alloc_f32(4).unwrap();
+    cs.write_f32(&streams).unwrap();
+    chw.write_f32(&hw).unwrap();
+    cpu.hc_read(cs.as_ref(), chw.as_ref(), co.as_ref(), 4, 3)
+        .unwrap();
+    let vs = vk.alloc_f32(12).unwrap();
+    let vhw = vk.alloc_f32(3).unwrap();
+    let vo = vk.alloc_f32(4).unwrap();
+    vs.write_f32(&streams).unwrap();
+    vhw.write_f32(&hw).unwrap();
+    vk.hc_read(vs.as_ref(), vhw.as_ref(), vo.as_ref(), 4, 3)
+        .unwrap();
+    check(
+        "hc_read",
+        &co.as_f32_slice().unwrap(),
+        &vo.as_f32_slice().unwrap(),
+    );
+
+    let mix = vec![1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let wr = vec![0.5f32, 0.4, 0.3];
+    let upd = vec![0.1f32, -0.2, 0.3, 0.4];
+    let cm = cpu.alloc_f32(9).unwrap();
+    let cwr = cpu.alloc_f32(3).unwrap();
+    let cu = cpu.alloc_f32(4).unwrap();
+    let cp = cpu.alloc_f32(12).unwrap();
+    cm.write_f32(&mix).unwrap();
+    cwr.write_f32(&wr).unwrap();
+    cu.write_f32(&upd).unwrap();
+    cpu.hc_write(
+        cs.as_ref(),
+        cm.as_ref(),
+        cwr.as_ref(),
+        cu.as_ref(),
+        cp.as_ref(),
+        4,
+        3,
+    )
+    .unwrap();
+    let vm = vk.alloc_f32(9).unwrap();
+    let vwr = vk.alloc_f32(3).unwrap();
+    let vu = vk.alloc_f32(4).unwrap();
+    let vp = vk.alloc_f32(12).unwrap();
+    vm.write_f32(&mix).unwrap();
+    vwr.write_f32(&wr).unwrap();
+    vu.write_f32(&upd).unwrap();
+    vk.hc_write(
+        vs.as_ref(),
+        vm.as_ref(),
+        vwr.as_ref(),
+        vu.as_ref(),
+        vp.as_ref(),
+        4,
+        3,
+    )
+    .unwrap();
+    check(
+        "hc_write",
+        &cs.as_f32_slice().unwrap(),
+        &vs.as_f32_slice().unwrap(),
+    );
+
+    let channels = 4usize;
+    let k = 4usize;
+    let conv_w: Vec<f32> = (0..channels * k).map(|i| 0.05 * (i as f32 + 1.0)).collect();
+    let xin = vec![0.2f32, -0.1, 0.3, 0.4];
+    let cst = cpu.alloc_f32((k - 1) * channels).unwrap();
+    cst.write_f32(&vec![0.0; (k - 1) * channels]).unwrap();
+    let cxin = cpu.alloc_f32(channels).unwrap();
+    let ccw = cpu.alloc_f32(channels * k).unwrap();
+    let cyo = cpu.alloc_f32(channels).unwrap();
+    cxin.write_f32(&xin).unwrap();
+    ccw.write_f32(&conv_w).unwrap();
+    cpu.causal_conv_silu(
+        cst.as_ref(),
+        cxin.as_ref(),
+        ccw.as_ref(),
+        cyo.as_ref(),
+        channels,
+        k,
+    )
+    .unwrap();
+    let vst = vk.alloc_f32((k - 1) * channels).unwrap();
+    vst.write_f32(&vec![0.0; (k - 1) * channels]).unwrap();
+    let vxin = vk.alloc_f32(channels).unwrap();
+    let vcw = vk.alloc_f32(channels * k).unwrap();
+    let vyo = vk.alloc_f32(channels).unwrap();
+    vxin.write_f32(&xin).unwrap();
+    vcw.write_f32(&conv_w).unwrap();
+    vk.causal_conv_silu(
+        vst.as_ref(),
+        vxin.as_ref(),
+        vcw.as_ref(),
+        vyo.as_ref(),
+        channels,
+        k,
+    )
+    .unwrap();
+    check(
+        "causal_conv",
+        &cyo.as_f32_slice().unwrap(),
+        &vyo.as_f32_slice().unwrap(),
+    );
+    check(
+        "causal_state",
+        &cst.as_f32_slice().unwrap(),
+        &vst.as_f32_slice().unwrap(),
+    );
+
+    let heads = 1usize;
+    let dim = 128usize;
+    let vdim = 4usize;
+    let steps = 3usize;
+    let qv: Vec<f32> = (0..heads * dim)
+        .map(|i| ((i % 9) as f32 - 4.0) * 0.01)
+        .collect();
+    let kv: Vec<f32> = (0..steps * heads * dim)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.01)
+        .collect();
+    let vv: Vec<f32> = (0..steps * heads * vdim)
+        .map(|i| ((i % 5) as f32 - 2.0) * 0.02)
+        .collect();
+    let decay = vec![-0.2f32];
+    let beta = vec![0.3f32, 0.4, 0.5];
+    let run_gdp = |be: &dyn redpyre_hal::ops::ComputeBackend| {
+        let st = be.alloc_f32(heads * dim * dim).unwrap();
+        st.write_f32(&vec![0.0; heads * dim * dim]).unwrap();
+        let q = be.alloc_f32(qv.len()).unwrap();
+        let k = be.alloc_f32(kv.len()).unwrap();
+        let v = be.alloc_f32(vv.len()).unwrap();
+        let dcy = be.alloc_f32(1).unwrap();
+        let bt = be.alloc_f32(3).unwrap();
+        let out = be.alloc_f32(heads * dim).unwrap();
+        q.write_f32(&qv).unwrap();
+        k.write_f32(&kv).unwrap();
+        v.write_f32(&vv).unwrap();
+        dcy.write_f32(&decay).unwrap();
+        bt.write_f32(&beta).unwrap();
+        be.gdp_recurrent(
+            st.as_ref(),
+            q.as_ref(),
+            k.as_ref(),
+            v.as_ref(),
+            dcy.as_ref(),
+            bt.as_ref(),
+            out.as_ref(),
+            heads,
+            dim,
+            vdim,
+            steps,
+        )
+        .unwrap();
+        out.as_f32_slice().unwrap()
+    };
+    check("gdp", &run_gdp(&cpu), &run_gdp(&vk));
+
+    let logits = vec![0.2f32, -0.4, 0.8, 0.1];
+    let bias = vec![0.0f32, 0.1, -0.05, 0.02];
+    let cl = cpu.alloc_f32(4).unwrap();
+    let cb = cpu.alloc_f32(4).unwrap();
+    let cid = cpu.alloc_f32(2).unwrap();
+    let cew = cpu.alloc_f32(2).unwrap();
+    cl.write_f32(&logits).unwrap();
+    cb.write_f32(&bias).unwrap();
+    cpu.moe_route(
+        cl.as_ref(),
+        cb.as_ref(),
+        cid.as_ref(),
+        cew.as_ref(),
+        4,
+        2,
+        false,
+    )
+    .unwrap();
+    let vl = vk.alloc_f32(4).unwrap();
+    let vb = vk.alloc_f32(4).unwrap();
+    let vid = vk.alloc_f32(2).unwrap();
+    let vew = vk.alloc_f32(2).unwrap();
+    vl.write_f32(&logits).unwrap();
+    vb.write_f32(&bias).unwrap();
+    vk.moe_route(
+        vl.as_ref(),
+        vb.as_ref(),
+        vid.as_ref(),
+        vew.as_ref(),
+        4,
+        2,
+        false,
+    )
+    .unwrap();
+    check(
+        "moe_ids",
+        &cid.as_f32_slice().unwrap(),
+        &vid.as_f32_slice().unwrap(),
+    );
+    check(
+        "moe_w",
+        &cew.as_f32_slice().unwrap(),
+        &vew.as_f32_slice().unwrap(),
+    );
+
+    let packed: Vec<f32> = (0..8).map(|i| (i as f32 - 3.0) * 0.15).collect();
+    let gate: Vec<f32> = (0..8).map(|i| (i as f32 - 2.0) * 0.2).collect();
+    let nw = vec![1.0f32; 8];
+    let cpck = cpu.alloc_f32(8).unwrap();
+    let cg = cpu.alloc_f32(8).unwrap();
+    let cnw = cpu.alloc_f32(8).unwrap();
+    let cgo = cpu.alloc_f32(8).unwrap();
+    cpck.write_f32(&packed).unwrap();
+    cg.write_f32(&gate).unwrap();
+    cnw.write_f32(&nw).unwrap();
+    cpu.gated_rmsnorm(
+        cpck.as_ref(),
+        cg.as_ref(),
+        cnw.as_ref(),
+        cgo.as_ref(),
+        2,
+        4,
+        1e-6,
+    )
+    .unwrap();
+    let vpck = vk.alloc_f32(8).unwrap();
+    let vg = vk.alloc_f32(8).unwrap();
+    let vnw = vk.alloc_f32(8).unwrap();
+    let vgo = vk.alloc_f32(8).unwrap();
+    vpck.write_f32(&packed).unwrap();
+    vg.write_f32(&gate).unwrap();
+    vnw.write_f32(&nw).unwrap();
+    vk.gated_rmsnorm(
+        vpck.as_ref(),
+        vg.as_ref(),
+        vnw.as_ref(),
+        vgo.as_ref(),
+        2,
+        4,
+        1e-6,
+    )
+    .unwrap();
+    check(
+        "gated_rmsnorm",
+        &cgo.as_f32_slice().unwrap(),
+        &vgo.as_f32_slice().unwrap(),
+    );
+
+    let heads = 2usize;
+    let dim = 32usize;
+    let seq = 3usize;
+    let q: Vec<f32> = (0..heads * dim)
+        .map(|i| ((i % 5) as f32 - 2.0) * 0.05)
+        .collect();
+    let kk: Vec<f32> = (0..seq * dim)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.04)
+        .collect();
+    let vv: Vec<f32> = (0..seq * dim)
+        .map(|i| ((i % 4) as f32 - 1.5) * 0.06)
+        .collect();
+    let idx = vec![0.0f32, 2.0, 1.0];
+    let cq = cpu.alloc_f32(q.len()).unwrap();
+    let ck = cpu.alloc_f32(kk.len()).unwrap();
+    let cv = cpu.alloc_f32(vv.len()).unwrap();
+    let ci = cpu.alloc_f32(3).unwrap();
+    let co = cpu.alloc_f32(heads * dim).unwrap();
+    cq.write_f32(&q).unwrap();
+    ck.write_f32(&kk).unwrap();
+    cv.write_f32(&vv).unwrap();
+    ci.write_f32(&idx).unwrap();
+    cpu.sparse_mqa(
+        cq.as_ref(),
+        ck.as_ref(),
+        cv.as_ref(),
+        ci.as_ref(),
+        co.as_ref(),
+        heads,
+        dim,
+        3,
+    )
+    .unwrap();
+    let vq = vk.alloc_f32(q.len()).unwrap();
+    let vkbuf = vk.alloc_f32(kk.len()).unwrap();
+    let vvbuf = vk.alloc_f32(vv.len()).unwrap();
+    let vi = vk.alloc_f32(3).unwrap();
+    let vo2 = vk.alloc_f32(heads * dim).unwrap();
+    vq.write_f32(&q).unwrap();
+    vkbuf.write_f32(&kk).unwrap();
+    vvbuf.write_f32(&vv).unwrap();
+    vi.write_f32(&idx).unwrap();
+    vk.sparse_mqa(
+        vq.as_ref(),
+        vkbuf.as_ref(),
+        vvbuf.as_ref(),
+        vi.as_ref(),
+        vo2.as_ref(),
+        heads,
+        dim,
+        3,
+    )
+    .unwrap();
+    check(
+        "sparse_mqa",
+        &co.as_f32_slice().unwrap(),
+        &vo2.as_f32_slice().unwrap(),
+    );
+
+    let mut alpha = vec![0.2f32, -0.3];
+    let dt = vec![0.1f32, 0.05];
+    let aa = vec![-0.5f32, -0.4];
+    let ca = cpu.alloc_f32(2).unwrap();
+    let cdt = cpu.alloc_f32(2).unwrap();
+    let caa = cpu.alloc_f32(2).unwrap();
+    ca.write_f32(&alpha).unwrap();
+    cdt.write_f32(&dt).unwrap();
+    caa.write_f32(&aa).unwrap();
+    cpu.softplus_decay(ca.as_ref(), cdt.as_ref(), caa.as_ref(), 2, 0.0)
+        .unwrap();
+    let va = vk.alloc_f32(2).unwrap();
+    let vdt = vk.alloc_f32(2).unwrap();
+    let vaa = vk.alloc_f32(2).unwrap();
+    va.write_f32(&alpha).unwrap();
+    vdt.write_f32(&dt).unwrap();
+    vaa.write_f32(&aa).unwrap();
+    vk.softplus_decay(va.as_ref(), vdt.as_ref(), vaa.as_ref(), 2, 0.0)
+        .unwrap();
+    check(
+        "softplus",
+        &ca.as_f32_slice().unwrap(),
+        &va.as_f32_slice().unwrap(),
+    );
+    let _ = &mut alpha;
 }
 
 #[test]

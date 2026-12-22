@@ -1,0 +1,29 @@
+#version 460
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Xb { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Gb { float gate[]; };
+layout(set = 0, binding = 2) readonly buffer Wb { float w[]; };
+layout(set = 0, binding = 3) buffer Ob { float outv[]; };
+layout(push_constant) uniform PC { uint heads; uint dim; uint vdim; float eps; } pc;
+shared float red[128];
+shared float gated[128];
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    float val = 0.0;
+    if (h < pc.heads && tid < pc.vdim) {
+        float g = gate[h * pc.vdim + tid];
+        val = x[h * pc.dim + tid] * (g / (1.0 + exp(-g)));
+    }
+    gated[tid] = val;
+    red[tid] = val * val;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    if (h < pc.heads && tid < pc.vdim) {
+        float inv = inversesqrt(red[0] / float(pc.vdim) + pc.eps);
+        outv[h * pc.vdim + tid] = gated[tid] * inv * w[h * pc.vdim + tid];
+    }
+}
