@@ -1,5 +1,8 @@
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SPIRV_TMP: AtomicU64 = AtomicU64::new(0);
 
 const SHADERS: &[&str] = &[
     "rmsnorm",
@@ -29,6 +32,19 @@ const SHADERS: &[&str] = &[
     "hc_read",
     "hc_write",
     "fill_streams",
+    "moe_pack_all",
+    "moe_prefix",
+    "moe_combine",
+    "gemm_mxfp4_grouped",
+    "gemm_q8_grouped",
+    "gemm_f32_grouped",
+    "gdp_conv_scan",
+    "gdp_prep",
+    "gdp_scan",
+    "gdp_post",
+    "mqa_prefill",
+    "write_rows",
+    "layernorm_rows",
 ];
 
 fn manifest() -> PathBuf {
@@ -45,10 +61,7 @@ fn every_comp_shader_compiles_to_valid_spirv() {
         let tmp = std::env::temp_dir().join(format!(
             "redpyre-{name}-{}-{}.spv",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
+            SPIRV_TMP.fetch_add(1, Ordering::Relaxed)
         ));
         let compiled = compile(&src, &tmp);
         let spv_path = if compiled {

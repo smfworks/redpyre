@@ -123,6 +123,19 @@ impl From<GgmlType> for MatvecKind {
     }
 }
 
+fn write_prefix(buf: &dyn Buffer, data: &[f32]) -> Result<()> {
+    let mut full = buf.as_f32_slice()?;
+    if data.len() > full.len() {
+        return Err(crate::error::HalError::Shape(format!(
+            "prefix write {} exceeds buffer {}",
+            data.len(),
+            full.len()
+        )));
+    }
+    full[..data.len()].copy_from_slice(data);
+    buf.write_f32(&full)
+}
+
 /// ~18-op compute backend. Phase 4 HIP implements the same trait.
 pub trait ComputeBackend: Send + Sync {
     fn info(&self) -> BackendInfo;
@@ -243,7 +256,7 @@ pub trait ComputeBackend: Send + Sync {
             let yt = yb.as_f32_slice()?;
             out[t * rows..(t + 1) * rows].copy_from_slice(&yt);
         }
-        y.write_f32(&out)
+        write_prefix(y, &out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -912,5 +925,232 @@ pub trait ComputeBackend: Send + Sync {
         tok.write_f32(&tv)?;
         scale.write_f32(&sv)?;
         count.write_f32(&[n as f32])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_pack_all(
+        &self,
+        ids: &dyn Buffer,
+        weights: &dyn Buffer,
+        tok: &dyn Buffer,
+        scale: &dyn Buffer,
+        expert: &dyn Buffer,
+        slot_row: &dyn Buffer,
+        n_tokens: usize,
+        n_used: usize,
+        n_expert: usize,
+    ) -> Result<()> {
+        let idv = ids.as_f32_slice()?;
+        let wv = weights.as_f32_slice()?;
+        let packed = n_tokens * n_used;
+        let mut tv = vec![0.0f32; packed.max(1)];
+        let mut sv = vec![0.0f32; packed.max(1)];
+        let mut ev = vec![0.0f32; packed.max(1)];
+        let mut rv = vec![0.0f32; packed.max(1)];
+        let mut counts = vec![0usize; n_expert.max(1)];
+        for t in 0..n_tokens {
+            for s in 0..n_used {
+                counts[idv[t * n_used + s] as usize] += 1;
+            }
+        }
+        let mut offsets = vec![0usize; n_expert.max(1)];
+        let mut run = 0usize;
+        for e in 0..n_expert {
+            offsets[e] = run;
+            run += counts[e];
+        }
+        let mut cursor = offsets.clone();
+        for t in 0..n_tokens {
+            for s in 0..n_used {
+                let at = t * n_used + s;
+                let e = idv[at] as usize;
+                let row = cursor[e];
+                cursor[e] += 1;
+                tv[row] = t as f32;
+                sv[row] = wv[at];
+                ev[row] = e as f32;
+                rv[at] = row as f32;
+            }
+        }
+        write_prefix(tok, &tv)?;
+        write_prefix(scale, &sv)?;
+        write_prefix(expert, &ev)?;
+        write_prefix(slot_row, &rv)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_grouped(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        expert: &dyn Buffer,
+        stride: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let ev = expert.as_f32_slice()?;
+        let xv = x.as_f32_slice()?;
+        let mut out = vec![0.0f32; n_tokens * rows];
+        for t in 0..n_tokens {
+            let xb = self.alloc_f32(cols)?;
+            xb.write_f32(&xv[t * cols..(t + 1) * cols])?;
+            let yb = self.alloc_f32(rows)?;
+            self.matvec_at(
+                kind,
+                weights,
+                ev[t] as usize * stride,
+                xb.as_ref(),
+                yb.as_ref(),
+                rows,
+                cols,
+            )?;
+            let yt = yb.as_f32_slice()?;
+            out[t * rows..(t + 1) * rows].copy_from_slice(&yt);
+        }
+        write_prefix(y, &out)
+    }
+
+    fn gather_exact(
+        &self,
+        src: &dyn Buffer,
+        idx: &dyn Buffer,
+        dst: &dyn Buffer,
+        n: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let s = src.as_f32_slice()?;
+        let ids = idx.as_f32_slice()?;
+        let mut out = dst.as_f32_slice()?;
+        for i in 0..n {
+            let row = ids[i] as usize;
+            out[i * dim..(i + 1) * dim].copy_from_slice(&s[row * dim..(row + 1) * dim]);
+        }
+        write_prefix(dst, &out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_combine(
+        &self,
+        down: &dyn Buffer,
+        slot_row: &dyn Buffer,
+        scale: &dyn Buffer,
+        routed: &dyn Buffer,
+        n_tokens: usize,
+        n_used: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let dv = down.as_f32_slice()?;
+        let rv = slot_row.as_f32_slice()?;
+        let sv = scale.as_f32_slice()?;
+        let mut out = vec![0.0f32; n_tokens * dim];
+        for t in 0..n_tokens {
+            for s in 0..n_used {
+                let row = rv[t * n_used + s] as usize;
+                for d in 0..dim {
+                    out[t * dim + d] += sv[row] * dv[row * dim + d];
+                }
+            }
+        }
+        write_prefix(routed, &out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdp_prefill(
+        &self,
+        conv: &dyn Buffer,
+        ssm: &dyn Buffer,
+        q: &dyn Buffer,
+        k: &dyn Buffer,
+        v: &dyn Buffer,
+        alpha: &dyn Buffer,
+        beta: &dyn Buffer,
+        gate: &dyn Buffer,
+        conv_w: &dyn Buffer,
+        dt: &dyn Buffer,
+        a: &dyn Buffer,
+        norm: &dyn Buffer,
+        conv_tmp: &dyn Buffer,
+        gated: &dyn Buffer,
+        n_tokens: usize,
+        heads: usize,
+        dim: usize,
+        vdim: usize,
+        ranks: usize,
+        conv_k: usize,
+        decay_min: f32,
+        eps: f32,
+        rms_eps: f32,
+    ) -> Result<bool> {
+        let _ = (
+            conv, ssm, q, k, v, alpha, beta, gate, conv_w, dt, a, norm, conv_tmp, gated, n_tokens,
+            heads, dim, vdim, ranks, conv_k, decay_min, eps, rms_eps,
+        );
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mqa_prefill(
+        &self,
+        q: &dyn Buffer,
+        k_cache: &dyn Buffer,
+        v_cache: &dyn Buffer,
+        iq: &dyn Buffer,
+        ik: &dyn Buffer,
+        iw: &dyn Buffer,
+        out: &dyn Buffer,
+        n_tokens: usize,
+        start: usize,
+        heads: usize,
+        dim: usize,
+        idx_heads: usize,
+        idx_dim: usize,
+        top_k: usize,
+        scale: f32,
+    ) -> Result<bool> {
+        let _ = (
+            q, k_cache, v_cache, iq, ik, iw, out, n_tokens, start, heads, dim, idx_heads, idx_dim,
+            top_k, scale,
+        );
+        Ok(false)
+    }
+
+    fn write_rows(
+        &self,
+        src: &dyn Buffer,
+        cache: &dyn Buffer,
+        n_tokens: usize,
+        start: usize,
+        dim: usize,
+    ) -> Result<()> {
+        for t in 0..n_tokens {
+            let row = self.alloc_f32(dim)?;
+            self.copy_slice(src, t * dim, row.as_ref(), 0, dim)?;
+            self.write_row(row.as_ref(), cache, start + t, dim)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layernorm_rows(
+        &self,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        bias: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<()> {
+        for r in 0..rows {
+            let xr = self.alloc_f32(n)?;
+            self.copy_slice(x, r * n, xr.as_ref(), 0, n)?;
+            let yr = self.alloc_f32(n)?;
+            self.layernorm(xr.as_ref(), weight, bias, yr.as_ref(), n, eps)?;
+            self.copy_slice(yr.as_ref(), 0, y, r * n, n)?;
+        }
+        Ok(())
     }
 }

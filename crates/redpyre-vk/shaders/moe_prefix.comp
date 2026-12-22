@@ -1,0 +1,12 @@
+#version 460
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) readonly buffer Cb { float counts[]; };
+layout(set = 0, binding = 1) buffer Ob { float offsets[]; };
+layout(push_constant) uniform PC { uint n_expert; } pc;
+void main() {
+    uint run = 0u;
+    for (uint e = 0u; e < pc.n_expert; ++e) {
+        offsets[e] = float(run);
+        run += uint(counts[e]);
+    }
+}

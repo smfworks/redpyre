@@ -1,0 +1,20 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Db { float down[]; };
+layout(set = 0, binding = 1) readonly buffer Rb { float slot_row[]; };
+layout(set = 0, binding = 2) readonly buffer Sb { float scale[]; };
+layout(set = 0, binding = 3) buffer Ob { float routed[]; };
+layout(push_constant) uniform PC { uint n_tokens; uint n_used; uint dim; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint total = pc.n_tokens * pc.dim;
+    if (i >= total) return;
+    uint t = i / pc.dim;
+    uint d = i % pc.dim;
+    float acc = 0.0;
+    for (uint s = 0u; s < pc.n_used; ++s) {
+        uint row = uint(slot_row[t * pc.n_used + s]);
+        acc += scale[row] * down[row * pc.dim + d];
+    }
+    routed[i] = acc;
+}

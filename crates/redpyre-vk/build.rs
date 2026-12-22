@@ -54,6 +54,19 @@ const SHADERS: &[&str] = &[
     "moe_route_serial",
     "moe_pack",
     "add_scaled_slots",
+    "moe_pack_all",
+    "moe_prefix",
+    "moe_combine",
+    "gemm_mxfp4_grouped",
+    "gemm_q8_grouped",
+    "gemm_f32_grouped",
+    "gdp_conv_scan",
+    "gdp_prep",
+    "gdp_scan",
+    "gdp_post",
+    "mqa_prefill",
+    "write_rows",
+    "layernorm_rows",
 ];
 
 fn main() {

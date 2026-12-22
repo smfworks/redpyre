@@ -209,10 +209,16 @@ struct NemoBatch {
     dense_up: Box<dyn redpyre_hal::Buffer>,
     tok: Box<dyn redpyre_hal::Buffer>,
     scale: Box<dyn redpyre_hal::Buffer>,
-    count: Box<dyn redpyre_hal::Buffer>,
     gathered: Box<dyn redpyre_hal::Buffer>,
     expert_up: Box<dyn redpyre_hal::Buffer>,
     expert_down: Box<dyn redpyre_hal::Buffer>,
+    expert_id: Box<dyn redpyre_hal::Buffer>,
+    slot_row: Box<dyn redpyre_hal::Buffer>,
+    conv_tmp: Box<dyn redpyre_hal::Buffer>,
+    hidden: Box<dyn redpyre_hal::Buffer>,
+    iq: Box<dyn redpyre_hal::Buffer>,
+    idx_w: Box<dyn redpyre_hal::Buffer>,
+    idx_norm: Box<dyn redpyre_hal::Buffer>,
 }
 
 struct NemoScratch {
@@ -511,12 +517,20 @@ impl NemoCache {
             shared: backend.alloc_f32(n * n_embd)?,
             up: backend.alloc_f32(n * n_embd)?,
             dense_up: backend.alloc_f32(n * dense_up)?,
-            tok: backend.alloc_f32(n)?,
-            scale: backend.alloc_f32(n)?,
-            count: backend.alloc_f32(1)?,
-            gathered: backend.alloc_f32(n * cfg.latent.max(1))?,
-            expert_up: backend.alloc_f32(n * up_rows)?,
-            expert_down: backend.alloc_f32(n * cfg.latent.max(1))?,
+            tok: backend.alloc_f32(n * cfg.n_expert_used.max(1))?,
+            scale: backend.alloc_f32(n * cfg.n_expert_used.max(1))?,
+            gathered: backend.alloc_f32(n * cfg.n_expert_used.max(1) * cfg.latent.max(1))?,
+            expert_up: backend.alloc_f32(n * cfg.n_expert_used.max(1) * up_rows)?,
+            expert_down: backend.alloc_f32(n * cfg.n_expert_used.max(1) * cfg.latent.max(1))?,
+            expert_id: backend.alloc_f32(n * cfg.n_expert_used.max(1))?,
+            slot_row: backend.alloc_f32(n * cfg.n_expert_used.max(1))?,
+            conv_tmp: backend.alloc_f32(
+                n * (h * d + r * h * d + r * h * v).max(1),
+            )?,
+            hidden: backend.alloc_f32(n * n_embd)?,
+            iq: backend.alloc_f32(n * cfg.indexer_heads.max(1) * cfg.indexer_dim.max(1))?,
+            idx_w: backend.alloc_f32(n * cfg.indexer_heads.max(1))?,
+            idx_norm: backend.alloc_f32(n * cfg.indexer_dim.max(1))?,
         };
         self.dev.as_mut().unwrap().batch = Some(batch);
         Ok(())
@@ -1097,16 +1111,12 @@ pub(crate) fn prefill(
     cache.ensure_device(backend, weights, n_embd, n_vocab.max(lm_head.rows))?;
     let n = tokens.len();
     cache.ensure_batch(backend, weights, n_embd, n)?;
-    let id_f: Vec<f32> = tokens.iter().map(|&t| t as f32).collect();
-    cache
-        .dev
-        .as_ref()
-        .unwrap()
-        .batch
-        .as_ref()
-        .unwrap()
-        .ids
-        .write_f32(&id_f)?;
+    let ids = cache.dev.as_ref().unwrap().batch.as_ref().unwrap().ids.as_ref();
+    let mut id_f = vec![0.0f32; ids.len_bytes() / 4];
+    for (dst, &tok) in id_f.iter_mut().zip(tokens.iter()) {
+        *dst = tok as f32;
+    }
+    ids.write_f32(&id_f)?;
     {
         let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
         backend.embed_rows(
@@ -1323,6 +1333,41 @@ fn gdp_batch(
         gemm_w(backend, &w.wg, b.wg.h(), batch.cur.as_ref(), batch.gate.as_ref(), n)?;
         backend.sigmoid_inplace(batch.beta.as_ref(), n * r * h)?;
     }
+    {
+        let dev = cache.dev.as_ref().unwrap();
+        let batch = dev.batch.as_ref().unwrap();
+        let st = dev.gdp[il].as_ref().unwrap();
+        let side = bound.gdp_side.as_ref().unwrap();
+        if backend.gdp_prefill(
+            st.conv.as_ref(),
+            st.ssm.as_ref(),
+            batch.q.as_ref(),
+            batch.k.as_ref(),
+            batch.v.as_ref(),
+            batch.alpha.as_ref(),
+            batch.beta.as_ref(),
+            batch.gate.as_ref(),
+            side.conv.as_ref(),
+            side.dt_bias.as_ref(),
+            side.a.as_ref(),
+            side.norm.as_ref(),
+            batch.conv_tmp.as_ref(),
+            batch.gated.as_ref(),
+            n,
+            h,
+            d,
+            v,
+            r,
+            cfg.ssm_conv,
+            cfg.ssm_decay_min,
+            GDN_L2_EPS,
+            cfg.rms_eps,
+        )? {
+            let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+            gemm_w(backend, &w.wo, b.wo.h(), batch.gated.as_ref(), batch.mixed.as_ref(), n)?;
+            return Ok(());
+        }
+    }
     for t in 0..n {
         let dev = cache.dev.as_ref().unwrap();
         let batch = dev.batch.as_ref().unwrap();
@@ -1434,6 +1479,75 @@ fn mqa_batch(
         gemm_w(backend, &w.wk, b.wk.h(), batch.cur.as_ref(), batch.mqa_k.as_ref(), n)?;
         gemm_w(backend, &w.wv, b.wv.h(), batch.cur.as_ref(), batch.mqa_v.as_ref(), n)?;
         gemm_w(backend, &w.idx_k, b.idx_k.h(), batch.cur.as_ref(), batch.idx.as_ref(), n)?;
+    }
+    {
+        let dev = cache.dev.as_ref().unwrap();
+        let batch = dev.batch.as_ref().unwrap();
+        let st = dev.mqa[il].as_ref().unwrap();
+        backend.layernorm_rows(
+            batch.idx.as_ref(),
+            side.idx_k_norm.as_ref(),
+            side.idx_k_bias.as_ref(),
+            batch.idx_norm.as_ref(),
+            n,
+            cfg.indexer_dim,
+            cfg.norm_eps,
+        )?;
+        backend.write_rows(batch.mqa_k.as_ref(), st.k.as_ref(), n, start, hd)?;
+        backend.write_rows(batch.mqa_v.as_ref(), st.v.as_ref(), n, start, hd)?;
+        backend.write_rows(
+            batch.idx_norm.as_ref(),
+            st.idx_k.as_ref(),
+            n,
+            start,
+            cfg.indexer_dim,
+        )?;
+        backend.layernorm_rows(
+            batch.cur.as_ref(),
+            side.idx_q_norm.as_ref(),
+            side.idx_q_bias.as_ref(),
+            batch.hidden.as_ref(),
+            n,
+            n_embd,
+            cfg.norm_eps,
+        )?;
+        gemm_w(
+            backend,
+            &w.idx_q_b,
+            b.idx_q_b.h(),
+            batch.hidden.as_ref(),
+            batch.iq.as_ref(),
+            n,
+        )?;
+        gemm_w(
+            backend,
+            &w.idx_proj,
+            b.idx_proj.h(),
+            batch.cur.as_ref(),
+            batch.idx_w.as_ref(),
+            n,
+        )?;
+        let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
+        if backend.mqa_prefill(
+            batch.mqa_q.as_ref(),
+            st.k.as_ref(),
+            st.v.as_ref(),
+            batch.iq.as_ref(),
+            st.idx_k.as_ref(),
+            batch.idx_w.as_ref(),
+            batch.attn.as_ref(),
+            n,
+            start,
+            cfg.attn_heads,
+            hd,
+            cfg.indexer_heads,
+            cfg.indexer_dim,
+            cfg.indexer_top_k,
+            scale,
+        )? {
+            gemm_w(backend, &w.wo, b.wo.h(), batch.attn.as_ref(), batch.mixed.as_ref(), n)?;
+            return Ok(());
+        }
     }
     for t in 0..n {
         let pos = start + t;
@@ -1585,59 +1699,57 @@ fn moe_batch(
             cfg.expert_norm,
             cfg.expert_scale,
         )?;
-        backend.fill_zero(batch.routed.as_ref(), n * cfg.latent)?;
-        for expert in 0..n_expert {
-            backend.moe_pack(
-                batch.moe_ids.as_ref(),
-                batch.moe_w.as_ref(),
-                batch.tok.as_ref(),
-                batch.scale.as_ref(),
-                batch.count.as_ref(),
-                n,
-                used,
-                expert,
-            )?;
-            backend.gather_rows(
-                batch.latent.as_ref(),
-                batch.tok.as_ref(),
-                batch.gathered.as_ref(),
-                batch.count.as_ref(),
-                n,
-                cfg.latent,
-            )?;
-            backend.gemm_at_count(
-                kind_of(&w.up_exps),
-                b.up_exps.h(),
-                expert * b.up_stride,
-                batch.gathered.as_ref(),
-                batch.expert_up.as_ref(),
-                batch.count.as_ref(),
-                n,
-                up_rows,
-                up_cols,
-            )?;
-            backend.relu_sqr_clamp(batch.expert_up.as_ref(), n * up_rows, RELU_CLAMP)?;
-            backend.gemm_at_count(
-                kind_of(&w.down_exps),
-                b.down_exps.h(),
-                expert * b.down_stride,
-                batch.expert_up.as_ref(),
-                batch.expert_down.as_ref(),
-                batch.count.as_ref(),
-                n,
-                down_rows,
-                down_cols,
-            )?;
-            backend.scatter_add_rows(
-                batch.routed.as_ref(),
-                batch.expert_down.as_ref(),
-                batch.tok.as_ref(),
-                batch.scale.as_ref(),
-                batch.count.as_ref(),
-                n,
-                cfg.latent,
-            )?;
-        }
+        let packed = n * used;
+        backend.moe_pack_all(
+            batch.moe_ids.as_ref(),
+            batch.moe_w.as_ref(),
+            batch.tok.as_ref(),
+            batch.scale.as_ref(),
+            batch.expert_id.as_ref(),
+            batch.slot_row.as_ref(),
+            n,
+            used,
+            n_expert,
+        )?;
+        backend.gather_exact(
+            batch.latent.as_ref(),
+            batch.tok.as_ref(),
+            batch.gathered.as_ref(),
+            packed,
+            cfg.latent,
+        )?;
+        backend.gemm_grouped(
+            kind_of(&w.up_exps),
+            b.up_exps.h(),
+            batch.expert_id.as_ref(),
+            b.up_stride,
+            batch.gathered.as_ref(),
+            batch.expert_up.as_ref(),
+            packed,
+            up_rows,
+            up_cols,
+        )?;
+        backend.relu_sqr_clamp(batch.expert_up.as_ref(), packed * up_rows, RELU_CLAMP)?;
+        backend.gemm_grouped(
+            kind_of(&w.down_exps),
+            b.down_exps.h(),
+            batch.expert_id.as_ref(),
+            b.down_stride,
+            batch.expert_up.as_ref(),
+            batch.expert_down.as_ref(),
+            packed,
+            down_rows,
+            down_cols,
+        )?;
+        backend.moe_combine(
+            batch.expert_down.as_ref(),
+            batch.slot_row.as_ref(),
+            batch.scale.as_ref(),
+            batch.routed.as_ref(),
+            n,
+            used,
+            cfg.latent,
+        )?;
         backend.rmsnorm_rows(
             batch.routed.as_ref(),
             side.routed_norm.as_ref(),

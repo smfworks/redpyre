@@ -19,6 +19,7 @@ layout(push_constant) uniform PC {
     uint rows;
     uint cols;
     uint use_count;
+    uint w_off;
 } pc;
 
 shared float16_t tile_a[16 * 16];
@@ -44,7 +45,7 @@ void main() {
             tile_a[i] = float16_t(xv);
 
             uint row = tile_row + rr;
-            float wv = (row < pc.rows && col < pc.cols) ? w[row * pc.cols + col] : 0.0;
+            float wv = (row < pc.rows && col < pc.cols) ? w[pc.w_off + row * pc.cols + col] : 0.0;
             tile_b[i] = float16_t(wv);
         }
         barrier();

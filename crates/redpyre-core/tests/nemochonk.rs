@@ -297,6 +297,29 @@ fn prefill_matches_token_by_token_forward() {
 }
 
 #[test]
+fn shorter_prefill_reuses_batch_capacity() {
+    let path = temp("short");
+    let mut rt = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 16).unwrap();
+    let first = rt.prefill(&[1, 100, 101, 7]).unwrap();
+    assert_eq!(first.len(), 128);
+    rt = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 16).unwrap();
+    let _ = rt.prefill(&[1, 100, 101, 7, 8]).unwrap();
+    let short = rt.prefill(&[1, 100]).unwrap();
+    assert_eq!(short.len(), 128);
+    assert!(short.iter().any(|v| v.abs() > 1e-6));
+    let Some(vk) = vulkan_or_skip() else {
+        let _ = std::fs::remove_file(path);
+        return;
+    };
+    let mut vk_rt = Runtime::new(vk, LoadedModel::load(&path).unwrap(), 16).unwrap();
+    let _ = vk_rt.prefill(&[1, 100, 101, 7, 8]).unwrap();
+    let vk_short = vk_rt.prefill(&[1, 100]).unwrap();
+    assert_eq!(vk_short.len(), 128);
+    assert!(vk_short.iter().any(|v| v.abs() > 1e-6));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn vulkan_decode_reads_logits_once() {
     let Ok(vk) = redpyre_vk::VulkanBackend::new() else {
         if std::env::var("REDPYRE_REQUIRE_VULKAN").ok().as_deref() == Some("1") {
@@ -375,3 +398,4 @@ fn real_gguf_prefix_matches_baseline_input_ids_when_present() {
         "factual chat input ids must match llama.cpp b13517"
     );
 }
+

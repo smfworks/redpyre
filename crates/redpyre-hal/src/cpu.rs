@@ -102,7 +102,19 @@ fn read(buf: &dyn Buffer) -> Result<Vec<f32>> {
 }
 
 fn write(buf: &dyn Buffer, data: &[f32]) -> Result<()> {
-    buf.write_f32(data)
+    let mut full = buf.as_f32_slice()?;
+    if data.len() > full.len() {
+        return Err(HalError::Shape(format!(
+            "write_f32 length {} != buffer {}",
+            data.len(),
+            full.len()
+        )));
+    }
+    if data.len() == full.len() {
+        return buf.write_f32(data);
+    }
+    full[..data.len()].copy_from_slice(data);
+    buf.write_f32(&full)
 }
 
 impl ComputeBackend for CpuBackend {
@@ -380,7 +392,12 @@ impl ComputeBackend for CpuBackend {
             let yt = read(yb.as_ref())?;
             out[t * rows..(t + 1) * rows].copy_from_slice(&yt);
         }
-        write(y, &out)
+        let mut full = read(y)?;
+        if out.len() > full.len() {
+            return Err(HalError::Shape("gemm y too small".into()));
+        }
+        full[..out.len()].copy_from_slice(&out);
+        write(y, &full)
     }
 
     fn add(&self, a: &dyn Buffer, b: &dyn Buffer, out: &dyn Buffer, n: usize) -> Result<()> {
@@ -742,14 +759,15 @@ impl ComputeBackend for CpuBackend {
         let mut v = read(alpha)?;
         let dt = read(dt_bias)?;
         let av = read(a)?;
-        for i in 0..n {
-            let x = v[i] + dt[i];
+        for (i, slot) in v.iter_mut().enumerate().take(n) {
+            let h = i % dt.len().max(1);
+            let x = *slot + dt[h];
             let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
-            let mut g = sp * av[i];
+            let mut g = sp * av[h];
             if decay_min < 0.0 {
                 g = g.clamp(decay_min, 0.0);
             }
-            v[i] = g;
+            *slot = g;
         }
         write(alpha, &v)
     }

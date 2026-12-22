@@ -7,9 +7,11 @@ layout(push_constant) uniform PC { uint n; float decay_min; } pc;
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.n) return;
-    float x = alpha[i] + dt[i];
+    uint heads = dt.length();
+    uint h = heads == 0u ? i : i % heads;
+    float x = alpha[i] + dt[h];
     float sp = x > 20.0 ? x : log(1.0 + exp(x));
-    float g = sp * a[i];
+    float g = sp * a[h];
     if (pc.decay_min < 0.0) g = clamp(g, pc.decay_min, 0.0);
     alpha[i] = g;
 }

@@ -44,7 +44,7 @@ float e8m0_half(uint e) {
 void main() {
     uint row = gl_WorkGroupID.x;
     uint tok0 = gl_WorkGroupID.y * TILE;
-    if (row >= pc.rows) return;
+    if (row >= pc.rows || tok0 >= live_tokens()) return;
     uint tid = gl_LocalInvocationID.x;
     uint n_blocks = pc.cols / 32u;
     uint row_off = pc.w_off + row * n_blocks * 17u;

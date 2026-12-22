@@ -15,6 +15,7 @@ layout(push_constant) uniform PC {
     uint rows;
     uint cols;
     uint use_count;
+    uint w_off;
 } pc;
 
 shared float partial[32];
@@ -28,7 +29,7 @@ void main() {
     }
     uint tid = gl_LocalInvocationID.x;
     float acc = 0.0;
-    uint row_off = row * pc.cols;
+    uint row_off = pc.w_off + row * pc.cols;
     uint x_off = tok * pc.cols;
     for (uint c = tid; c < pc.cols; c += 32u) {
         acc += w[row_off + c] * x[x_off + c];

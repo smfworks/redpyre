@@ -67,6 +67,20 @@ const SHADER_MOE_ROUTE_SERIAL: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/moe_route_serial.spv"));
 const SHADER_MOE_PACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_pack.spv"));
 const SHADER_ADD_SLOTS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/add_scaled_slots.spv"));
+const SHADER_MOE_PACK_ALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_pack_all.spv"));
+const SHADER_MOE_PREFIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_prefix.spv"));
+const SHADER_MOE_COMBINE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_combine.spv"));
+const SHADER_GEMM_MXFP4_G: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped.spv"));
+const SHADER_GEMM_Q8_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_grouped.spv"));
+const SHADER_GEMM_F32_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32_grouped.spv"));
+const SHADER_GDP_CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_conv_scan.spv"));
+const SHADER_GDP_PREP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_prep.spv"));
+const SHADER_GDP_SCAN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_scan.spv"));
+const SHADER_GDP_POST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_post.spv"));
+const SHADER_MQA_PREFILL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mqa_prefill.spv"));
+const SHADER_WRITE_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/write_rows.spv"));
+const SHADER_LN_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows.spv"));
 
 fn as_u32(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| HalError::Shape(format!("{what} {v} exceeds u32")))
@@ -274,7 +288,7 @@ struct Pipelines {
     topk: Pipe,
     sparse_mqa: Pipe,
     write_row: Pipe,
-    moe_route: Pipe,
+    moe_route: Option<Pipe>,
     fill: Pipe,
     copy_slice: Pipe,
     add_buf: Pipe,
@@ -295,6 +309,19 @@ struct Pipelines {
     moe_route_serial: Pipe,
     moe_pack: Pipe,
     add_slots: Pipe,
+    moe_pack_all: Pipe,
+    moe_prefix: Pipe,
+    moe_combine: Pipe,
+    gemm_mxfp4_g: Pipe,
+    gemm_q8_g: Pipe,
+    gemm_f32_g: Pipe,
+    gdp_conv: Pipe,
+    gdp_prep: Pipe,
+    gdp_scan: Pipe,
+    gdp_post: Pipe,
+    mqa_prefill: Pipe,
+    write_rows: Pipe,
+    ln_rows: Pipe,
 }
 
 struct Pipe {
@@ -331,9 +358,12 @@ pub struct VulkanBackend {
     queue_lock: Mutex<()>,
     max_shared_memory: u32,
     max_workgroup_invocations: u32,
+    max_workgroup_x: u32,
     gemm_x: Mutex<Option<Box<dyn Buffer>>>,
     gemm_y: Mutex<Option<Box<dyn Buffer>>>,
     gemm_count: Mutex<Option<Box<dyn Buffer>>>,
+    moe_counts: Mutex<Option<Box<dyn Buffer>>>,
+    moe_offsets: Mutex<Option<Box<dyn Buffer>>>,
 }
 
 unsafe impl Send for VulkanBackend {}
@@ -501,6 +531,7 @@ impl VulkanBackend {
 
         let max_shared_memory = props.limits.max_compute_shared_memory_size;
         let max_workgroup_invocations = props.limits.max_compute_work_group_invocations;
+        let max_workgroup_x = props.limits.max_compute_work_group_size[0];
         if max_shared_memory < 1024 {
             return Err(HalError::Message(format!(
                 "device maxComputeSharedMemorySize {max_shared_memory} is below the Vulkan minimum"
@@ -528,7 +559,7 @@ impl VulkanBackend {
             mv_q5k: create_pipe(&device, SHADER_MV_Q5K, 3, 12)?,
             mv_q6k: create_pipe(&device, SHADER_MV_Q6K, 3, 12)?,
             mv_mxfp4: create_pipe(&device, SHADER_MV_MXFP4, 3, 12)?,
-            gemm_f32: create_pipe(&device, SHADER_GEMM_F32_FALLBACK, 4, 16)?,
+            gemm_f32: create_pipe(&device, SHADER_GEMM_F32_FALLBACK, 4, 20)?,
             gemm_coop: false,
             causal_conv: create_pipe(&device, SHADER_CAUSAL_CONV, 4, 8)?,
             causal_shift: create_pipe(&device, SHADER_CAUSAL_SHIFT, 2, 8)?,
@@ -545,7 +576,7 @@ impl VulkanBackend {
             topk: create_pipe(&device, SHADER_TOPK, 2, 8)?,
             sparse_mqa: create_pipe(&device, SHADER_SPARSE_MQA, 5, 12)?,
             write_row: create_pipe(&device, SHADER_WRITE_ROW, 2, 8)?,
-            moe_route: create_pipe(&device, SHADER_MOE_ROUTE, 4, 24)?,
+            moe_route: None,
             fill: create_pipe(&device, SHADER_FILL, 2, 12)?,
             copy_slice: create_pipe(&device, SHADER_COPY_SLICE, 2, 12)?,
             add_buf: create_pipe(&device, SHADER_ADD_BUF, 3, 8)?,
@@ -561,18 +592,31 @@ impl VulkanBackend {
             embed_rows: create_pipe(&device, SHADER_EMBED_ROWS, 3, 16)?,
             gemm_q8: create_pipe(&device, SHADER_GEMM_Q8, 4, 20)?,
             gemm_mxfp4: create_pipe(&device, SHADER_GEMM_MXFP4, 4, 20)?,
-            gather_rows: create_pipe(&device, SHADER_GATHER_ROWS, 4, 8)?,
+            gather_rows: create_pipe(&device, SHADER_GATHER_ROWS, 4, 12)?,
             scatter_add_rows: create_pipe(&device, SHADER_SCATTER_ADD_ROWS, 5, 12)?,
             moe_route_serial: create_pipe(&device, SHADER_MOE_ROUTE_SERIAL, 4, 24)?,
             moe_pack: create_pipe(&device, SHADER_MOE_PACK, 5, 12)?,
             add_slots: create_pipe(&device, SHADER_ADD_SLOTS, 3, 8)?,
+            moe_pack_all: create_pipe(&device, SHADER_MOE_PACK_ALL, 8, 16)?,
+            moe_prefix: create_pipe(&device, SHADER_MOE_PREFIX, 2, 4)?,
+            moe_combine: create_pipe(&device, SHADER_MOE_COMBINE, 4, 12)?,
+            gemm_mxfp4_g: create_pipe(&device, SHADER_GEMM_MXFP4_G, 4, 16)?,
+            gemm_q8_g: create_pipe(&device, SHADER_GEMM_Q8_G, 4, 16)?,
+            gemm_f32_g: create_pipe(&device, SHADER_GEMM_F32_G, 4, 16)?,
+            gdp_conv: create_pipe(&device, SHADER_GDP_CONV, 6, 24)?,
+            gdp_prep: create_pipe(&device, SHADER_GDP_PREP, 4, 24)?,
+            gdp_scan: create_pipe(&device, SHADER_GDP_SCAN, 7, 24)?,
+            gdp_post: create_pipe(&device, SHADER_GDP_POST, 4, 20)?,
+            mqa_prefill: create_pipe(&device, SHADER_MQA_PREFILL, 7, 36)?,
+            write_rows: create_pipe(&device, SHADER_WRITE_ROWS, 2, 12)?,
+            ln_rows: create_pipe(&device, SHADER_LN_ROWS, 4, 12)?,
         };
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
         instance.get_physical_device_properties2(chosen, &mut props2);
 
         let pipelines = if has_coop && subgroup.subgroup_size == 32 {
-            match create_pipe(&device, SHADER_GEMM_F32, 4, 16) {
+            match create_pipe(&device, SHADER_GEMM_F32, 4, 20) {
                 Ok(coop) => {
                     destroy_pipe(&device, &pipelines.gemm_f32);
                     Pipelines {
@@ -586,6 +630,10 @@ impl VulkanBackend {
         } else {
             pipelines
         };
+        let mut pipelines = pipelines;
+        if max_workgroup_invocations >= 512 && max_workgroup_x >= 512 {
+            pipelines.moe_route = Some(create_pipe(&device, SHADER_MOE_ROUTE, 4, 24)?);
+        }
 
         let info = BackendInfo {
             backend: "vk".into(),
@@ -646,9 +694,12 @@ impl VulkanBackend {
             queue_lock: Mutex::new(()),
             max_shared_memory,
             max_workgroup_invocations,
+            max_workgroup_x,
             gemm_x: Mutex::new(None),
             gemm_y: Mutex::new(None),
             gemm_count: Mutex::new(None),
+            moe_counts: Mutex::new(None),
+            moe_offsets: Mutex::new(None),
         })
     }
 
@@ -779,12 +830,17 @@ impl VulkanBackend {
             let bindings = buffers.len() as u32;
             let sets_live = self.alloc.sets_allocated.load(Ordering::SeqCst);
             let desc_live = self.alloc.descriptors_allocated.load(Ordering::SeqCst);
-            if rec.pending_sets.len() >= 16000
+            if rec.pending_sets.len() >= 256
                 || sets_live + 1 >= self.alloc.pool_max_sets
                 || desc_live + bindings >= self.alloc.pool_descriptors
             {
+                let pool_full = sets_live + 1 >= self.alloc.pool_max_sets
+                    || desc_live + bindings >= self.alloc.pool_descriptors;
                 drop(rec);
                 self.alloc.flush()?;
+                if pool_full {
+                    self.alloc.invalidate_sets();
+                }
                 rec = self
                     .alloc
                     .record
@@ -971,7 +1027,9 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.topk);
             destroy_pipe(&self.device, &self.pipelines.sparse_mqa);
             destroy_pipe(&self.device, &self.pipelines.write_row);
-            destroy_pipe(&self.device, &self.pipelines.moe_route);
+            if let Some(pipe) = &self.pipelines.moe_route {
+                destroy_pipe(&self.device, pipe);
+            }
             destroy_pipe(&self.device, &self.pipelines.fill);
             destroy_pipe(&self.device, &self.pipelines.copy_slice);
             destroy_pipe(&self.device, &self.pipelines.add_buf);
@@ -992,6 +1050,19 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.moe_route_serial);
             destroy_pipe(&self.device, &self.pipelines.moe_pack);
             destroy_pipe(&self.device, &self.pipelines.add_slots);
+            destroy_pipe(&self.device, &self.pipelines.moe_pack_all);
+            destroy_pipe(&self.device, &self.pipelines.moe_prefix);
+            destroy_pipe(&self.device, &self.pipelines.moe_combine);
+            destroy_pipe(&self.device, &self.pipelines.gemm_mxfp4_g);
+            destroy_pipe(&self.device, &self.pipelines.gemm_q8_g);
+            destroy_pipe(&self.device, &self.pipelines.gemm_f32_g);
+            destroy_pipe(&self.device, &self.pipelines.gdp_conv);
+            destroy_pipe(&self.device, &self.pipelines.gdp_prep);
+            destroy_pipe(&self.device, &self.pipelines.gdp_scan);
+            destroy_pipe(&self.device, &self.pipelines.gdp_post);
+            destroy_pipe(&self.device, &self.pipelines.mqa_prefill);
+            destroy_pipe(&self.device, &self.pipelines.write_rows);
+            destroy_pipe(&self.device, &self.pipelines.ln_rows);
         }
     }
 }
@@ -1535,13 +1606,14 @@ impl ComputeBackend for VulkanBackend {
                     1,
                 )
             }
-            MatvecKind::F32 if byte_offset == 0 => {
+            MatvecKind::F32 if byte_offset.is_multiple_of(4) => {
                 let wb = self.weight_buf(weights)?;
                 let mut pc = Vec::new();
                 pc.extend_from_slice(&as_u32(n_tokens, "gemm n_tokens")?.to_le_bytes());
                 pc.extend_from_slice(&as_u32(rows, "gemm rows")?.to_le_bytes());
                 pc.extend_from_slice(&as_u32(cols, "gemm cols")?.to_le_bytes());
                 pc.extend_from_slice(&u32::from(count.is_some()).to_le_bytes());
+                pc.extend_from_slice(&as_u32(byte_offset / 4, "gemm f32 offset")?.to_le_bytes());
                 let count_buf = self.gemm_count_buf(count)?;
                 let gx = if self.pipelines.gemm_coop {
                     rows.div_ceil(16) as u32
@@ -2154,11 +2226,7 @@ impl ComputeBackend for VulkanBackend {
         pc.extend_from_slice(&(u32::from(normalize)).to_le_bytes());
         pc.extend_from_slice(&scale.to_le_bytes());
         pc.extend_from_slice(&1u32.to_le_bytes());
-        let pipe = if self.max_workgroup_invocations >= 512 {
-            &self.pipelines.moe_route
-        } else {
-            &self.pipelines.moe_route_serial
-        };
+        let pipe = self.moe_route_pipe();
         self.dispatch(
             pipe,
             &[
@@ -2200,11 +2268,7 @@ impl ComputeBackend for VulkanBackend {
         pc.extend_from_slice(&(u32::from(normalize)).to_le_bytes());
         pc.extend_from_slice(&scale.to_le_bytes());
         pc.extend_from_slice(&(n_tokens.max(1) as u32).to_le_bytes());
-        let pipe = if self.max_workgroup_invocations >= 512 {
-            &self.pipelines.moe_route
-        } else {
-            &self.pipelines.moe_route_serial
-        };
+        let pipe = self.moe_route_pipe();
         self.dispatch(
             pipe,
             &[
@@ -2460,6 +2524,7 @@ impl ComputeBackend for VulkanBackend {
         let mut pc = Vec::new();
         pc.extend_from_slice(&as_u32(n, "gather n")?.to_le_bytes());
         pc.extend_from_slice(&as_u32(dim, "gather dim")?.to_le_bytes());
+        pc.extend_from_slice(&1u32.to_le_bytes());
         let total = n.saturating_mul(dim);
         self.dispatch(
             &self.pipelines.gather_rows,
@@ -2561,10 +2626,457 @@ impl ComputeBackend for VulkanBackend {
             1,
         )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_pack_all(
+        &self,
+        ids: &dyn Buffer,
+        weights: &dyn Buffer,
+        tok: &dyn Buffer,
+        scale: &dyn Buffer,
+        expert: &dyn Buffer,
+        slot_row: &dyn Buffer,
+        n_tokens: usize,
+        n_used: usize,
+        n_expert: usize,
+    ) -> Result<()> {
+        self.ensure_moe_meta(n_expert)?;
+        let counts = self.moe_counts.lock().unwrap();
+        let offsets = self.moe_offsets.lock().unwrap();
+        let counts = counts.as_ref().unwrap();
+        let offsets = offsets.as_ref().unwrap();
+        let mut pc = Vec::new();
+        for v in [n_tokens, n_used, n_expert, 0] {
+            pc.extend_from_slice(&as_u32(v, "moe pack")?.to_le_bytes());
+        }
+        self.dispatch(
+            &self.pipelines.moe_pack_all,
+            &[
+                self.lookup(ids)?,
+                self.lookup(weights)?,
+                self.lookup(tok)?,
+                self.lookup(scale)?,
+                self.lookup(expert)?,
+                self.lookup(slot_row)?,
+                self.lookup(counts.as_ref())?,
+                self.lookup(offsets.as_ref())?,
+            ],
+            &pc,
+            n_expert.max(1) as u32,
+            1,
+            1,
+        )?;
+        let pc1 = as_u32(n_expert, "moe prefix")?.to_le_bytes();
+        self.dispatch(
+            &self.pipelines.moe_prefix,
+            &[self.lookup(counts.as_ref())?, self.lookup(offsets.as_ref())?],
+            &pc1,
+            1,
+            1,
+            1,
+        )?;
+        pc.clear();
+        for v in [n_tokens, n_used, n_expert, 1] {
+            pc.extend_from_slice(&as_u32(v, "moe pack")?.to_le_bytes());
+        }
+        self.dispatch(
+            &self.pipelines.moe_pack_all,
+            &[
+                self.lookup(ids)?,
+                self.lookup(weights)?,
+                self.lookup(tok)?,
+                self.lookup(scale)?,
+                self.lookup(expert)?,
+                self.lookup(slot_row)?,
+                self.lookup(counts.as_ref())?,
+                self.lookup(offsets.as_ref())?,
+            ],
+            &pc,
+            n_expert.max(1) as u32,
+            1,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_grouped(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        expert: &dyn Buffer,
+        stride: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let kind = if kind == MatvecKind::Bf16 {
+            MatvecKind::F32
+        } else {
+            kind
+        };
+        let pipe = match kind {
+            MatvecKind::Mxfp4 => &self.pipelines.gemm_mxfp4_g,
+            MatvecKind::Q8_0 => &self.pipelines.gemm_q8_g,
+            MatvecKind::F32 => &self.pipelines.gemm_f32_g,
+            _ => {
+                return Err(HalError::Message(
+                    "grouped expert GEMM supports F32, Q8_0, and MXFP4".into(),
+                ))
+            }
+        };
+        let stride_units = if kind == MatvecKind::F32 {
+            stride / 4
+        } else {
+            stride
+        };
+        let mut pc = Vec::new();
+        for v in [n_tokens, rows, cols, stride_units] {
+            pc.extend_from_slice(&as_u32(v, "grouped gemm")?.to_le_bytes());
+        }
+        let gy = if kind == MatvecKind::F32 {
+            n_tokens as u32
+        } else {
+            n_tokens.div_ceil(8) as u32
+        };
+        self.dispatch(
+            pipe,
+            &[
+                self.weight_buf(weights)?,
+                self.lookup(x)?,
+                self.lookup(y)?,
+                self.lookup(expert)?,
+            ],
+            &pc,
+            rows as u32,
+            gy,
+            1,
+        )
+    }
+
+    fn gather_exact(
+        &self,
+        src: &dyn Buffer,
+        idx: &dyn Buffer,
+        dst: &dyn Buffer,
+        n: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&as_u32(n, "gather n")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(dim, "gather dim")?.to_le_bytes());
+        pc.extend_from_slice(&0u32.to_le_bytes());
+        let total = n.saturating_mul(dim);
+        self.dispatch(
+            &self.pipelines.gather_rows,
+            &[
+                self.lookup(src)?,
+                self.lookup(idx)?,
+                self.lookup(dst)?,
+                self.lookup(dst)?,
+            ],
+            &pc,
+            total.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_combine(
+        &self,
+        down: &dyn Buffer,
+        slot_row: &dyn Buffer,
+        scale: &dyn Buffer,
+        routed: &dyn Buffer,
+        n_tokens: usize,
+        n_used: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        for v in [n_tokens, n_used, dim] {
+            pc.extend_from_slice(&as_u32(v, "moe combine")?.to_le_bytes());
+        }
+        self.dispatch(
+            &self.pipelines.moe_combine,
+            &[
+                self.lookup(down)?,
+                self.lookup(slot_row)?,
+                self.lookup(scale)?,
+                self.lookup(routed)?,
+            ],
+            &pc,
+            (n_tokens * dim).div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdp_prefill(
+        &self,
+        conv: &dyn Buffer,
+        ssm: &dyn Buffer,
+        q: &dyn Buffer,
+        k: &dyn Buffer,
+        v: &dyn Buffer,
+        alpha: &dyn Buffer,
+        beta: &dyn Buffer,
+        gate: &dyn Buffer,
+        conv_w: &dyn Buffer,
+        dt: &dyn Buffer,
+        a: &dyn Buffer,
+        norm: &dyn Buffer,
+        conv_tmp: &dyn Buffer,
+        gated: &dyn Buffer,
+        n_tokens: usize,
+        heads: usize,
+        dim: usize,
+        vdim: usize,
+        ranks: usize,
+        conv_k: usize,
+        decay_min: f32,
+        eps: f32,
+        rms_eps: f32,
+    ) -> Result<bool> {
+        if dim > 128 || vdim > 128 {
+            return Ok(false);
+        }
+        let qn = heads * dim;
+        let kn = ranks * heads * dim;
+        let vn = ranks * heads * vdim;
+        let channels = qn + kn + vn;
+        let mut tok0 = 0usize;
+        while tok0 < n_tokens {
+            let mut pc = Vec::new();
+            for v in [n_tokens, qn, kn, vn, conv_k, tok0] {
+                pc.extend_from_slice(&as_u32(v, "gdp conv")?.to_le_bytes());
+            }
+            self.dispatch(
+                &self.pipelines.gdp_conv,
+                &[
+                    self.lookup(conv)?,
+                    self.lookup(q)?,
+                    self.lookup(k)?,
+                    self.lookup(v)?,
+                    self.lookup(conv_w)?,
+                    self.lookup(conv_tmp)?,
+                ],
+                &pc,
+                channels.div_ceil(64) as u32,
+                1,
+                1,
+            )?;
+            tok0 += 32;
+            if tok0 < n_tokens {
+                self.sync()?;
+            }
+        }
+        let mut pc = Vec::new();
+        for val in [n_tokens, heads, dim, vdim, ranks] {
+            pc.extend_from_slice(&as_u32(val, "gdp prep")?.to_le_bytes());
+        }
+        pc.extend_from_slice(&eps.to_le_bytes());
+        let gx = heads + ranks * heads + ranks * heads;
+        self.dispatch(
+            &self.pipelines.gdp_prep,
+            &[
+                self.lookup(conv_tmp)?,
+                self.lookup(q)?,
+                self.lookup(k)?,
+                self.lookup(v)?,
+            ],
+            &pc,
+            gx as u32,
+            n_tokens as u32,
+            1,
+        )?;
+        self.softplus_decay(alpha, dt, a, n_tokens * heads, decay_min)?;
+        let mut tok0 = 0usize;
+        while tok0 < n_tokens {
+            let mut pc = Vec::new();
+            for val in [n_tokens, heads, dim, vdim, ranks, tok0] {
+                pc.extend_from_slice(&as_u32(val, "gdp scan")?.to_le_bytes());
+            }
+            self.dispatch(
+                &self.pipelines.gdp_scan,
+                &[
+                    self.lookup(ssm)?,
+                    self.lookup(q)?,
+                    self.lookup(k)?,
+                    self.lookup(v)?,
+                    self.lookup(alpha)?,
+                    self.lookup(beta)?,
+                    self.lookup(conv_tmp)?,
+                ],
+                &pc,
+                heads as u32,
+                1,
+                1,
+            )?;
+            tok0 += 32;
+            if tok0 < n_tokens {
+                self.sync()?;
+            }
+        }
+        pc.clear();
+        for val in [n_tokens, heads, dim, vdim] {
+            pc.extend_from_slice(&as_u32(val, "gdp post")?.to_le_bytes());
+        }
+        pc.extend_from_slice(&rms_eps.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.gdp_post,
+            &[
+                self.lookup(conv_tmp)?,
+                self.lookup(gate)?,
+                self.lookup(norm)?,
+                self.lookup(gated)?,
+            ],
+            &pc,
+            heads as u32,
+            n_tokens as u32,
+            1,
+        )?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mqa_prefill(
+        &self,
+        q: &dyn Buffer,
+        k_cache: &dyn Buffer,
+        v_cache: &dyn Buffer,
+        iq: &dyn Buffer,
+        ik: &dyn Buffer,
+        iw: &dyn Buffer,
+        out: &dyn Buffer,
+        n_tokens: usize,
+        start: usize,
+        heads: usize,
+        dim: usize,
+        idx_heads: usize,
+        idx_dim: usize,
+        top_k: usize,
+        scale: f32,
+    ) -> Result<bool> {
+        if top_k > 256 || dim > 256 {
+            return Ok(false);
+        }
+        let mut tok0 = 0usize;
+        while tok0 < n_tokens {
+            let chunk = (n_tokens - tok0).min(32);
+            let mut pc = Vec::new();
+            for v in [n_tokens, start, heads, dim, idx_heads, idx_dim, top_k] {
+                pc.extend_from_slice(&as_u32(v, "mqa prefill")?.to_le_bytes());
+            }
+            pc.extend_from_slice(&scale.to_le_bytes());
+            pc.extend_from_slice(&as_u32(tok0, "mqa tok0")?.to_le_bytes());
+            self.dispatch(
+                &self.pipelines.mqa_prefill,
+                &[
+                    self.lookup(q)?,
+                    self.lookup(k_cache)?,
+                    self.lookup(v_cache)?,
+                    self.lookup(iq)?,
+                    self.lookup(ik)?,
+                    self.lookup(iw)?,
+                    self.lookup(out)?,
+                ],
+                &pc,
+                heads as u32,
+                chunk as u32,
+                1,
+            )?;
+            tok0 += chunk;
+            if tok0 < n_tokens {
+                self.sync()?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn write_rows(
+        &self,
+        src: &dyn Buffer,
+        cache: &dyn Buffer,
+        n_tokens: usize,
+        start: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        for v in [n_tokens, start, dim] {
+            pc.extend_from_slice(&as_u32(v, "write rows")?.to_le_bytes());
+        }
+        self.dispatch(
+            &self.pipelines.write_rows,
+            &[self.lookup(src)?, self.lookup(cache)?],
+            &pc,
+            (n_tokens * dim).div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layernorm_rows(
+        &self,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        bias: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&as_u32(rows, "ln rows")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(n, "ln n")?.to_le_bytes());
+        pc.extend_from_slice(&eps.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.ln_rows,
+            &[
+                self.lookup(x)?,
+                self.lookup(weight)?,
+                self.lookup(bias)?,
+                self.lookup(y)?,
+            ],
+            &pc,
+            rows as u32,
+            1,
+            1,
+        )
+    }
 }
 
 impl VulkanBackend {
     #[allow(clippy::too_many_arguments)]
+    fn ensure_moe_meta(&self, n_expert: usize) -> Result<()> {
+        let n = n_expert.max(1);
+        let mut counts = self
+            .moe_counts
+            .lock()
+            .map_err(|_| HalError::Message("moe counts mutex poisoned".into()))?;
+        let mut offsets = self
+            .moe_offsets
+            .lock()
+            .map_err(|_| HalError::Message("moe offsets mutex poisoned".into()))?;
+        if counts.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < n {
+            *counts = Some(self.alloc_f32(n)?);
+            *offsets = Some(self.alloc_f32(n)?);
+        }
+        Ok(())
+    }
+
+    fn moe_route_pipe(&self) -> &Pipe {
+        if self.max_workgroup_invocations >= 512 && self.max_workgroup_x >= 512 {
+            if let Some(pipe) = &self.pipelines.moe_route {
+                return pipe;
+            }
+        }
+        &self.pipelines.moe_route_serial
+    }
+
     fn gemm_count_buf(&self, count: Option<&dyn Buffer>) -> Result<vk::Buffer> {
         if let Some(count) = count {
             return self.lookup(count);
