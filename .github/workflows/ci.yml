@@ -44,6 +44,7 @@ jobs:
           python3 scripts/write_tiny_fixture.py /tmp/tiny-moe.gguf moe
           ./target/debug/redpyre verify --model /tmp/tiny-dense.gguf --prompt "ab" --backend vk
           ./target/debug/redpyre verify --model /tmp/tiny-moe.gguf --prompt "moe" --backend vk
+          cargo test -p redpyre-core --test nemochonk --locked
       - name: credits present
         run: |
           test -f CREDITS.md

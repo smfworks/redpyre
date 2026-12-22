@@ -17,6 +17,8 @@ pub enum TokenizerKind {
     SentencePiece,
     /// Fixture / explicit vocab with character pieces and no merges.
     Vocab,
+    /// Mistral Tekken byte-level BPE (`tokenizer.ggml.pre = tekken` / `tekken-num3`).
+    Tekken { num3: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +118,12 @@ impl Tokenizer {
             tok.rebuild_specials_from_vocab();
         }
         let model = g.metadata_str("tokenizer.ggml.model").unwrap_or("");
-        tok.kind = if model == "gpt2" || (!tok.merges.is_empty() && model != "llama") {
+        let pre = g.metadata_str("tokenizer.ggml.pre").unwrap_or("");
+        tok.kind = if pre == "tekken-num3" || pre == "tekken" || pre == "pixtral" {
+            TokenizerKind::Tekken {
+                num3: pre == "tekken-num3",
+            }
+        } else if model == "gpt2" || (!tok.merges.is_empty() && model != "llama") {
             TokenizerKind::ByteBpe
         } else if model == "llama" || !tok.scores.is_empty() {
             TokenizerKind::SentencePiece
@@ -262,6 +269,9 @@ impl Tokenizer {
                         TokenizerKind::ByteBpe => out.extend(self.encode_byte_bpe(span)?),
                         TokenizerKind::SentencePiece => out.extend(self.encode_spm(span)?),
                         TokenizerKind::Vocab => out.extend(self.encode_vocab(span)?),
+                        TokenizerKind::Tekken { num3 } => {
+                            out.extend(self.encode_tekken(span, num3)?)
+                        }
                     }
                 }
             }
@@ -280,6 +290,24 @@ impl Tokenizer {
                 error_map(format!("character {ch:?} is not in the tokenizer vocab"))
             })?;
             out.push(id);
+        }
+        Ok(out)
+    }
+
+    fn encode_tekken(&self, text: &str, num3: bool) -> redpyre_hal::Result<Vec<u32>> {
+        let mut out = Vec::new();
+        for piece in tekken_pretokenize(text, num3) {
+            let encoded: String = piece
+                .as_bytes()
+                .iter()
+                .map(|&b| self.byte_encoder[b as usize])
+                .collect();
+            // llama.cpp ignore_merges: emit a vocab hit for the whole pretoken.
+            if let Some(&id) = self.vocab.get(&encoded) {
+                out.push(id);
+                continue;
+            }
+            out.extend(self.encode_byte_bpe(&piece)?);
         }
         Ok(out)
     }
@@ -381,7 +409,9 @@ impl Tokenizer {
 
     pub fn decode_with_specials(&self, ids: &[u32], keep_specials: bool) -> String {
         match self.kind {
-            TokenizerKind::ByteBpe => self.decode_byte_bpe(ids, keep_specials),
+            TokenizerKind::ByteBpe | TokenizerKind::Tekken { .. } => {
+                self.decode_byte_bpe(ids, keep_specials)
+            }
             TokenizerKind::SentencePiece => self.decode_spm(ids, keep_specials),
             TokenizerKind::Vocab => self.decode_vocab(ids, keep_specials),
         }
@@ -618,6 +648,160 @@ fn split_merge(m: &str) -> Option<(String, String)> {
 fn parse_byte_token(tok: &str) -> Option<u8> {
     let inner = tok.strip_prefix("<0x")?.strip_suffix('>')?;
     u8::from_str_radix(inner, 16).ok()
+}
+
+/// Tekken / tekken-num3 pretokenizer matching llama.cpp `llama-vocab.cpp`.
+fn tekken_pretokenize(text: &str, num3: bool) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if let Some(n) = match_tekken_words(&chars, i) {
+            out.push(chars[i..i + n].iter().collect());
+            i += n;
+            continue;
+        }
+        if chars[i].is_numeric() {
+            let n = match_tekken_number(&chars, i, num3);
+            out.push(chars[i..i + n].iter().collect());
+            i += n;
+            continue;
+        }
+        if let Some(n) = match_tekken_punct(&chars, i) {
+            out.push(chars[i..i + n].iter().collect());
+            i += n;
+            continue;
+        }
+        if chars[i].is_whitespace() {
+            let n = match_tekken_spaces(&chars, i);
+            out.push(chars[i..i + n].iter().collect());
+            i += n;
+            continue;
+        }
+        out.push(chars[i].to_string());
+        i += 1;
+    }
+    out
+}
+
+fn is_upper_class(c: char) -> bool {
+    c.is_uppercase() || (!c.is_lowercase() && c.is_alphabetic()) || is_mark(c)
+}
+
+fn is_lower_class(c: char) -> bool {
+    c.is_lowercase() || (!c.is_uppercase() && c.is_alphabetic() && !c.is_numeric()) || is_mark(c)
+}
+
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
+}
+
+fn is_letter_or_number(c: char) -> bool {
+    c.is_alphabetic() || c.is_numeric() || is_mark(c)
+}
+
+fn match_tekken_words(chars: &[char], i: usize) -> Option<usize> {
+    let start = i;
+    let mut j = i;
+    if j < chars.len()
+        && chars[j] != '\r'
+        && chars[j] != '\n'
+        && !is_letter_or_number(chars[j])
+    {
+        j += 1;
+    }
+    let after_prefix = j;
+    while j < chars.len() && is_upper_class(chars[j]) {
+        j += 1;
+    }
+    let mut l = 0usize;
+    while j < chars.len() && is_lower_class(chars[j]) {
+        j += 1;
+        l += 1;
+    }
+    if l > 0 {
+        return Some(j - start);
+    }
+    // second alternative: prefix + upper+ + lower*
+    j = after_prefix;
+    let mut u = 0usize;
+    while j < chars.len() && is_upper_class(chars[j]) {
+        j += 1;
+        u += 1;
+    }
+    while j < chars.len() && is_lower_class(chars[j]) {
+        j += 1;
+    }
+    if u > 0 {
+        Some(j - start)
+    } else {
+        None
+    }
+}
+
+fn match_tekken_number(chars: &[char], i: usize, num3: bool) -> usize {
+    let mut n = 0usize;
+    while i + n < chars.len() && chars[i + n].is_numeric() {
+        n += 1;
+    }
+    if !num3 {
+        return 1;
+    }
+    // right-aligned groups of 3: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+    let rem = n % 3;
+    if rem == 0 {
+        3.min(n)
+    } else {
+        rem
+    }
+}
+
+fn match_tekken_punct(chars: &[char], i: usize) -> Option<usize> {
+    let mut j = i;
+    if j < chars.len() && chars[j] == ' ' {
+        j += 1;
+    }
+    let start_body = j;
+    while j < chars.len()
+        && !chars[j].is_whitespace()
+        && !is_letter_or_number(chars[j])
+    {
+        j += 1;
+    }
+    if j == start_body {
+        return None;
+    }
+    while j < chars.len() && (chars[j] == '\r' || chars[j] == '\n' || chars[j] == '/') {
+        j += 1;
+    }
+    Some(j - i)
+}
+
+fn match_tekken_spaces(chars: &[char], i: usize) -> usize {
+    // \s*[\r\n]+ | \s+(?!\S) | \s+
+    let mut j = i;
+    while j < chars.len() && chars[j].is_whitespace() && chars[j] != '\r' && chars[j] != '\n' {
+        j += 1;
+    }
+    if j < chars.len() && (chars[j] == '\r' || chars[j] == '\n') {
+        while j < chars.len() && (chars[j] == '\r' || chars[j] == '\n') {
+            j += 1;
+        }
+        return j - i;
+    }
+    let mut k = i;
+    while k < chars.len() && chars[k].is_whitespace() {
+        k += 1;
+    }
+    if k < chars.len() && k > i + 1 {
+        // \s+(?!\S) keeps the last space with the following token
+        return k - i - 1;
+    }
+    (k - i).max(1)
+}
+
+pub fn gpt2_bytes_for_fixture() -> ([char; 256], HashMap<char, u8>) {
+    gpt2_bytes()
 }
 
 fn gpt2_bytes() -> ([char; 256], HashMap<char, u8>) {

@@ -41,10 +41,10 @@ pub struct BackendInfo {
     pub notes: Vec<String>,
 }
 
-/// Phase 1 attention kernel stores scores in workgroup shared memory.
-/// 2048 f32 scores = 8 KiB, plus a 32-wide reduction buffer, stays under the
-/// Vulkan guaranteed 16 KiB `maxComputeSharedMemorySize`.
-pub const MAX_ATTN_CTX: usize = 2048;
+/// Soft upper bound used only as a default when a backend does not advertise a
+/// tighter device limit. Attention itself is no longer capped at 2048 tokens;
+/// kernels use online softmax / tiled scans so context can grow with memory.
+pub const MAX_ATTN_CTX: usize = 1_048_576;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RopeKind {
@@ -97,6 +97,7 @@ pub enum MatvecKind {
     Q4K,
     Q5K,
     Q6K,
+    Mxfp4,
 }
 
 impl From<GgmlType> for MatvecKind {
@@ -109,6 +110,7 @@ impl From<GgmlType> for MatvecKind {
             GgmlType::Q4K => Self::Q4K,
             GgmlType::Q5K => Self::Q5K,
             GgmlType::Q6K => Self::Q6K,
+            GgmlType::Mxfp4 => Self::Mxfp4,
             GgmlType::Q4_0
             | GgmlType::Q4_1
             | GgmlType::Q5_0

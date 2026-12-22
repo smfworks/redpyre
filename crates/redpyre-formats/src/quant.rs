@@ -7,6 +7,11 @@ use crate::error::{FormatError, Result};
 
 pub const Q8_0_BLOCK_SIZE: usize = 32;
 pub const Q8_0_BLOCK_BYTES: usize = 34;
+pub const MXFP4_BLOCK_SIZE: usize = 32;
+pub const MXFP4_BLOCK_BYTES: usize = 17;
+
+/// ggml `kvalues_fp4` / MXFP4 codebook (E2M1 values doubled).
+pub const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 pub const Q4K_BLOCK_SIZE: usize = 256;
 pub const Q4K_BLOCK_BYTES: usize = 144;
 pub const Q5K_BLOCK_SIZE: usize = 256;
@@ -250,6 +255,7 @@ pub fn dequantize_tensor(dtype: GgmlType, data: &[u8], n_elements: usize) -> Res
         GgmlType::Q4K => dequant_q4_k(data, n_elements),
         GgmlType::Q5K => dequant_q5_k(data, n_elements),
         GgmlType::Q6K => dequant_q6_k(data, n_elements),
+        GgmlType::Mxfp4 => dequant_mxfp4(data, n_elements),
         other => Err(FormatError::UnsupportedDtype(other.name().into())),
     }
 }
@@ -502,4 +508,91 @@ fn pack_q4_k_scales(sc: &[u8; 8], mn: &[u8; 8], scales: &mut [u8; K_SCALE_SIZE])
 pub fn q8_0_value(block: &[u8], i: usize) -> f32 {
     let d = f16_at(block, 0);
     d * f32::from(block[2 + i] as i8)
+}
+
+/// ggml `GGML_E8M0_TO_FP32_HALF`: 0.5 * 2^(e-127), with denorms for e < 2.
+pub fn e8m0_to_fp32_half(x: u8) -> f32 {
+    let bits = if x < 2 {
+        0x0020_0000u32 << x
+    } else {
+        u32::from(x - 1) << 23
+    };
+    f32::from_bits(bits)
+}
+
+/// Dequantize an MXFP4 tensor (32-element blocks: E8M0 scale + 16 packed nibbles).
+pub fn dequant_mxfp4(data: &[u8], n_elements: usize) -> Result<Vec<f32>> {
+    if !n_elements.is_multiple_of(MXFP4_BLOCK_SIZE) {
+        return Err(FormatError::Gguf(format!(
+            "MXFP4 length {n_elements} is not a multiple of {MXFP4_BLOCK_SIZE}"
+        )));
+    }
+    let n_blocks = n_elements / MXFP4_BLOCK_SIZE;
+    if data.len() < n_blocks * MXFP4_BLOCK_BYTES {
+        return Err(FormatError::Gguf("MXFP4 buffer truncated".into()));
+    }
+    let mut out = vec![0.0f32; n_elements];
+    for b in 0..n_blocks {
+        let base = b * MXFP4_BLOCK_BYTES;
+        let d = e8m0_to_fp32_half(data[base]);
+        for j in 0..MXFP4_BLOCK_SIZE / 2 {
+            let packed = data[base + 1 + j];
+            let x0 = KVALUES_MXFP4[(packed & 0x0F) as usize];
+            let x1 = KVALUES_MXFP4[(packed >> 4) as usize];
+            out[b * MXFP4_BLOCK_SIZE + j] = f32::from(x0) * d;
+            out[b * MXFP4_BLOCK_SIZE + j + MXFP4_BLOCK_SIZE / 2] = f32::from(x1) * d;
+        }
+    }
+    Ok(out)
+}
+
+/// Pack f32 values into MXFP4 blocks for synthetic fixtures.
+pub fn quantize_mxfp4(values: &[f32]) -> Result<Vec<u8>> {
+    if !values.len().is_multiple_of(MXFP4_BLOCK_SIZE) {
+        return Err(FormatError::Gguf(
+            "MXFP4 quantize length must be a multiple of 32".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(values.len() / MXFP4_BLOCK_SIZE * MXFP4_BLOCK_BYTES);
+    for chunk in values.as_chunks::<MXFP4_BLOCK_SIZE>().0 {
+        let amax = chunk.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        // Shared exponent so that 12 * (0.5 * 2^(e-127)) covers amax. kvalues are 2*E2M1.
+        let e = if amax == 0.0 {
+            0u8
+        } else {
+            let scale = amax / 12.0;
+            let bits = scale.to_bits();
+            let exp = ((bits >> 23) & 0xFF) as i32;
+            // e8m0_to_fp32_half ~= 2^(e-128) for e>=2, so e ~= exp+128? 
+            // half scale is 2^(e-128) for e>=2. We want 12 * half ~= amax => half ~= amax/12.
+            let target = scale.max(f32::MIN_POSITIVE);
+            let tbits = target.to_bits();
+            let texp = ((tbits >> 23) & 0xFF) as i32; // target ~= 2^(texp-127)
+            let _ = exp;
+            (texp + 1).clamp(0, 254) as u8
+        };
+        let d = e8m0_to_fp32_half(e).max(f32::MIN_POSITIVE);
+        let mut qs = [0u8; 16];
+        for j in 0..16 {
+            let q0 = best_mxfp4(chunk[j], d);
+            let q1 = best_mxfp4(chunk[j + 16], d);
+            qs[j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+        }
+        out.push(e);
+        out.extend_from_slice(&qs);
+    }
+    Ok(out)
+}
+
+fn best_mxfp4(x: f32, d: f32) -> u8 {
+    let mut best = 0u8;
+    let mut best_err = (f32::from(KVALUES_MXFP4[0]) * d - x).abs();
+    for (i, kv) in KVALUES_MXFP4.iter().enumerate().skip(1) {
+        let err = (f32::from(*kv) * d - x).abs();
+        if err < best_err {
+            best = i as u8;
+            best_err = err;
+        }
+    }
+    best
 }

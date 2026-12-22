@@ -93,6 +93,7 @@ fn kind_to_dtype(kind: MatvecKind) -> GgmlType {
         MatvecKind::Q4K => GgmlType::Q4K,
         MatvecKind::Q5K => GgmlType::Q5K,
         MatvecKind::Q6K => GgmlType::Q6K,
+        MatvecKind::Mxfp4 => GgmlType::Mxfp4,
     }
 }
 
@@ -236,7 +237,7 @@ impl ComputeBackend for CpuBackend {
     ) -> Result<()> {
         if p.pos0 + p.n_tokens > MAX_ATTN_CTX {
             return Err(HalError::Shape(format!(
-                "attention context {} exceeds Phase 1 limit {MAX_ATTN_CTX}",
+                "attention context {} exceeds limit {MAX_ATTN_CTX}",
                 p.pos0 + p.n_tokens
             )));
         }

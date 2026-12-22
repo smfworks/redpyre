@@ -24,6 +24,13 @@ const SHADER_MV_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q8_
 const SHADER_MV_Q4K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q4_k.spv"));
 const SHADER_MV_Q5K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q5_k.spv"));
 const SHADER_MV_Q6K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q6_k.spv"));
+const SHADER_MV_MXFP4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_mxfp4.spv"));
+
+struct RecordState {
+    cmd: vk::CommandBuffer,
+    recording: bool,
+    pending_sets: Vec<vk::DescriptorSet>,
+}
 
 struct AllocState {
     _entry: Entry,
@@ -33,10 +40,49 @@ struct AllocState {
     descriptor_pool: vk::DescriptorPool,
     live: AtomicUsize,
     cookies: Mutex<HashMap<usize, vk::Buffer>>,
+    queue: vk::Queue,
+    record: Mutex<RecordState>,
+}
+
+impl AllocState {
+    fn flush(&self) -> Result<()> {
+        let mut rec = self
+            .record
+            .lock()
+            .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
+        if !rec.recording {
+            return Ok(());
+        }
+        unsafe {
+            self.device
+                .end_command_buffer(rec.cmd)
+                .map_err(|e| HalError::Message(format!("end cmd: {e}")))?;
+            let cmds = [rec.cmd];
+            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+            let fence = self
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|e| HalError::Message(format!("fence: {e}")))?;
+            self.device
+                .queue_submit(self.queue, std::slice::from_ref(&submit), fence)
+                .map_err(|e| HalError::Message(format!("submit: {e}")))?;
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(|e| HalError::Message(format!("wait fence: {e}")))?;
+            self.device.destroy_fence(fence, None);
+            self.device
+                .reset_descriptor_pool(self.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
+                .map_err(|e| HalError::Message(format!("reset descriptors: {e}")))?;
+            rec.pending_sets.clear();
+            rec.recording = false;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for AllocState {
     fn drop(&mut self) {
+        let _ = self.flush();
         unsafe {
             let _ = self.device.device_wait_idle();
             self.device
@@ -62,6 +108,7 @@ unsafe impl Sync for VkBuf {}
 
 impl Drop for VkBuf {
     fn drop(&mut self) {
+        let _ = self.state.flush();
         unsafe {
             if let Ok(mut cookies) = self.state.cookies.lock() {
                 cookies.remove(&(self.ptr as usize));
@@ -80,6 +127,7 @@ impl Buffer for VkBuf {
     }
 
     fn as_f32_slice(&self) -> Result<Vec<f32>> {
+        self.state.flush()?;
         let mut out = vec![0.0f32; self.n_f32];
         unsafe {
             std::ptr::copy_nonoverlapping(self.ptr as *const f32, out.as_mut_ptr(), self.n_f32);
@@ -88,6 +136,7 @@ impl Buffer for VkBuf {
     }
 
     fn write_f32(&self, data: &[f32]) -> Result<()> {
+        self.state.flush()?;
         if data.len() != self.n_f32 {
             return Err(HalError::Shape(format!(
                 "vk write_f32 {} != {}",
@@ -118,6 +167,7 @@ struct Pipelines {
     mv_q4k: Pipe,
     mv_q5k: Pipe,
     mv_q6k: Pipe,
+    mv_mxfp4: Pipe,
 }
 
 struct Pipe {
@@ -138,7 +188,9 @@ unsafe impl Sync for WeightGpu {}
 
 pub struct VulkanBackend {
     device: Device,
+    #[allow(dead_code)]
     queue: vk::Queue,
+    #[allow(dead_code)]
     command_pool: vk::CommandPool,
     descriptor_pool: vk::DescriptorPool,
     mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -148,6 +200,7 @@ pub struct VulkanBackend {
     weights: Mutex<HashMap<u64, WeightGpu>>,
     next_weight: AtomicU64,
     alloc: Arc<AllocState>,
+    #[allow(dead_code)]
     queue_lock: Mutex<()>,
     max_shared_memory: u32,
 }
@@ -281,24 +334,29 @@ impl VulkanBackend {
 
         let pool_sizes = [vk::DescriptorPoolSize {
             ty: vk::DescriptorType::STORAGE_BUFFER,
-            descriptor_count: 4096,
+            descriptor_count: 32768,
         }];
         let dp_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1024)
-            .pool_sizes(&pool_sizes)
-            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET);
+            .max_sets(4096)
+            .pool_sizes(&pool_sizes);
         let descriptor_pool = device
             .create_descriptor_pool(&dp_info, None)
             .map_err(|e| HalError::Message(format!("descriptor pool: {e}")))?;
 
         let max_shared_memory = props.limits.max_compute_shared_memory_size;
-        // attention_gqa.comp: 2048 scores + 32 partials + 1 scalar = 8324 bytes.
-        const ATTN_SHARED_BYTES: u32 = (2048 + 32 + 1) * 4;
-        if max_shared_memory < ATTN_SHARED_BYTES {
+        if max_shared_memory < 1024 {
             return Err(HalError::Message(format!(
-                "device maxComputeSharedMemorySize {max_shared_memory} < {ATTN_SHARED_BYTES} required by attention_gqa"
+                "device maxComputeSharedMemorySize {max_shared_memory} is below the Vulkan minimum"
             )));
         }
+
+        let cmd_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let rec_cmd = device
+            .allocate_command_buffers(&cmd_info)
+            .map_err(|e| HalError::Message(format!("alloc record cmd: {e}")))?[0];
 
         let pipelines = Pipelines {
             rmsnorm: create_pipe(&device, SHADER_RMSNORM, 3, 12)?,
@@ -312,6 +370,7 @@ impl VulkanBackend {
             mv_q4k: create_pipe(&device, SHADER_MV_Q4K, 3, 8)?,
             mv_q5k: create_pipe(&device, SHADER_MV_Q5K, 3, 8)?,
             mv_q6k: create_pipe(&device, SHADER_MV_Q6K, 3, 8)?,
+            mv_mxfp4: create_pipe(&device, SHADER_MV_MXFP4, 3, 8)?,
         };
 
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
@@ -348,6 +407,12 @@ impl VulkanBackend {
             descriptor_pool,
             live: AtomicUsize::new(0),
             cookies: Mutex::new(HashMap::new()),
+            queue,
+            record: Mutex::new(RecordState {
+                cmd: rec_cmd,
+                recording: false,
+                pending_sets: Vec::new(),
+            }),
         });
 
         Ok(Self {
@@ -486,6 +551,31 @@ impl VulkanBackend {
         gz: u32,
     ) -> Result<()> {
         unsafe {
+            let mut rec = self
+                .alloc
+                .record
+                .lock()
+                .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
+            if rec.pending_sets.len() >= 4000 {
+                drop(rec);
+                self.alloc.flush()?;
+                rec = self
+                    .alloc
+                    .record
+                    .lock()
+                    .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
+            }
+            if !rec.recording {
+                self.device
+                    .reset_command_buffer(rec.cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| HalError::Message(format!("reset cmd: {e}")))?;
+                let begin = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                self.device
+                    .begin_command_buffer(rec.cmd, &begin)
+                    .map_err(|e| HalError::Message(format!("begin cmd: {e}")))?;
+                rec.recording = true;
+            }
             let layouts = [pipe.set_layout];
             let ds_info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(self.descriptor_pool)
@@ -495,6 +585,7 @@ impl VulkanBackend {
                 .allocate_descriptor_sets(&ds_info)
                 .map_err(|e| HalError::Message(format!("alloc descriptor: {e}")))?;
             let set = sets[0];
+            rec.pending_sets.push(set);
             let infos: Vec<vk::DescriptorBufferInfo> = buffers
                 .iter()
                 .map(|b| vk::DescriptorBufferInfo {
@@ -519,21 +610,7 @@ impl VulkanBackend {
                 })
                 .collect();
             self.device.update_descriptor_sets(&writes, &[]);
-
-            let cmd_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.command_pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            let cmds = self
-                .device
-                .allocate_command_buffers(&cmd_info)
-                .map_err(|e| HalError::Message(format!("alloc cmd: {e}")))?;
-            let cmd = cmds[0];
-            let begin = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            self.device
-                .begin_command_buffer(cmd, &begin)
-                .map_err(|e| HalError::Message(format!("begin cmd: {e}")))?;
+            let cmd = rec.cmd;
             self.device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
             self.device.cmd_bind_descriptor_sets(
@@ -555,30 +632,18 @@ impl VulkanBackend {
             }
             self.device
                 .cmd_dispatch(cmd, gx.max(1), gy.max(1), gz.max(1));
-            self.device
-                .end_command_buffer(cmd)
-                .map_err(|e| HalError::Message(format!("end cmd: {e}")))?;
-
-            let _queue_guard = self
-                .queue_lock
-                .lock()
-                .map_err(|_| HalError::Message("queue mutex poisoned".into()))?;
-            let submit = vk::SubmitInfo::default().command_buffers(&cmds);
-            let fence = self
-                .device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|e| HalError::Message(format!("fence: {e}")))?;
-            self.device
-                .queue_submit(self.queue, std::slice::from_ref(&submit), fence)
-                .map_err(|e| HalError::Message(format!("submit: {e}")))?;
-            self.device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(|e| HalError::Message(format!("wait fence: {e}")))?;
-            self.device.destroy_fence(fence, None);
-            self.device.free_command_buffers(self.command_pool, &cmds);
-            let _ = self
-                .device
-                .free_descriptor_sets(self.descriptor_pool, &sets);
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
             Ok(())
         }
     }
@@ -620,6 +685,7 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.mv_q4k);
             destroy_pipe(&self.device, &self.pipelines.mv_q5k);
             destroy_pipe(&self.device, &self.pipelines.mv_q6k);
+            destroy_pipe(&self.device, &self.pipelines.mv_mxfp4);
         }
     }
 }
@@ -757,6 +823,7 @@ fn kind_dtype(kind: MatvecKind) -> GgmlType {
         MatvecKind::Q4K => GgmlType::Q4K,
         MatvecKind::Q5K => GgmlType::Q5K,
         MatvecKind::Q6K => GgmlType::Q6K,
+        MatvecKind::Mxfp4 => GgmlType::Mxfp4,
     }
 }
 
@@ -794,6 +861,7 @@ impl ComputeBackend for VulkanBackend {
     }
 
     fn release_weight(&self, handle: WeightHandle) -> Result<()> {
+        self.alloc.flush()?;
         let mut weights = self
             .weights
             .lock()
@@ -907,8 +975,14 @@ impl ComputeBackend for VulkanBackend {
     ) -> Result<()> {
         if p.pos0 + p.n_tokens > MAX_ATTN_CTX {
             return Err(HalError::Shape(format!(
-                "attention context {} exceeds Phase 1 limit {MAX_ATTN_CTX}",
+                "attention context {} exceeds limit {MAX_ATTN_CTX}",
                 p.pos0 + p.n_tokens
+            )));
+        }
+        if p.head_dim > 512 {
+            return Err(HalError::Shape(format!(
+                "attention head_dim {} exceeds kernel limit 512",
+                p.head_dim
             )));
         }
         let _ = self.max_shared_memory;
@@ -954,6 +1028,7 @@ impl ComputeBackend for VulkanBackend {
             MatvecKind::Q4K => &self.pipelines.mv_q4k,
             MatvecKind::Q5K => &self.pipelines.mv_q5k,
             MatvecKind::Q6K => &self.pipelines.mv_q6k,
+            MatvecKind::Mxfp4 => &self.pipelines.mv_mxfp4,
             MatvecKind::Bf16 => {
                 return Err(HalError::Message(
                     "BF16 matvec must be uploaded as F32 at model bind".into(),
@@ -1077,6 +1152,7 @@ impl ComputeBackend for VulkanBackend {
     }
 
     fn sync(&self) -> Result<()> {
+        self.alloc.flush()?;
         unsafe {
             self.device
                 .device_wait_idle()

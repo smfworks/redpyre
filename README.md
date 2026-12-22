@@ -63,11 +63,26 @@ cargo clippy --workspace --all-targets
 ./target/release/redpyre verify --model model.gguf --backend vk
 ```
 
-Supported weights: GGUF `F32` / `F16` / `BF16` / `Q8_0` / `Q4_K` / `Q5_K` / `Q6_K`, Safetensors `F32` / `F16` / `BF16` (including sharded `model.safetensors.index.json` directories). Qwen3 / Qwen3-MoE per-head Q/K RMSNorm is applied before RoPE.
+Supported weights: GGUF `F32` / `F16` / `BF16` / `Q8_0` / `Q4_K` / `Q5_K` / `Q6_K` / `MXFP4`, Safetensors `F32` / `F16` / `BF16` (including sharded `model.safetensors.index.json` directories). Qwen3 / Qwen3-MoE per-head Q/K RMSNorm is applied before RoPE.
 
-Phase 1 attention is limited to 2048 tokens so the GQA shader stays within the
-Vulkan guaranteed 16 KiB of workgroup shared memory. Contexts past that limit
-return an error.
+NemoChonk Nano (`general.architecture = nemochonk`) loads from the ggml-org MXFP4 GGUF, including Tekken `tekken-num3` tokenization (BOS 1, EOS 2).
+
+```bash
+# Real checkpoint on Strix Halo
+./target/release/redpyre run \
+  --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --prompt "Hello" --max-tokens 64 --backend vk --chat --reasoning-effort high
+
+./target/release/redpyre bench \
+  --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --pp 128 --tg 32 --backend vk
+
+./target/release/redpyre verify \
+  --model /home/mikesai7/llm/models/NemoChonk-Nano-95B-A7B-Preview-GGUF/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --prompt "Hello" --backend vk
+```
+
+Vulkan decode records successive dispatches into one command buffer and submits when the host reads a buffer or a recorded buffer is dropped. Attention uses online softmax and is not capped at 2048 tokens.
 
 Mapped GGUF/Safetensors files must not be truncated or rewritten while loaded.
 

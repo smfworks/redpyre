@@ -8,6 +8,7 @@ use crate::error_map::error_map;
 pub enum ArchKind {
     Dense,
     Moe,
+    NemoChonk,
 }
 
 #[derive(Debug, Clone)]
@@ -33,7 +34,11 @@ pub struct ModelConfig {
 
 pub fn arch_uses_qk_norm(architecture: &str) -> bool {
     let a = architecture.to_ascii_lowercase();
-    a == "qwen3" || a == "qwen3moe" || a == "qwen3_moe" || a.starts_with("qwen3")
+    a == "qwen3" || a == "qwen3moe" || a == "qwen3_moe"
+}
+
+pub fn is_nemochonk(architecture: &str) -> bool {
+    architecture.eq_ignore_ascii_case("nemochonk")
 }
 
 pub fn rope_kind_for_arch(architecture: &str) -> RopeKind {

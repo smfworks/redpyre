@@ -28,6 +28,7 @@ impl Weight {
             MatvecKind::Q4K => GgmlType::Q4K,
             MatvecKind::Q5K => GgmlType::Q5K,
             MatvecKind::Q6K => GgmlType::Q6K,
+            MatvecKind::Mxfp4 => GgmlType::Mxfp4,
         };
         Ok(redpyre_formats::dequantize_tensor(
             dtype,
@@ -76,6 +77,7 @@ pub struct LoadedModel {
     pub lm_head: Weight,
     pub layers: Vec<LayerWeights>,
     pub path: PathBuf,
+    pub nemochonk: Option<crate::nemochonk::NemoChonkWeights>,
 }
 
 impl LoadedModel {
@@ -133,6 +135,9 @@ impl LoadedModel {
 
     pub fn load_gguf(path: &Path) -> Result<Self> {
         let g = GgufFile::open(path)?;
+        if crate::config::is_nemochonk(g.architecture()) {
+            return Self::load_nemochonk_gguf(path);
+        }
         let mut config = ModelConfig::from_gguf(&g)?;
         let tokenizer = Tokenizer::from_gguf(&g)?;
         if config.n_vocab == 0 {
@@ -155,6 +160,22 @@ impl LoadedModel {
             lm_head,
             layers,
             path: path.to_path_buf(),
+            nemochonk: None,
+        })
+    }
+
+    fn load_nemochonk_gguf(path: &Path) -> Result<Self> {
+        let (config, tokenizer, embed, output_norm, lm_head, weights) =
+            crate::nemochonk::load_from_gguf(path)?;
+        Ok(Self {
+            config,
+            tokenizer,
+            embed,
+            output_norm,
+            lm_head,
+            layers: Vec::new(),
+            path: path.to_path_buf(),
+            nemochonk: Some(weights),
         })
     }
 
@@ -227,11 +248,49 @@ impl LoadedModel {
             lm_head,
             layers,
             path: dir.to_path_buf(),
+            nemochonk: None,
         })
     }
 
     pub fn weight_bytes(&self) -> u64 {
         let mut n = self.embed.bytes.len() + self.lm_head.bytes.len();
+        if let Some(nc) = &self.nemochonk {
+            n += nc.hc_head_read.len() * 4;
+            for l in &nc.layers {
+                n += l.attn_norm.len() * 4;
+                if let Some(g) = &l.gdp {
+                    n += g.wq.bytes.len()
+                        + g.wk.bytes.len()
+                        + g.wv.bytes.len()
+                        + g.wo.bytes.len()
+                        + g.wg.bytes.len()
+                        + g.conv.len() * 4
+                        + g.alpha.bytes.len()
+                        + g.beta.bytes.len();
+                }
+                if let Some(m) = &l.mqa {
+                    n += m.wq.bytes.len()
+                        + m.wk.bytes.len()
+                        + m.wv.bytes.len()
+                        + m.wo.bytes.len()
+                        + m.idx_q_b.bytes.len()
+                        + m.idx_k.bytes.len()
+                        + m.idx_proj.bytes.len();
+                }
+                if let Some(m) = &l.moe {
+                    n += m.gate_inp.bytes.len()
+                        + m.latent_down.bytes.len()
+                        + m.latent_up.bytes.len()
+                        + m.up_exps.bytes.len()
+                        + m.down_exps.bytes.len()
+                        + m.up_shexp.bytes.len()
+                        + m.down_shexp.bytes.len();
+                }
+                if let Some(d) = &l.dense {
+                    n += d.up.bytes.len() + d.down.bytes.len();
+                }
+            }
+        }
         for l in &self.layers {
             n += l.wq.bytes.len() + l.wk.bytes.len() + l.wv.bytes.len() + l.wo.bytes.len();
             if let Some(w) = &l.ffn_gate {
@@ -258,7 +317,7 @@ impl LoadedModel {
     /// Active bytes touched per decode token (dense: all weights; MoE: attn + top-k experts).
     pub fn active_bytes_per_token(&self) -> u64 {
         match self.config.kind {
-            ArchKind::Dense => self.weight_bytes(),
+            ArchKind::Dense | ArchKind::NemoChonk => self.weight_bytes(),
             ArchKind::Moe => {
                 let mut n = self.embed.bytes.len() as u64 / self.config.n_vocab.max(1) as u64;
                 n += self.lm_head.bytes.len() as u64;
@@ -346,6 +405,17 @@ pub struct Runtime {
     pub kv: KvCache,
     bound: BoundModel,
     pub backend: Arc<dyn ComputeBackend>,
+    nemo_cache: Option<crate::nemochonk::NemoCache>,
+    nemo_bound: Option<crate::nemochonk::NemoBound>,
+    nemo_snap: Option<crate::nemochonk::NemoCache>,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Some(bound) = self.nemo_bound.take() {
+            crate::nemochonk::release_bound(self.backend.as_ref(), &bound);
+        }
+    }
 }
 
 impl Runtime {
@@ -363,24 +433,93 @@ impl Runtime {
         let kv = KvCache::new(
             backend.as_ref(),
             model.config.n_layer,
-            model.config.n_head_kv,
-            model.config.head_dim,
+            model.config.n_head_kv.max(1),
+            model.config.head_dim.max(1),
             max_seq,
         )?;
+        let (nemo_cache, nemo_bound) = if let Some(w) = &model.nemochonk {
+            (
+                Some(crate::nemochonk::NemoCache::new(
+                    &w.cfg,
+                    model.config.n_embd,
+                    model.config.n_layer,
+                    max_seq,
+                )),
+                Some(crate::nemochonk::bind_weights(backend.as_ref(), w)?),
+            )
+        } else {
+            (None, None)
+        };
         Ok(Self {
             model,
             kv,
             bound,
             backend,
+            nemo_cache,
+            nemo_bound,
+            nemo_snap: None,
         })
     }
 
     pub fn reset(&mut self) {
         self.kv.reset();
+        if let Some(c) = &mut self.nemo_cache {
+            c.reset();
+        }
+        self.nemo_snap = None;
+    }
+
+    /// Snapshot recurrent GDP / sparse-MQA / hyper-connection state for MTP rollback.
+    pub fn snapshot_state(&mut self) {
+        self.nemo_snap = self.nemo_cache.as_ref().map(|c| c.snapshot());
+    }
+
+    /// Restore the last [`snapshot_state`] (speculative decode reject path).
+    pub fn rollback_state(&mut self) -> Result<()> {
+        let snap = self
+            .nemo_snap
+            .as_ref()
+            .ok_or_else(|| error_map("no NemoChonk state snapshot to restore"))?;
+        if let Some(c) = &mut self.nemo_cache {
+            c.restore(snap);
+            self.kv.len = c.len;
+        }
+        Ok(())
     }
 
     /// Forward one token at position `self.kv.len`, returning logits.
     pub fn forward_token(&mut self, token: u32) -> Result<Vec<f32>> {
+        if self.model.config.kind == ArchKind::NemoChonk {
+            let weights = self
+                .model
+                .nemochonk
+                .as_ref()
+                .ok_or_else(|| error_map("nemochonk weights missing"))?;
+            let bound = self
+                .nemo_bound
+                .as_ref()
+                .ok_or_else(|| error_map("nemochonk weights not bound"))?;
+            let cache = self
+                .nemo_cache
+                .as_mut()
+                .ok_or_else(|| error_map("nemochonk cache missing"))?;
+            let logits = crate::nemochonk::forward_token(
+                self.backend.as_ref(),
+                &self.model.embed,
+                self.bound.embed.h(),
+                &self.model.output_norm,
+                &self.model.lm_head,
+                self.bound.lm_head.h(),
+                weights,
+                bound,
+                cache,
+                token,
+                self.model.config.n_embd,
+                self.model.config.n_vocab,
+            )?;
+            self.kv.len = cache.len;
+            return Ok(logits);
+        }
         let cfg = self.model.config.clone();
         let pos = self.kv.len;
         if pos >= self.kv.max_seq {
@@ -504,6 +643,9 @@ impl Runtime {
                 }
                 ArchKind::Moe => {
                     moe_ffn(be, layer, bw, xb.as_ref(), proj.as_ref(), &cfg)?;
+                }
+                ArchKind::NemoChonk => {
+                    return Err(error_map("NemoChonk uses the hybrid forward path"));
                 }
             }
             be.add(x.as_ref(), proj.as_ref(), x.as_ref(), dim)?;
@@ -956,6 +1098,7 @@ fn load_gguf_layer(g: &GgufFile, i: usize, cfg: &ModelConfig) -> Result<LayerWei
     let k_norm = load_qk_norm_gguf(g, i, cfg, false)?;
     let ffn_norm = gguf_f32(g, &[&p("ffn_norm.weight")])?;
     match cfg.kind {
+        ArchKind::NemoChonk => Err(error_map("NemoChonk layers are loaded by the hybrid loader")),
         ArchKind::Dense => Ok(LayerWeights {
             attn_norm,
             wq,
@@ -1198,6 +1341,7 @@ fn load_st_layer(st: &SafetensorsArchive, i: usize, cfg: &ModelConfig) -> Result
     let k_norm = load_qk_norm_st(st, i, cfg, false)?;
     let ffn_norm = st_f32(st, &[&p("post_attention_layernorm.weight")])?;
     match cfg.kind {
+        ArchKind::NemoChonk => Err(error_map("NemoChonk Safetensors loading is not implemented")),
         ArchKind::Dense => Ok(LayerWeights {
             attn_norm,
             wq,

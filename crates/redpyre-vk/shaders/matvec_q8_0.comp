@@ -1,4 +1,6 @@
 #version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -10,8 +12,6 @@ layout(push_constant) uniform PC {
     uint rows;
     uint cols;
 } pc;
-
-shared float partial[32];
 
 uint load_u8(uint byte_off) {
     uint word = w[byte_off >> 2u];
@@ -33,32 +33,23 @@ void main() {
     uint row_bytes = n_blocks * 34u;
     uint row_off = row * row_bytes;
     float acc = 0.0;
-    // Each thread owns a subset of Q8_0 blocks; 32-wide coalesced walk.
     for (uint b = tid; b < n_blocks; b += 32u) {
         uint base = row_off + b * 34u;
         float d = unpackHalf2x16(load_u16(base)).x;
         uint x0 = b * 32u;
-        // 128-bit friendly inner: 32 i8 values, thread walks them serially after the block is owned.
         for (uint i = 0u; i < 32u; i += 4u) {
             uint packed = load_u8(base + 2u + i)
                 | (load_u8(base + 3u + i) << 8u)
                 | (load_u8(base + 4u + i) << 16u)
                 | (load_u8(base + 5u + i) << 24u);
-            for (uint k = 0u; k < 4u; ++k) {
-                int q = int(bitfieldExtract(int(packed), int(k * 8u), 8));
-                acc += d * float(q) * x[x0 + i + k];
-            }
+            acc += d * float(bitfieldExtract(int(packed), 0, 8)) * x[x0 + i];
+            acc += d * float(bitfieldExtract(int(packed), 8, 8)) * x[x0 + i + 1u];
+            acc += d * float(bitfieldExtract(int(packed), 16, 8)) * x[x0 + i + 2u];
+            acc += d * float(bitfieldExtract(int(packed), 24, 8)) * x[x0 + i + 3u];
         }
     }
-    partial[tid] = acc;
-    barrier();
-    for (uint s = 16u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-            partial[tid] += partial[tid + s];
-        }
-        barrier();
-    }
+    acc = subgroupAdd(acc);
     if (tid == 0u) {
-        y[row] = partial[0];
+        y[row] = acc;
     }
 }

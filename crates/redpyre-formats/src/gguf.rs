@@ -109,6 +109,11 @@ impl GgufValue {
         self.as_array()
             .map(|arr| arr.iter().filter_map(GgufValue::as_i64).collect())
     }
+
+    pub fn as_u64_array(&self) -> Option<Vec<u64>> {
+        self.as_array()
+            .map(|arr| arr.iter().filter_map(GgufValue::as_u64).collect())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +288,18 @@ impl GgufFile {
 
     pub fn metadata_f32(&self, key: &str) -> Option<f32> {
         self.metadata.get(key).and_then(GgufValue::as_f32)
+    }
+
+    pub fn metadata_u64_array(&self, key: &str) -> Option<Vec<u64>> {
+        self.metadata.get(key).and_then(GgufValue::as_u64_array)
+    }
+
+    pub fn metadata_bool(&self, key: &str) -> Option<bool> {
+        match self.metadata.get(key) {
+            Some(GgufValue::Bool(v)) => Some(*v),
+            Some(v) => v.as_u64().map(|n| n != 0),
+            None => None,
+        }
     }
 
     pub fn architecture(&self) -> &str {

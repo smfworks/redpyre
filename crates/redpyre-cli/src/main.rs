@@ -43,6 +43,12 @@ enum Command {
         top_k: usize,
         #[arg(long, default_value_t = 1.0)]
         top_p: f32,
+        /// Wrap the prompt in the NemoChonk / Mistral chat template.
+        #[arg(long, default_value_t = false)]
+        chat: bool,
+        /// NemoChonk reasoning effort: low, high, or max.
+        #[arg(long, default_value = "high")]
+        reasoning_effort: String,
     },
     /// Prefill / decode roofline microbenchmark.
     Bench {
@@ -78,6 +84,8 @@ fn main() -> Result<()> {
             temperature,
             top_k,
             top_p,
+            chat,
+            reasoning_effort,
         } => cmd_run(
             model,
             prompt,
@@ -86,6 +94,8 @@ fn main() -> Result<()> {
             temperature,
             top_k,
             top_p,
+            chat,
+            reasoning_effort,
         ),
         Command::Bench {
             model,
@@ -194,6 +204,7 @@ fn cmd_probe() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_run(
     model: PathBuf,
     prompt: String,
@@ -202,10 +213,17 @@ fn cmd_run(
     temperature: f32,
     top_k: usize,
     top_p: f32,
+    chat: bool,
+    reasoning_effort: String,
 ) -> Result<()> {
     let be = backend_from_name(&backend).with_context(|| format!("backend {backend}"))?;
     let loaded = LoadedModel::load(&model)?;
     let active = loaded.active_bytes_per_token();
+    let prompt = if chat {
+        redpyre_core::nemochonk::apply_chat_template(&prompt, &reasoning_effort)
+    } else {
+        prompt
+    };
     let result = generate(
         be,
         loaded,
