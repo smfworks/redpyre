@@ -58,6 +58,18 @@ cargo clippy --workspace --all-targets
 
 Supported Phase 1 weights: GGUF `F32` / `F16` / `BF16` / `Q8_0` / `Q4_K`, Safetensors `F32` / `F16` / `BF16`.
 
+Phase 1 attention is limited to 2048 tokens so the GQA shader stays within the
+Vulkan guaranteed 16 KiB of workgroup shared memory. Contexts past that limit
+return an error.
+
+Mapped GGUF/Safetensors files must not be truncated or rewritten while loaded.
+
+## Credits
+
+See [CREDITS.md](CREDITS.md) for GGUF/GGML format and quantization attribution,
+Safetensors, and dependency licenses.
+
 ## License
 
 MIT — Copyright 2026 SMF Works / Michael Gannotti. See [LICENSE](LICENSE).
+

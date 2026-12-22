@@ -28,8 +28,15 @@ fn main() {
         println!("cargo:rerun-if-changed={}", src.display());
         println!("cargo:rerun-if-changed={}", pre.display());
 
+        let compiler_present = which("glslc") || which("glslangValidator");
         if compile_shader(&src, &dst) {
             continue;
+        }
+        if compiler_present {
+            panic!(
+                "shader compiler is installed but failed to compile {}",
+                src.display()
+            );
         }
         if pre.exists() {
             fs::copy(&pre, &dst).unwrap_or_else(|e| {
@@ -66,6 +73,15 @@ fn compile_shader(src: &Path, dst: &Path) -> bool {
         return true;
     }
     false
+}
+
+fn which(bin: &str) -> bool {
+    Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {bin} >/dev/null 2>&1"))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 fn try_cmd(bin: &str, args: &[&str], src: &Path, dst: &Path) -> bool {

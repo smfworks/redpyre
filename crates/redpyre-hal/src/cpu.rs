@@ -1,13 +1,18 @@
 //! CPU reference backend. Every op is implemented in f32 so CI can verify
 //! model forwards without a Vulkan device.
 
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use redpyre_formats::dequantize_tensor;
 use redpyre_formats::GgmlType;
 
 use crate::error::{HalError, Result};
-use crate::ops::{AttentionGqa, BackendInfo, Buffer, ComputeBackend, MatvecKind, RopeParams};
+use crate::ops::{
+    AttentionGqa, BackendInfo, Buffer, ComputeBackend, MatvecKind, RopeKind, RopeParams,
+    WeightHandle, MAX_ATTN_CTX,
+};
 
 pub struct CpuBuffer {
     data: Mutex<Vec<f32>>,
@@ -48,12 +53,32 @@ impl Buffer for CpuBuffer {
     }
 }
 
-#[derive(Default)]
-pub struct CpuBackend;
+pub struct CpuBackend {
+    weights: Mutex<HashMap<u64, Vec<u8>>>,
+    next: AtomicU64,
+}
+
+impl Default for CpuBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl CpuBackend {
     pub fn new() -> Self {
-        Self
+        Self {
+            weights: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+        }
+    }
+
+    fn weight(&self, handle: WeightHandle) -> Result<Vec<u8>> {
+        self.weights
+            .lock()
+            .map_err(|_| HalError::Message("cpu weight mutex poisoned".into()))?
+            .get(&handle.0)
+            .cloned()
+            .ok_or_else(|| HalError::Message(format!("unknown weight handle {}", handle.0)))
     }
 }
 
@@ -96,16 +121,39 @@ impl ComputeBackend for CpuBackend {
         }))
     }
 
+    fn upload_weight(&self, bytes: &[u8]) -> Result<WeightHandle> {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.weights
+            .lock()
+            .map_err(|_| HalError::Message("cpu weight mutex poisoned".into()))?
+            .insert(id, bytes.to_vec());
+        Ok(WeightHandle(id))
+    }
+
+    fn release_weight(&self, handle: WeightHandle) -> Result<()> {
+        self.weights
+            .lock()
+            .map_err(|_| HalError::Message("cpu weight mutex poisoned".into()))?
+            .remove(&handle.0);
+        Ok(())
+    }
+
+    fn weight_bytes(&self, handle: WeightHandle) -> Result<Vec<u8>> {
+        self.weight(handle)
+    }
+
     fn rmsnorm(
         &self,
         x: &dyn Buffer,
-        weight: &[f32],
+        weight: WeightHandle,
         y: &dyn Buffer,
         rows: usize,
         cols: usize,
         eps: f32,
     ) -> Result<()> {
         let xv = read(x)?;
+        let wbytes = self.weight(weight)?;
+        let weight = dequantize_tensor(GgmlType::F32, &wbytes, cols)?;
         if xv.len() != rows * cols || weight.len() != cols {
             return Err(HalError::Shape("rmsnorm shape".into()));
         }
@@ -127,7 +175,9 @@ impl ComputeBackend for CpuBackend {
     fn rope(&self, q: &dyn Buffer, k: &dyn Buffer, p: RopeParams) -> Result<()> {
         let mut qv = read(q)?;
         let mut kv = read(k)?;
-        apply_rope(&mut qv, p.n_heads, p.head_dim, p.n_tokens, p.pos, p.theta)?;
+        apply_rope(
+            &mut qv, p.n_heads, p.head_dim, p.n_tokens, p.pos, p.theta, p.kind,
+        )?;
         apply_rope(
             &mut kv,
             p.n_kv_heads,
@@ -135,6 +185,7 @@ impl ComputeBackend for CpuBackend {
             p.n_tokens,
             p.pos,
             p.theta,
+            p.kind,
         )?;
         write(q, &qv)?;
         write(k, &kv)
@@ -169,6 +220,12 @@ impl ComputeBackend for CpuBackend {
         out: &dyn Buffer,
         p: AttentionGqa,
     ) -> Result<()> {
+        if p.pos0 + p.n_tokens > MAX_ATTN_CTX {
+            return Err(HalError::Shape(format!(
+                "attention context {} exceeds Phase 1 limit {MAX_ATTN_CTX}",
+                p.pos0 + p.n_tokens
+            )));
+        }
         let qv = read(q)?;
         let kk = read(k_cache)?;
         let vv = read(v_cache)?;
@@ -210,7 +267,7 @@ impl ComputeBackend for CpuBackend {
     fn matvec(
         &self,
         kind: MatvecKind,
-        weights: &[u8],
+        weights: WeightHandle,
         x: &dyn Buffer,
         y: &dyn Buffer,
         rows: usize,
@@ -220,7 +277,8 @@ impl ComputeBackend for CpuBackend {
         if xv.len() < cols {
             return Err(HalError::Shape("matvec x too small".into()));
         }
-        let w = dequantize_tensor(kind_to_dtype(kind), weights, rows * cols)?;
+        let wbytes = self.weight(weights)?;
+        let w = dequantize_tensor(kind_to_dtype(kind), &wbytes, rows * cols)?;
         let mut out = vec![0.0f32; rows];
         for r in 0..rows {
             let mut acc = 0.0f32;
@@ -261,7 +319,7 @@ impl ComputeBackend for CpuBackend {
     fn embed(
         &self,
         kind: MatvecKind,
-        table: &[u8],
+        table: WeightHandle,
         token: u32,
         out: &dyn Buffer,
         dim: usize,
@@ -270,7 +328,8 @@ impl ComputeBackend for CpuBackend {
         if token as usize >= vocab {
             return Err(HalError::Shape(format!("token {token} >= vocab {vocab}")));
         }
-        let w = dequantize_tensor(kind_to_dtype(kind), table, vocab * dim)?;
+        let table = self.weight(table)?;
+        let w = dequantize_tensor(kind_to_dtype(kind), &table, vocab * dim)?;
         let start = token as usize * dim;
         write(out, &w[start..start + dim])
     }
@@ -362,7 +421,6 @@ fn softmax_inplace(v: &mut [f32], rows: usize, cols: usize) -> Result<()> {
     Ok(())
 }
 
-/// Interleaved RoPE as used by Llama (pairs of adjacent dims).
 fn apply_rope(
     x: &mut [f32],
     n_heads: usize,
@@ -370,6 +428,7 @@ fn apply_rope(
     n_tokens: usize,
     pos0: usize,
     theta: f32,
+    kind: RopeKind,
 ) -> Result<()> {
     if !head_dim.is_multiple_of(2) {
         return Err(HalError::Shape("head_dim must be even for RoPE".into()));
@@ -387,11 +446,14 @@ fn apply_rope(
                 let freq = 1.0 / theta.powf((2 * i) as f32 / head_dim as f32);
                 let angle = pos * freq;
                 let (s, c) = angle.sin_cos();
-                // llama.cpp interleaved pairs: (x0, x1), (x2, x3), ...
-                let x0 = x[off + 2 * i];
-                let x1 = x[off + 2 * i + 1];
-                x[off + 2 * i] = x0 * c - x1 * s;
-                x[off + 2 * i + 1] = x0 * s + x1 * c;
+                let (i0, i1) = match kind {
+                    RopeKind::Interleaved => (off + 2 * i, off + 2 * i + 1),
+                    RopeKind::Neox => (off + i, off + i + half),
+                };
+                let x0 = x[i0];
+                let x1 = x[i1];
+                x[i0] = x0 * c - x1 * s;
+                x[i1] = x0 * s + x1 * c;
             }
         }
     }

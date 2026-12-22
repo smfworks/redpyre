@@ -1,4 +1,5 @@
 use redpyre_formats::{GgufFile, SafetensorsFile};
+use redpyre_hal::ops::RopeKind;
 use serde::Deserialize;
 
 use crate::error_map::error_map;
@@ -26,10 +27,56 @@ pub struct ModelConfig {
     pub n_expert_used: usize,
     pub n_ff_shared: usize,
     pub head_dim: usize,
+    pub rope_kind: RopeKind,
+}
+
+pub fn rope_kind_for_arch(architecture: &str) -> RopeKind {
+    let a = architecture.to_ascii_lowercase();
+    if a.starts_with("qwen2") || a.starts_with("qwen3") || a.contains("qwen2") {
+        RopeKind::Neox
+    } else {
+        RopeKind::Interleaved
+    }
+}
+
+impl ModelConfig {
+    pub fn validate(&self) -> redpyre_hal::Result<()> {
+        if self.n_head == 0 || self.n_embd == 0 || self.n_layer == 0 {
+            return Err(error_map("model config has a zero dimension"));
+        }
+        if self.n_head_kv == 0 || !self.n_head.is_multiple_of(self.n_head_kv) {
+            return Err(error_map(format!(
+                "n_head {} is not divisible by n_head_kv {}",
+                self.n_head, self.n_head_kv
+            )));
+        }
+        if self.head_dim == 0 || !self.head_dim.is_multiple_of(2) {
+            return Err(error_map(format!(
+                "head_dim {} must be a positive even number",
+                self.head_dim
+            )));
+        }
+        if self.kind == ArchKind::Moe && self.n_expert == 0 {
+            return Err(error_map("MoE model has expert_count 0"));
+        }
+        if self.n_expert > 0 && self.n_expert_used > self.n_expert {
+            return Err(error_map("expert_used_count exceeds expert_count"));
+        }
+        Ok(())
+    }
 }
 
 impl ModelConfig {
     pub fn from_gguf(g: &GgufFile) -> redpyre_hal::Result<Self> {
+        Self::from_gguf_inner(g)?.checked()
+    }
+
+    fn checked(self) -> redpyre_hal::Result<Self> {
+        self.validate()?;
+        Ok(self)
+    }
+
+    fn from_gguf_inner(g: &GgufFile) -> redpyre_hal::Result<Self> {
         let architecture = g.architecture().to_string();
         let key = |suffix: &str| format!("{architecture}.{suffix}");
         let n_embd = g
@@ -61,7 +108,13 @@ impl ModelConfig {
         let n_expert_used = g.metadata_u64(&key("expert_used_count")).unwrap_or(0) as usize;
         let n_ff_shared = g
             .metadata_u64(&key("expert_shared_feed_forward_length"))
+            .or_else(|| g.metadata_u64(&key("expert_feed_forward_length")))
             .unwrap_or(0) as usize;
+        let head_dim = g
+            .metadata_u64(&key("attention.key_length"))
+            .or_else(|| g.metadata_u64(&key("rope.dimension_count")))
+            .map(|v| v as usize)
+            .unwrap_or(n_embd / n_head.max(1));
         let n_vocab = g
             .metadata
             .get("tokenizer.ggml.tokens")
@@ -83,6 +136,7 @@ impl ModelConfig {
             ArchKind::Dense
         };
         Ok(Self {
+            rope_kind: rope_kind_for_arch(&architecture),
             architecture,
             kind,
             n_vocab,
@@ -97,11 +151,15 @@ impl ModelConfig {
             n_expert,
             n_expert_used: n_expert_used.max(1),
             n_ff_shared,
-            head_dim: n_embd / n_head.max(1),
+            head_dim,
         })
     }
 
     pub fn from_hf_json(json: &str, n_vocab_fallback: usize) -> redpyre_hal::Result<Self> {
+        Self::from_hf_json_inner(json, n_vocab_fallback)?.checked()
+    }
+
+    fn from_hf_json_inner(json: &str, n_vocab_fallback: usize) -> redpyre_hal::Result<Self> {
         let v: HfConfig =
             serde_json::from_str(json).map_err(|e| error_map(format!("config.json: {e}")))?;
         let n_head = v.num_attention_heads.unwrap_or(1);
@@ -118,6 +176,7 @@ impl ModelConfig {
             ArchKind::Dense
         };
         Ok(Self {
+            rope_kind: rope_kind_for_arch(&architecture),
             architecture,
             kind,
             n_vocab: v.vocab_size.unwrap_or(n_vocab_fallback),
@@ -132,47 +191,14 @@ impl ModelConfig {
             n_expert,
             n_expert_used: v.num_experts_per_tok.unwrap_or(1),
             n_ff_shared: v.shared_expert_intermediate_size.unwrap_or(0),
-            head_dim: n_embd / n_head.max(1),
+            head_dim: v.head_dim.unwrap_or(n_embd / n_head.max(1)),
         })
     }
 
-    pub fn infer_from_safetensors(st: &SafetensorsFile) -> redpyre_hal::Result<Self> {
-        let n_layer = st
-            .tensors
-            .iter()
-            .filter_map(|t| parse_layer_index(&t.name))
-            .max()
-            .map(|i| i + 1)
-            .unwrap_or(1);
-        let embed = st
-            .tensor("model.embed_tokens.weight")
-            .or_else(|| st.tensor("tok_embeddings.weight"));
-        let (n_vocab, n_embd) = if let Some(t) = embed {
-            if t.shape.len() == 2 {
-                (t.shape[0], t.shape[1])
-            } else {
-                (0, 0)
-            }
-        } else {
-            (0, 0)
-        };
-        Ok(Self {
-            architecture: "llama".into(),
-            kind: ArchKind::Dense,
-            n_vocab,
-            n_embd,
-            n_layer,
-            n_head: 1,
-            n_head_kv: 1,
-            n_ff: n_embd * 4,
-            n_ctx: 2048,
-            rms_eps: 1e-5,
-            rope_theta: 10000.0,
-            n_expert: 0,
-            n_expert_used: 1,
-            n_ff_shared: 0,
-            head_dim: n_embd.max(1),
-        })
+    pub fn infer_from_safetensors(_st: &SafetensorsFile) -> redpyre_hal::Result<Self> {
+        Err(error_map(
+            "safetensors load requires config.json with head counts; refusing n_head=1 fallback",
+        ))
     }
 }
 
@@ -193,14 +219,5 @@ struct HfConfig {
     num_local_experts: Option<usize>,
     num_experts_per_tok: Option<usize>,
     shared_expert_intermediate_size: Option<usize>,
-}
-
-fn parse_layer_index(name: &str) -> Option<usize> {
-    let parts: Vec<&str> = name.split('.').collect();
-    for (i, p) in parts.iter().enumerate() {
-        if *p == "layers" || *p == "blk" {
-            return parts.get(i + 1)?.parse().ok();
-        }
-    }
-    None
+    head_dim: Option<usize>,
 }

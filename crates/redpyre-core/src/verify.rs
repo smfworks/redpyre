@@ -23,15 +23,16 @@ pub fn verify_model(
 ) -> Result<VerifyReport> {
     let model_a = LoadedModel::load(model_path)?;
     let model_b = LoadedModel::load(model_path)?;
-    let tokens = model_a.tokenizer.encode(prompt);
+    let tokens = model_a.tokenizer.encode(prompt)?;
     let tokens = if tokens.is_empty() {
         vec![model_a.tokenizer.bos.unwrap_or(0)]
     } else {
         tokens
     };
+    let max_seq = tokens.len().saturating_add(8).max(32);
     let cpu = cpu_backend();
-    let mut rt_cpu = Runtime::new(cpu, model_a, 256)?;
-    let mut rt_oth = Runtime::new(other, model_b, 256)?;
+    let mut rt_cpu = Runtime::new(cpu, model_a, max_seq)?;
+    let mut rt_oth = Runtime::new(other, model_b, max_seq)?;
     let mut logits_cpu = Vec::new();
     let mut logits_oth = Vec::new();
     for &t in &tokens {

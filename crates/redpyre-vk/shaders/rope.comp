@@ -12,6 +12,7 @@ layout(push_constant) uniform PC {
     uint n_tokens;
     uint pos0;
     float theta;
+    uint rope_kind; // 0 = interleaved (Llama), 1 = NeoX (Qwen2)
 } pc;
 
 void apply_rope(uint idx, uint n_heads, bool is_q) {
@@ -29,8 +30,15 @@ void apply_rope(uint idx, uint n_heads, bool is_q) {
     float s = sin(angle);
     float c = cos(angle);
     uint off = (tok * n_heads + head) * pc.head_dim;
-    uint i0 = off + 2u * pair;
-    uint i1 = i0 + 1u;
+    uint i0;
+    uint i1;
+    if (pc.rope_kind == 0u) {
+        i0 = off + 2u * pair;
+        i1 = i0 + 1u;
+    } else {
+        i0 = off + pair;
+        i1 = off + pair + half_dim;
+    }
     if (is_q) {
         float x0 = q[i0];
         float x1 = q[i1];

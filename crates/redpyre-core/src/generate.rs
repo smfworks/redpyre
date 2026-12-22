@@ -29,12 +29,22 @@ pub fn generate(
     model: LoadedModel,
     req: &GenerateRequest,
 ) -> Result<GenerateResult> {
-    let max_seq = (req.max_tokens + 64).max(model.config.n_ctx.min(4096));
-    let mut rt = Runtime::new(backend, model, max_seq)?;
-    let mut tokens = rt.model.tokenizer.encode(&req.prompt);
+    let mut tokens = model.tokenizer.encode(&req.prompt)?;
     if tokens.is_empty() {
-        tokens.push(rt.model.tokenizer.bos.unwrap_or(0));
+        tokens.push(model.tokenizer.bos.unwrap_or(0));
     }
+    let max_seq = tokens
+        .len()
+        .saturating_add(req.max_tokens)
+        .max(1)
+        .min(model.config.n_ctx)
+        .min(redpyre_hal::MAX_ATTN_CTX);
+    if tokens.len() + req.max_tokens > max_seq {
+        return Err(redpyre_hal::HalError::Shape(format!(
+            "prompt + max_tokens exceeds context limit {max_seq}"
+        )));
+    }
+    let mut rt = Runtime::new(backend, model, max_seq)?;
     let prompt_tokens = tokens.len();
     let t0 = Instant::now();
     let mut logits = Vec::new();

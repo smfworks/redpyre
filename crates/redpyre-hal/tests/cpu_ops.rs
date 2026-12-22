@@ -1,5 +1,10 @@
 use redpyre_hal::cpu::CpuBackend;
-use redpyre_hal::ops::{AttentionGqa, ComputeBackend, MatvecKind, RopeParams};
+use redpyre_hal::ops::{AttentionGqa, ComputeBackend, MatvecKind, RopeKind, RopeParams};
+
+fn upload_f32(be: &CpuBackend, vals: &[f32]) -> redpyre_hal::ops::WeightHandle {
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    be.upload_weight(&bytes).unwrap()
+}
 
 #[test]
 fn rmsnorm_unit_weight() {
@@ -7,8 +12,8 @@ fn rmsnorm_unit_weight() {
     let x = be.alloc_f32(4).unwrap();
     x.write_f32(&[1.0, 2.0, 3.0, 4.0]).unwrap();
     let y = be.alloc_f32(4).unwrap();
-    be.rmsnorm(x.as_ref(), &[1.0, 1.0, 1.0, 1.0], y.as_ref(), 1, 4, 1e-6)
-        .unwrap();
+    let w = upload_f32(&be, &[1.0, 1.0, 1.0, 1.0]);
+    be.rmsnorm(x.as_ref(), w, y.as_ref(), 1, 4, 1e-6).unwrap();
     let out = y.as_f32_slice().unwrap();
     let rms = ((1.0 + 4.0 + 9.0 + 16.0) / 4.0f32 + 1e-6).sqrt();
     for (i, &v) in out.iter().enumerate() {
@@ -20,15 +25,15 @@ fn rmsnorm_unit_weight() {
 #[test]
 fn matvec_f32_identity() {
     let be = CpuBackend::new();
-    // 2x2 identity, ggml layout cols=2 rows=2, row-major with ne0=cols
-    let w: Vec<u8> = [1.0f32, 0.0, 0.0, 1.0]
+    let wbytes: Vec<u8> = [1.0f32, 0.0, 0.0, 1.0]
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
+    let w = be.upload_weight(&wbytes).unwrap();
     let x = be.alloc_f32(2).unwrap();
     x.write_f32(&[3.0, 4.0]).unwrap();
     let y = be.alloc_f32(2).unwrap();
-    be.matvec(MatvecKind::F32, &w, x.as_ref(), y.as_ref(), 2, 2)
+    be.matvec(MatvecKind::F32, w, x.as_ref(), y.as_ref(), 2, 2)
         .unwrap();
     assert_eq!(y.as_f32_slice().unwrap(), vec![3.0, 4.0]);
 }
@@ -72,6 +77,7 @@ fn rope_and_attention_decode() {
             pos: 0,
             theta: 10000.0,
             n_tokens: 1,
+            kind: RopeKind::Interleaved,
         },
     )
     .unwrap();
@@ -114,4 +120,38 @@ fn rope_and_attention_decode() {
     for v in o {
         assert!((v - 0.5).abs() < 1e-5);
     }
+}
+
+#[test]
+fn neox_rope_differs_from_interleaved() {
+    let be = CpuBackend::new();
+    let q1 = be.alloc_f32(4).unwrap();
+    let k1 = be.alloc_f32(4).unwrap();
+    let q2 = be.alloc_f32(4).unwrap();
+    let k2 = be.alloc_f32(4).unwrap();
+    let init = [1.0, 0.0, 0.0, 1.0];
+    q1.write_f32(&init).unwrap();
+    k1.write_f32(&init).unwrap();
+    q2.write_f32(&init).unwrap();
+    k2.write_f32(&init).unwrap();
+    let base = RopeParams {
+        n_heads: 1,
+        n_kv_heads: 1,
+        head_dim: 4,
+        pos: 1,
+        theta: 10000.0,
+        n_tokens: 1,
+        kind: RopeKind::Interleaved,
+    };
+    be.rope(q1.as_ref(), k1.as_ref(), base).unwrap();
+    be.rope(
+        q2.as_ref(),
+        k2.as_ref(),
+        RopeParams {
+            kind: RopeKind::Neox,
+            ..base
+        },
+    )
+    .unwrap();
+    assert_ne!(q1.as_f32_slice().unwrap(), q2.as_f32_slice().unwrap());
 }

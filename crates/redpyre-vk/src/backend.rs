@@ -2,12 +2,16 @@
 
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ash::{vk, Device, Entry, Instance};
 use redpyre_formats::{dequantize_tensor, GgmlType};
 use redpyre_hal::error::{HalError, Result};
-use redpyre_hal::ops::{AttentionGqa, BackendInfo, Buffer, ComputeBackend, MatvecKind, RopeParams};
+use redpyre_hal::ops::{
+    AttentionGqa, BackendInfo, Buffer, ComputeBackend, MatvecKind, RopeKind, RopeParams,
+    WeightHandle, MAX_ATTN_CTX,
+};
 
 const SHADER_RMSNORM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
 const SHADER_ROPE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope.spv"));
@@ -19,7 +23,14 @@ const SHADER_MV_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_f1
 const SHADER_MV_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q8_0.spv"));
 const SHADER_MV_Q4K: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q4_k.spv"));
 
+struct AllocState {
+    device: Device,
+    live: AtomicUsize,
+    cookies: Mutex<HashMap<usize, vk::Buffer>>,
+}
+
 pub struct VkBuf {
+    state: Arc<AllocState>,
     pub buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     pub size: vk::DeviceSize,
@@ -29,6 +40,20 @@ pub struct VkBuf {
 
 unsafe impl Send for VkBuf {}
 unsafe impl Sync for VkBuf {}
+
+impl Drop for VkBuf {
+    fn drop(&mut self) {
+        unsafe {
+            if let Ok(mut cookies) = self.state.cookies.lock() {
+                cookies.remove(&(self.ptr as usize));
+            }
+            self.state.device.unmap_memory(self.memory);
+            self.state.device.destroy_buffer(self.buffer, None);
+            self.state.device.free_memory(self.memory, None);
+        }
+        self.state.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl Buffer for VkBuf {
     fn len_bytes(&self) -> usize {
@@ -80,9 +105,10 @@ struct Pipe {
     set_layout: vk::DescriptorSetLayout,
 }
 
-struct WeightCache {
+struct WeightGpu {
     buf: vk::Buffer,
     memory: vk::DeviceMemory,
+    host: Vec<u8>,
 }
 
 pub struct VulkanBackend {
@@ -96,8 +122,11 @@ pub struct VulkanBackend {
     memory_type: u32,
     pipelines: Pipelines,
     info: BackendInfo,
-    weights: Mutex<HashMap<(usize, usize), WeightCache>>,
-    live: Mutex<Vec<(vk::Buffer, vk::DeviceMemory, *mut u8)>>,
+    weights: Mutex<HashMap<u64, WeightGpu>>,
+    next_weight: AtomicU64,
+    alloc: Arc<AllocState>,
+    queue_lock: Mutex<()>,
+    max_shared_memory: u32,
 }
 
 unsafe impl Send for VulkanBackend {}
@@ -192,14 +221,20 @@ impl VulkanBackend {
             enabled_ext_ptrs.push(c.as_ptr());
         }
 
+        let has_f16 = ext_names.iter().any(|e| e == "VK_KHR_shader_float16_int8");
+        let has_16bit = ext_names.iter().any(|e| e == "VK_KHR_16bit_storage");
         let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
         let mut s16 =
             vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
-        let dci = vk::DeviceCreateInfo::default()
+        let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&qci))
-            .enabled_extension_names(&enabled_ext_ptrs)
-            .push_next(&mut f16)
-            .push_next(&mut s16);
+            .enabled_extension_names(&enabled_ext_ptrs);
+        if has_f16 {
+            dci = dci.push_next(&mut f16);
+        }
+        if has_16bit {
+            dci = dci.push_next(&mut s16);
+        }
 
         let device = instance
             .create_device(chosen, &dci, None)
@@ -233,9 +268,18 @@ impl VulkanBackend {
             .create_descriptor_pool(&dp_info, None)
             .map_err(|e| HalError::Message(format!("descriptor pool: {e}")))?;
 
+        let max_shared_memory = props.limits.max_compute_shared_memory_size;
+        // attention_gqa.comp: 2048 scores + 32 partials + 1 scalar = 8324 bytes.
+        const ATTN_SHARED_BYTES: u32 = (2048 + 32 + 1) * 4;
+        if max_shared_memory < ATTN_SHARED_BYTES {
+            return Err(HalError::Message(format!(
+                "device maxComputeSharedMemorySize {max_shared_memory} < {ATTN_SHARED_BYTES} required by attention_gqa"
+            )));
+        }
+
         let pipelines = Pipelines {
             rmsnorm: create_pipe(&device, SHADER_RMSNORM, 3, 12)?,
-            rope: create_pipe(&device, SHADER_ROPE, 2, 24)?,
+            rope: create_pipe(&device, SHADER_ROPE, 2, 28)?,
             swiglu: create_pipe(&device, SHADER_SWIGLU, 3, 4)?,
             softmax: create_pipe(&device, SHADER_SOFTMAX, 1, 8)?,
             attn: create_pipe(&device, SHADER_ATTN, 4, 24)?,
@@ -271,6 +315,12 @@ impl VulkanBackend {
             ],
         };
 
+        let alloc = Arc::new(AllocState {
+            device: device.clone(),
+            live: AtomicUsize::new(0),
+            cookies: Mutex::new(HashMap::new()),
+        });
+
         Ok(Self {
             _entry: entry,
             instance,
@@ -283,15 +333,14 @@ impl VulkanBackend {
             pipelines,
             info,
             weights: Mutex::new(HashMap::new()),
-            live: Mutex::new(Vec::new()),
+            next_weight: AtomicU64::new(1),
+            alloc,
+            queue_lock: Mutex::new(()),
+            max_shared_memory,
         })
     }
 
     fn alloc_raw(&self, nbytes: usize, n_f32: usize) -> Result<VkBuf> {
-        self.alloc_raw_ex(nbytes, n_f32, true)
-    }
-
-    fn alloc_raw_ex(&self, nbytes: usize, n_f32: usize, track: bool) -> Result<VkBuf> {
         unsafe {
             let size = nbytes.max(4) as vk::DeviceSize;
             let bci = vk::BufferCreateInfo::default()
@@ -325,10 +374,14 @@ impl VulkanBackend {
                 .map_err(|e| HalError::Message(format!("map memory: {e}")))?
                 as *mut u8;
             std::ptr::write_bytes(ptr, 0, nbytes.max(4));
-            if track {
-                self.live.lock().unwrap().push((buffer, memory, ptr));
-            }
+            self.alloc
+                .cookies
+                .lock()
+                .map_err(|_| HalError::Message("cookie mutex poisoned".into()))?
+                .insert(ptr as usize, buffer);
+            self.alloc.live.fetch_add(1, Ordering::SeqCst);
             Ok(VkBuf {
+                state: self.alloc.clone(),
                 buffer,
                 memory,
                 size,
@@ -338,28 +391,56 @@ impl VulkanBackend {
         }
     }
 
-    fn upload_weights(&self, bytes: &[u8]) -> Result<vk::Buffer> {
-        let key = (bytes.as_ptr() as usize, bytes.len());
-        {
-            let cache = self.weights.lock().unwrap();
-            if let Some(w) = cache.get(&key) {
-                return Ok(w.buf);
-            }
-        }
-        let padded = (bytes.len() + 3) & !3;
-        let vkbuf = self.alloc_raw_ex(padded.max(4), 0, false)?;
+    fn weight_buf(&self, handle: WeightHandle) -> Result<vk::Buffer> {
+        self.weights
+            .lock()
+            .map_err(|_| HalError::Message("weight mutex poisoned".into()))?
+            .get(&handle.0)
+            .map(|w| w.buf)
+            .ok_or_else(|| HalError::Message(format!("unknown weight handle {}", handle.0)))
+    }
+
+    fn alloc_weight_raw(&self, nbytes: usize) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8)> {
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), vkbuf.ptr, bytes.len());
+            let size = nbytes.max(4) as vk::DeviceSize;
+            let bci = vk::BufferCreateInfo::default()
+                .size(size)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = self
+                .device
+                .create_buffer(&bci, None)
+                .map_err(|e| HalError::Message(format!("create weight buffer: {e}")))?;
+            let req = self.device.get_buffer_memory_requirements(buffer);
+            let mem_type = find_compatible(&self.mem_props, req.memory_type_bits, self.memory_type)
+                .unwrap_or(self.memory_type);
+            let mai = vk::MemoryAllocateInfo::default()
+                .allocation_size(req.size)
+                .memory_type_index(mem_type);
+            let memory = self
+                .device
+                .allocate_memory(&mai, None)
+                .map_err(|e| HalError::Message(format!("alloc weight memory: {e}")))?;
+            self.device
+                .bind_buffer_memory(buffer, memory, 0)
+                .map_err(|e| HalError::Message(format!("bind weight memory: {e}")))?;
+            let ptr = self
+                .device
+                .map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty())
+                .map_err(|e| HalError::Message(format!("map weight memory: {e}")))?
+                as *mut u8;
+            std::ptr::write_bytes(ptr, 0, nbytes.max(4));
+            Ok((buffer, memory, ptr))
         }
-        let buffer = vkbuf.buffer;
-        self.weights.lock().unwrap().insert(
-            key,
-            WeightCache {
-                buf: vkbuf.buffer,
-                memory: vkbuf.memory,
-            },
-        );
-        Ok(buffer)
+    }
+
+    fn weight_host(&self, handle: WeightHandle) -> Result<Vec<u8>> {
+        self.weights
+            .lock()
+            .map_err(|_| HalError::Message("weight mutex poisoned".into()))?
+            .get(&handle.0)
+            .map(|w| w.host.clone())
+            .ok_or_else(|| HalError::Message(format!("unknown weight handle {}", handle.0)))
     }
 
     fn dispatch(
@@ -445,6 +526,10 @@ impl VulkanBackend {
                 .end_command_buffer(cmd)
                 .map_err(|e| HalError::Message(format!("end cmd: {e}")))?;
 
+            let _queue_guard = self
+                .queue_lock
+                .lock()
+                .map_err(|_| HalError::Message("queue mutex poisoned".into()))?;
             let submit = vk::SubmitInfo::default().command_buffers(&cmds);
             let fence = self
                 .device
@@ -469,13 +554,13 @@ impl VulkanBackend {
 impl VulkanBackend {
     fn lookup(&self, buf: &dyn Buffer) -> Result<vk::Buffer> {
         let cookie = buf.cookie();
-        let live = self.live.lock().unwrap();
-        for (b, _, ptr) in live.iter() {
-            if *ptr as usize == cookie {
-                return Ok(*b);
-            }
-        }
-        Err(HalError::Message("unknown Vulkan buffer".into()))
+        self.alloc
+            .cookies
+            .lock()
+            .map_err(|_| HalError::Message("cookie mutex poisoned".into()))?
+            .get(&cookie)
+            .copied()
+            .ok_or_else(|| HalError::Message("unknown Vulkan buffer".into()))
     }
 }
 
@@ -483,19 +568,13 @@ impl Drop for VulkanBackend {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
-            if let Ok(cache) = self.weights.lock() {
+            if let Ok(mut cache) = self.weights.lock() {
                 for w in cache.values() {
-                    self.device.destroy_buffer(w.buf, None);
                     self.device.unmap_memory(w.memory);
+                    self.device.destroy_buffer(w.buf, None);
                     self.device.free_memory(w.memory, None);
                 }
-            }
-            if let Ok(live) = self.live.lock() {
-                for (b, m, _) in live.iter() {
-                    self.device.destroy_buffer(*b, None);
-                    self.device.unmap_memory(*m);
-                    self.device.free_memory(*m, None);
-                }
+                cache.clear();
             }
             destroy_pipe(&self.device, &self.pipelines.rmsnorm);
             destroy_pipe(&self.device, &self.pipelines.rope);
@@ -659,17 +738,62 @@ impl ComputeBackend for VulkanBackend {
         Ok(Box::new(self.alloc_raw(n * 4, n)?))
     }
 
+    fn upload_weight(&self, bytes: &[u8]) -> Result<WeightHandle> {
+        let padded = bytes.len().div_ceil(4) * 4;
+        let (buf, memory, ptr) = self.alloc_weight_raw(padded.max(4))?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        }
+        let id = self.next_weight.fetch_add(1, Ordering::Relaxed);
+        self.weights
+            .lock()
+            .map_err(|_| HalError::Message("weight mutex poisoned".into()))?
+            .insert(
+                id,
+                WeightGpu {
+                    buf,
+                    memory,
+                    host: bytes.to_vec(),
+                },
+            );
+        self.alloc.live.fetch_add(1, Ordering::SeqCst);
+        Ok(WeightHandle(id))
+    }
+
+    fn release_weight(&self, handle: WeightHandle) -> Result<()> {
+        let mut weights = self
+            .weights
+            .lock()
+            .map_err(|_| HalError::Message("weight mutex poisoned".into()))?;
+        if let Some(w) = weights.remove(&handle.0) {
+            unsafe {
+                self.device.unmap_memory(w.memory);
+                self.device.destroy_buffer(w.buf, None);
+                self.device.free_memory(w.memory, None);
+            }
+            self.alloc.live.fetch_sub(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn weight_bytes(&self, handle: WeightHandle) -> Result<Vec<u8>> {
+        self.weight_host(handle)
+    }
+
+    fn live_allocations(&self) -> usize {
+        self.alloc.live.load(Ordering::SeqCst)
+    }
+
     fn rmsnorm(
         &self,
         x: &dyn Buffer,
-        weight: &[f32],
+        weight: WeightHandle,
         y: &dyn Buffer,
         rows: usize,
         cols: usize,
         eps: f32,
     ) -> Result<()> {
-        let wbytes: Vec<u8> = weight.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let wb = self.upload_weights(&wbytes)?;
+        let wb = self.weight_buf(weight)?;
         let mut pc = Vec::new();
         pc.extend_from_slice(&(rows as u32).to_le_bytes());
         pc.extend_from_slice(&(cols as u32).to_le_bytes());
@@ -696,6 +820,11 @@ impl ComputeBackend for VulkanBackend {
             pc.extend_from_slice(&v.to_le_bytes());
         }
         pc.extend_from_slice(&p.theta.to_le_bytes());
+        let kind = match p.kind {
+            RopeKind::Interleaved => 0u32,
+            RopeKind::Neox => 1u32,
+        };
+        pc.extend_from_slice(&kind.to_le_bytes());
         let pairs = (p.n_tokens * (p.n_heads + p.n_kv_heads) * (p.head_dim / 2)) as u32;
         let groups = pairs.div_ceil(32);
         self.dispatch(
@@ -743,6 +872,13 @@ impl ComputeBackend for VulkanBackend {
         out: &dyn Buffer,
         p: AttentionGqa,
     ) -> Result<()> {
+        if p.pos0 + p.n_tokens > MAX_ATTN_CTX {
+            return Err(HalError::Shape(format!(
+                "attention context {} exceeds Phase 1 limit {MAX_ATTN_CTX}",
+                p.pos0 + p.n_tokens
+            )));
+        }
+        let _ = self.max_shared_memory;
         let mut pc = Vec::new();
         for v in [
             p.n_heads as u32,
@@ -772,7 +908,7 @@ impl ComputeBackend for VulkanBackend {
     fn matvec(
         &self,
         kind: MatvecKind,
-        weights: &[u8],
+        weights: WeightHandle,
         x: &dyn Buffer,
         y: &dyn Buffer,
         rows: usize,
@@ -784,13 +920,12 @@ impl ComputeBackend for VulkanBackend {
             MatvecKind::Q8_0 => &self.pipelines.mv_q8,
             MatvecKind::Q4K => &self.pipelines.mv_q4k,
             MatvecKind::Bf16 => {
-                // Convert BF16 weights to F32 once per call (Phase 1 correctness path).
-                let f = dequantize_tensor(GgmlType::Bf16, weights, rows * cols)?;
-                let bytes: Vec<u8> = f.iter().flat_map(|v| v.to_le_bytes()).collect();
-                return self.matvec(MatvecKind::F32, &bytes, x, y, rows, cols);
+                return Err(HalError::Message(
+                    "BF16 matvec must be uploaded as F32 at model bind".into(),
+                ));
             }
         };
-        let wb = self.upload_weights(weights)?;
+        let wb = self.weight_buf(weights)?;
         let mut pc = Vec::new();
         pc.extend_from_slice(&(rows as u32).to_le_bytes());
         pc.extend_from_slice(&(cols as u32).to_le_bytes());
@@ -832,7 +967,7 @@ impl ComputeBackend for VulkanBackend {
     fn embed(
         &self,
         kind: MatvecKind,
-        table: &[u8],
+        table: WeightHandle,
         token: u32,
         out: &dyn Buffer,
         dim: usize,
@@ -841,7 +976,8 @@ impl ComputeBackend for VulkanBackend {
         if token as usize >= vocab {
             return Err(HalError::Shape("embed token out of range".into()));
         }
-        let w = dequantize_tensor(kind_dtype(kind), table, vocab * dim)?;
+        let table = self.weight_host(table)?;
+        let w = dequantize_tensor(kind_dtype(kind), &table, vocab * dim)?;
         let start = token as usize * dim;
         out.write_f32(&w[start..start + dim])
     }

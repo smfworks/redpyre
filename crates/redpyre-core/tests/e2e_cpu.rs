@@ -19,7 +19,7 @@ fn tiny_dense_forward_greedy_and_kld() {
     let be = cpu_backend();
     let mut rt = Runtime::new(be.clone(), LoadedModel::load(&path).unwrap(), 64).unwrap();
     let logits = rt.forward_token(3).unwrap();
-    assert_eq!(logits.len(), 32);
+    assert_eq!(logits.len(), 128);
     assert!(logits.iter().all(|v| v.is_finite()));
 
     let result = generate(
@@ -39,6 +39,22 @@ fn tiny_dense_forward_greedy_and_kld() {
     assert!(report.max_abs_diff < 1e-6);
     assert!(report.kl_div.abs() < 1e-6);
     assert!(report.cosine > 0.999);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn vulkan_verify_tiny_dense_when_available() {
+    let Ok(vk) = redpyre_core::backend_from_name("vk") else {
+        return;
+    };
+    let path = temp_model("dense-vk", &TinySpec::dense());
+    let report = verify_model(path.to_str().unwrap(), vk, "ab").unwrap();
+    assert!(
+        report.greedy_match,
+        "vk greedy {} vs cpu {}",
+        report.other_token, report.cpu_token
+    );
+    assert!(report.cosine > 0.99, "cosine {}", report.cosine);
     let _ = std::fs::remove_file(path);
 }
 

@@ -11,8 +11,8 @@ pub mod ops;
 pub use cpu::CpuBackend;
 pub use error::{HalError, Result};
 pub use ops::{
-    AttentionGqa, BackendInfo, Buffer, ComputeBackend, Device, KvLayout, MatvecKind, RopeParams,
-    Tensor, TensorDesc,
+    AttentionGqa, BackendInfo, Buffer, ComputeBackend, Device, KvLayout, MatvecKind, RopeKind,
+    RopeParams, Tensor, TensorDesc, WeightHandle, MAX_ATTN_CTX,
 };
 
 use std::sync::Arc;

@@ -16,7 +16,7 @@ layout(push_constant) uniform PC {
     uint max_attend;
 } pc;
 
-shared float shared_scores[4096];
+shared float shared_scores[2048];
 shared float partial[32];
 shared float shared_red;
 
@@ -52,7 +52,10 @@ void main() {
     uint n_rep = pc.n_heads / max(pc.n_kv_heads, 1u);
     uint kv_h = head / n_rep;
     uint qpos = pc.pos0 + tok;
-    uint attend = min(qpos + 1u, 4096u);
+    uint attend = qpos + 1u;
+    if (attend > 2048u) {
+        return;
+    }
     uint kv_stride = pc.n_kv_heads * pc.head_dim;
     uint qoff = (tok * pc.n_heads + head) * pc.head_dim;
     float scale = inversesqrt(float(pc.head_dim));

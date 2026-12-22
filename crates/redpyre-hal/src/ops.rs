@@ -41,6 +41,19 @@ pub struct BackendInfo {
     pub notes: Vec<String>,
 }
 
+/// Phase 1 attention kernel stores scores in workgroup shared memory.
+/// 2048 f32 scores = 8 KiB, plus a 32-wide reduction buffer, stays under the
+/// Vulkan guaranteed 16 KiB `maxComputeSharedMemorySize`.
+pub const MAX_ATTN_CTX: usize = 2048;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RopeKind {
+    /// Adjacent pairs `(x0, x1), (x2, x3), ...` — llama.cpp NORM / Llama.
+    Interleaved,
+    /// Half-head pairs `i` with `i + head_dim/2` — GPT-NeoX / Qwen2.
+    Neox,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct RopeParams {
     pub n_heads: usize,
@@ -49,7 +62,12 @@ pub struct RopeParams {
     pub pos: usize,
     pub theta: f32,
     pub n_tokens: usize,
+    pub kind: RopeKind,
 }
+
+/// Backend-owned weight identity assigned at upload. Never a host pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WeightHandle(pub u64);
 
 #[derive(Debug, Clone, Copy)]
 pub struct AttentionGqa {
@@ -98,10 +116,25 @@ pub trait ComputeBackend: Send + Sync {
 
     fn alloc_f32(&self, n: usize) -> Result<Box<dyn Buffer>>;
 
+    /// Copy weight bytes into backend-owned storage and return a stable handle.
+    fn upload_weight(&self, bytes: &[u8]) -> Result<WeightHandle>;
+
+    fn release_weight(&self, handle: WeightHandle) -> Result<()>;
+
+    fn weight_bytes(&self, handle: WeightHandle) -> Result<Vec<u8>>;
+
+    fn live_allocations(&self) -> usize {
+        0
+    }
+
+    fn max_attention_context(&self) -> usize {
+        MAX_ATTN_CTX
+    }
+
     fn rmsnorm(
         &self,
         x: &dyn Buffer,
-        weight: &[f32],
+        weight: WeightHandle,
         y: &dyn Buffer,
         rows: usize,
         cols: usize,
@@ -126,7 +159,7 @@ pub trait ComputeBackend: Send + Sync {
     fn matvec(
         &self,
         kind: MatvecKind,
-        weights: &[u8],
+        weights: WeightHandle,
         x: &dyn Buffer,
         y: &dyn Buffer,
         rows: usize,
@@ -142,7 +175,7 @@ pub trait ComputeBackend: Send + Sync {
     fn embed(
         &self,
         kind: MatvecKind,
-        table: &[u8],
+        table: WeightHandle,
         token: u32,
         out: &dyn Buffer,
         dim: usize,

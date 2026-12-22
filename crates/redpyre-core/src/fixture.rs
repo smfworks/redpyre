@@ -19,7 +19,7 @@ pub struct TinySpec {
 impl TinySpec {
     pub fn dense() -> Self {
         Self {
-            n_vocab: 32,
+            n_vocab: 128,
             n_embd: 16,
             n_layer: 2,
             n_head: 4,
@@ -32,7 +32,7 @@ impl TinySpec {
 
     pub fn moe() -> Self {
         Self {
-            n_vocab: 32,
+            n_vocab: 128,
             n_embd: 16,
             n_layer: 2,
             n_head: 4,
@@ -94,12 +94,26 @@ pub fn tiny_gguf_bytes(spec: &TinySpec) -> Vec<u8> {
             GgufValue::U32(spec.n_expert_used as u32),
         );
     }
-    let tokens: Vec<GgufValue> = (0..spec.n_vocab)
+    let mut tokens: Vec<GgufValue> = (0..spec.n_vocab)
         .map(|i| GgufValue::String(format!("<{i}>")))
         .collect();
+    tokens[0] = GgufValue::String("<unk>".into());
+    tokens[1] = GgufValue::String("<s>".into());
+    tokens[2] = GgufValue::String("</s>".into());
+    for (i, slot) in tokens.iter_mut().enumerate().skip(3) {
+        let ch = char::from_u32(i as u32).unwrap_or('?');
+        if !ch.is_control() {
+            *slot = GgufValue::String(ch.to_string());
+        }
+    }
+    w.add_meta(
+        "tokenizer.ggml.model",
+        GgufValue::String("redpyre-fixture".into()),
+    );
     w.add_meta("tokenizer.ggml.tokens", GgufValue::Array(tokens));
     w.add_meta("tokenizer.ggml.bos_token_id", GgufValue::U32(1));
     w.add_meta("tokenizer.ggml.eos_token_id", GgufValue::U32(2));
+    w.add_meta("tokenizer.ggml.add_bos_token", GgufValue::Bool(true));
 
     let mut rng = Lcg(0xC0FFEE);
     add_f32(

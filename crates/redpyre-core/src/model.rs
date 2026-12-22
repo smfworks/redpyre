@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use redpyre_formats::{GgmlType, GgufFile, SafetensorsFile};
-use redpyre_hal::ops::{AttentionGqa, MatvecKind, RopeParams};
+use redpyre_hal::ops::{AttentionGqa, MatvecKind, RopeParams, WeightHandle, MAX_ATTN_CTX};
 use redpyre_hal::{ComputeBackend, HalError, Result};
 
 use crate::config::{ArchKind, ModelConfig};
@@ -41,6 +41,9 @@ pub struct LayerWeights {
     pub wk: Weight,
     pub wv: Weight,
     pub wo: Weight,
+    pub bq: Option<Vec<f32>>,
+    pub bk: Option<Vec<f32>>,
+    pub bv: Option<Vec<f32>>,
     pub ffn_norm: Vec<f32>,
     pub ffn_gate: Option<Weight>,
     pub ffn_up: Option<Weight>,
@@ -52,6 +55,7 @@ pub struct LayerWeights {
     pub shared_gate: Option<Weight>,
     pub shared_up: Option<Weight>,
     pub shared_down: Option<Weight>,
+    pub shared_gate_inp: Option<Weight>,
 }
 
 pub enum ModelSource {
@@ -121,7 +125,7 @@ impl LoadedModel {
     pub fn load_gguf(path: &Path) -> Result<Self> {
         let g = GgufFile::open(path)?;
         let mut config = ModelConfig::from_gguf(&g)?;
-        let tokenizer = Tokenizer::from_gguf(&g);
+        let tokenizer = Tokenizer::from_gguf(&g)?;
         if config.n_vocab == 0 {
             config.n_vocab = tokenizer.tokens.len();
         }
@@ -133,6 +137,7 @@ impl LoadedModel {
         for i in 0..config.n_layer {
             layers.push(load_gguf_layer(&g, i, &config)?);
         }
+        validate_loaded(&config, &embed, &lm_head, &layers)?;
         Ok(Self {
             config,
             tokenizer,
@@ -154,8 +159,7 @@ impl LoadedModel {
         } else {
             ModelConfig::infer_from_safetensors(&st)?
         };
-        let tokenizer = Tokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))
-            .unwrap_or_else(|| Tokenizer::byte_fallback(config.n_vocab.max(32)));
+        let tokenizer = Tokenizer::from_tokenizer_json(&dir.join("tokenizer.json"))?;
         if config.n_vocab == 0 {
             config.n_vocab = tokenizer.tokens.len();
         }
@@ -184,6 +188,7 @@ impl LoadedModel {
         for i in 0..config.n_layer {
             layers.push(load_st_layer(&st, i, &config)?);
         }
+        validate_loaded(&config, &embed, &lm_head, &layers)?;
         Ok(Self {
             config,
             tokenizer,
@@ -252,10 +257,38 @@ impl LoadedModel {
     }
 }
 
+struct BoundLayer {
+    attn_norm: WeightHandle,
+    wq: WeightHandle,
+    wk: WeightHandle,
+    wv: WeightHandle,
+    wo: WeightHandle,
+    ffn_norm: WeightHandle,
+    ffn_gate: Option<WeightHandle>,
+    ffn_up: Option<WeightHandle>,
+    ffn_down: Option<WeightHandle>,
+    router: Option<WeightHandle>,
+    experts_gate: Vec<WeightHandle>,
+    experts_up: Vec<WeightHandle>,
+    experts_down: Vec<WeightHandle>,
+    shared_gate: Option<WeightHandle>,
+    shared_up: Option<WeightHandle>,
+    shared_down: Option<WeightHandle>,
+    shared_gate_inp: Option<WeightHandle>,
+}
+
+struct BoundModel {
+    embed: WeightHandle,
+    output_norm: WeightHandle,
+    lm_head: WeightHandle,
+    layers: Vec<BoundLayer>,
+}
+
 pub struct Runtime {
-    pub backend: Arc<dyn ComputeBackend>,
     pub model: LoadedModel,
     pub kv: KvCache,
+    bound: BoundModel,
+    pub backend: Arc<dyn ComputeBackend>,
 }
 
 impl Runtime {
@@ -264,6 +297,12 @@ impl Runtime {
         model: LoadedModel,
         max_seq: usize,
     ) -> Result<Self> {
+        if max_seq > MAX_ATTN_CTX {
+            return Err(HalError::Shape(format!(
+                "max_seq {max_seq} exceeds Phase 1 attention limit {MAX_ATTN_CTX}"
+            )));
+        }
+        let bound = bind_model(backend.as_ref(), &model)?;
         let kv = KvCache::new(
             backend.as_ref(),
             model.config.n_layer,
@@ -271,7 +310,12 @@ impl Runtime {
             model.config.head_dim,
             max_seq,
         )?;
-        Ok(Self { backend, model, kv })
+        Ok(Self {
+            model,
+            kv,
+            bound,
+            backend,
+        })
     }
 
     pub fn reset(&mut self) {
@@ -290,7 +334,7 @@ impl Runtime {
         let x = be.alloc_f32(dim)?;
         be.embed(
             self.model.embed.kind,
-            &self.model.embed.bytes,
+            self.bound.embed,
             token,
             x.as_ref(),
             embed_dim(&self.model.embed, cfg.n_vocab, dim),
@@ -305,17 +349,14 @@ impl Runtime {
         let proj = be.alloc_f32(dim)?;
 
         for (li, layer) in self.model.layers.iter().enumerate() {
-            be.rmsnorm(
-                x.as_ref(),
-                &layer.attn_norm,
-                xb.as_ref(),
-                1,
-                dim,
-                cfg.rms_eps,
-            )?;
-            matvec_buf(be, &layer.wq, xb.as_ref(), q.as_ref())?;
-            matvec_buf(be, &layer.wk, xb.as_ref(), k.as_ref())?;
-            matvec_buf(be, &layer.wv, xb.as_ref(), v.as_ref())?;
+            let bw = &self.bound.layers[li];
+            be.rmsnorm(x.as_ref(), bw.attn_norm, xb.as_ref(), 1, dim, cfg.rms_eps)?;
+            matvec_buf(be, &layer.wq, bw.wq, xb.as_ref(), q.as_ref())?;
+            matvec_buf(be, &layer.wk, bw.wk, xb.as_ref(), k.as_ref())?;
+            matvec_buf(be, &layer.wv, bw.wv, xb.as_ref(), v.as_ref())?;
+            add_bias(q.as_ref(), layer.bq.as_deref())?;
+            add_bias(k.as_ref(), layer.bk.as_deref())?;
+            add_bias(v.as_ref(), layer.bv.as_deref())?;
             be.rope(
                 q.as_ref(),
                 k.as_ref(),
@@ -326,6 +367,7 @@ impl Runtime {
                     pos,
                     theta: cfg.rope_theta,
                     n_tokens: 1,
+                    kind: cfg.rope_kind,
                 },
             )?;
             be.write_kv(
@@ -355,23 +397,16 @@ impl Runtime {
                     pos0: pos,
                 },
             )?;
-            matvec_buf(be, &layer.wo, attn.as_ref(), proj.as_ref())?;
+            matvec_buf(be, &layer.wo, bw.wo, attn.as_ref(), proj.as_ref())?;
             be.add(x.as_ref(), proj.as_ref(), x.as_ref(), dim)?;
 
-            be.rmsnorm(
-                x.as_ref(),
-                &layer.ffn_norm,
-                xb.as_ref(),
-                1,
-                dim,
-                cfg.rms_eps,
-            )?;
+            be.rmsnorm(x.as_ref(), bw.ffn_norm, xb.as_ref(), 1, dim, cfg.rms_eps)?;
             match cfg.kind {
                 ArchKind::Dense => {
-                    dense_ffn(be, layer, xb.as_ref(), proj.as_ref(), dim, cfg.n_ff)?;
+                    dense_ffn(be, layer, bw, xb.as_ref(), proj.as_ref(), dim, cfg.n_ff)?;
                 }
                 ArchKind::Moe => {
-                    moe_ffn(be, layer, xb.as_ref(), proj.as_ref(), &cfg)?;
+                    moe_ffn(be, layer, bw, xb.as_ref(), proj.as_ref(), &cfg)?;
                 }
             }
             be.add(x.as_ref(), proj.as_ref(), x.as_ref(), dim)?;
@@ -379,7 +414,7 @@ impl Runtime {
 
         be.rmsnorm(
             x.as_ref(),
-            &self.model.output_norm,
+            self.bound.output_norm,
             xb.as_ref(),
             1,
             dim,
@@ -387,7 +422,13 @@ impl Runtime {
         )?;
         let logits_n = self.model.lm_head.rows.max(cfg.n_vocab);
         let logits = be.alloc_f32(logits_n)?;
-        matvec_buf(be, &self.model.lm_head, xb.as_ref(), logits.as_ref())?;
+        matvec_buf(
+            be,
+            &self.model.lm_head,
+            self.bound.lm_head,
+            xb.as_ref(),
+            logits.as_ref(),
+        )?;
         self.kv.len += 1;
         let mut out = logits.as_f32_slice()?;
         out.truncate(cfg.n_vocab.max(1).min(out.len()));
@@ -416,15 +457,130 @@ fn embed_vocab(w: &Weight, n_vocab: usize, n_embd: usize) -> usize {
 fn matvec_buf(
     be: &dyn ComputeBackend,
     w: &Weight,
+    handle: WeightHandle,
     x: &dyn redpyre_hal::Buffer,
     y: &dyn redpyre_hal::Buffer,
 ) -> Result<()> {
-    be.matvec(w.kind, &w.bytes, x, y, w.rows, w.cols)
+    let kind = if w.kind == MatvecKind::Bf16 {
+        MatvecKind::F32
+    } else {
+        w.kind
+    };
+    be.matvec(kind, handle, x, y, w.rows, w.cols)
+}
+
+fn add_bias(buf: &dyn redpyre_hal::Buffer, bias: Option<&[f32]>) -> Result<()> {
+    let Some(bias) = bias else {
+        return Ok(());
+    };
+    let mut v = buf.as_f32_slice()?;
+    if v.len() < bias.len() {
+        return Err(HalError::Shape("bias length exceeds activation".into()));
+    }
+    for (x, b) in v.iter_mut().zip(bias.iter()) {
+        *x += *b;
+    }
+    buf.write_f32(&v)
+}
+
+fn f32_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn upload_weight(be: &dyn ComputeBackend, w: &Weight) -> Result<WeightHandle> {
+    if w.kind == MatvecKind::Bf16 {
+        let f = w.f32_vec()?;
+        be.upload_weight(&f32_bytes(&f))
+    } else {
+        be.upload_weight(&w.bytes)
+    }
+}
+
+fn bind_model(be: &dyn ComputeBackend, model: &LoadedModel) -> Result<BoundModel> {
+    let mut layers = Vec::with_capacity(model.layers.len());
+    for layer in &model.layers {
+        layers.push(BoundLayer {
+            attn_norm: be.upload_weight(&f32_bytes(&layer.attn_norm))?,
+            wq: upload_weight(be, &layer.wq)?,
+            wk: upload_weight(be, &layer.wk)?,
+            wv: upload_weight(be, &layer.wv)?,
+            wo: upload_weight(be, &layer.wo)?,
+            ffn_norm: be.upload_weight(&f32_bytes(&layer.ffn_norm))?,
+            ffn_gate: layer
+                .ffn_gate
+                .as_ref()
+                .map(|w| upload_weight(be, w))
+                .transpose()?,
+            ffn_up: layer
+                .ffn_up
+                .as_ref()
+                .map(|w| upload_weight(be, w))
+                .transpose()?,
+            ffn_down: layer
+                .ffn_down
+                .as_ref()
+                .map(|w| upload_weight(be, w))
+                .transpose()?,
+            router: layer
+                .router
+                .as_ref()
+                .map(|w| upload_weight(be, w))
+                .transpose()?,
+            experts_gate: layer
+                .experts_gate
+                .iter()
+                .map(|w| upload_weight(be, w))
+                .collect::<Result<Vec<_>>>()?,
+            experts_up: layer
+                .experts_up
+                .iter()
+                .map(|w| upload_weight(be, w))
+                .collect::<Result<Vec<_>>>()?,
+            experts_down: layer
+                .experts_down
+                .iter()
+                .map(|w| upload_weight(be, w))
+                .collect::<Result<Vec<_>>>()?,
+            shared_gate: layer
+                .shared_gate
+                .as_ref()
+                .map(|w| upload_weight(be, w))
+                .transpose()?,
+            shared_up: layer
+                .shared_up
+                .as_ref()
+                .map(|w| upload_weight(be, w))
+                .transpose()?,
+            shared_down: layer
+                .shared_down
+                .as_ref()
+                .map(|w| upload_weight(be, w))
+                .transpose()?,
+            shared_gate_inp: layer
+                .shared_gate_inp
+                .as_ref()
+                .map(|w| upload_weight(be, w))
+                .transpose()?,
+        });
+    }
+    let lm_kind = if model.lm_head.kind == MatvecKind::Bf16 {
+        MatvecKind::F32
+    } else {
+        model.lm_head.kind
+    };
+    let _ = lm_kind;
+    Ok(BoundModel {
+        embed: upload_weight(be, &model.embed)?,
+        output_norm: be.upload_weight(&f32_bytes(&model.output_norm))?,
+        lm_head: upload_weight(be, &model.lm_head)?,
+        layers,
+    })
 }
 
 fn dense_ffn(
     be: &dyn ComputeBackend,
     layer: &LayerWeights,
+    bw: &BoundLayer,
     x: &dyn redpyre_hal::Buffer,
     out: &dyn redpyre_hal::Buffer,
     dim: usize,
@@ -442,19 +598,29 @@ fn dense_ffn(
         .ffn_down
         .as_ref()
         .ok_or_else(|| error_map("missing ffn_down"))?;
+    let gate_h = bw
+        .ffn_gate
+        .ok_or_else(|| error_map("missing ffn_gate handle"))?;
+    let up_h = bw
+        .ffn_up
+        .ok_or_else(|| error_map("missing ffn_up handle"))?;
+    let down_h = bw
+        .ffn_down
+        .ok_or_else(|| error_map("missing ffn_down handle"))?;
     let gate = be.alloc_f32(n_ff)?;
     let up = be.alloc_f32(n_ff)?;
     let hid = be.alloc_f32(n_ff)?;
-    matvec_buf(be, gate_w, x, gate.as_ref())?;
-    matvec_buf(be, up_w, x, up.as_ref())?;
+    matvec_buf(be, gate_w, gate_h, x, gate.as_ref())?;
+    matvec_buf(be, up_w, up_h, x, up.as_ref())?;
     be.swiglu(gate.as_ref(), up.as_ref(), hid.as_ref(), n_ff)?;
     let _ = dim;
-    matvec_buf(be, down_w, hid.as_ref(), out)
+    matvec_buf(be, down_w, down_h, hid.as_ref(), out)
 }
 
 fn moe_ffn(
     be: &dyn ComputeBackend,
     layer: &LayerWeights,
+    bw: &BoundLayer,
     x: &dyn redpyre_hal::Buffer,
     out: &dyn redpyre_hal::Buffer,
     cfg: &ModelConfig,
@@ -463,9 +629,12 @@ fn moe_ffn(
         .router
         .as_ref()
         .ok_or_else(|| error_map("missing MoE router"))?;
+    let router_h = bw
+        .router
+        .ok_or_else(|| error_map("missing MoE router handle"))?;
     let n_expert = cfg.n_expert.max(layer.experts_gate.len());
     let logits_b = be.alloc_f32(n_expert)?;
-    matvec_buf(be, router, x, logits_b.as_ref())?;
+    matvec_buf(be, router, router_h, x, logits_b.as_ref())?;
     let mut logits = logits_b.as_f32_slice()?;
     logits.truncate(n_expert);
     let mut order: Vec<usize> = (0..n_expert).collect();
@@ -493,39 +662,85 @@ fn moe_ffn(
     for (slot, &e) in chosen.iter().enumerate() {
         expert_ffn(
             be,
-            &layer.experts_gate[e],
-            &layer.experts_up[e],
-            &layer.experts_down[e],
+            ExpertRef {
+                gate_w: &layer.experts_gate[e],
+                gate_h: bw.experts_gate[e],
+                up_w: &layer.experts_up[e],
+                up_h: bw.experts_up[e],
+                down_w: &layer.experts_down[e],
+                down_h: bw.experts_down[e],
+            },
             x,
             tmp.as_ref(),
             cfg.n_ff,
         )?;
         be.axpy(acc.as_ref(), tmp.as_ref(), weights[slot], cfg.n_embd)?;
     }
-    if let (Some(g), Some(u), Some(d)) = (&layer.shared_gate, &layer.shared_up, &layer.shared_down)
-    {
-        expert_ffn(be, g, u, d, x, tmp.as_ref(), cfg.n_ff_shared.max(cfg.n_ff))?;
-        be.axpy(acc.as_ref(), tmp.as_ref(), 1.0, cfg.n_embd)?;
+    if let (Some(g), Some(u), Some(d), Some(gh), Some(uh), Some(dh)) = (
+        &layer.shared_gate,
+        &layer.shared_up,
+        &layer.shared_down,
+        bw.shared_gate,
+        bw.shared_up,
+        bw.shared_down,
+    ) {
+        expert_ffn(
+            be,
+            ExpertRef {
+                gate_w: g,
+                gate_h: gh,
+                up_w: u,
+                up_h: uh,
+                down_w: d,
+                down_h: dh,
+            },
+            x,
+            tmp.as_ref(),
+            cfg.n_ff_shared.max(cfg.n_ff),
+        )?;
+        let mut gate = 1.0f32;
+        if let (Some(gw), Some(ghnd)) = (&layer.shared_gate_inp, bw.shared_gate_inp) {
+            let gb = be.alloc_f32(gw.rows.max(1))?;
+            matvec_buf(be, gw, ghnd, x, gb.as_ref())?;
+            let logit = gb.as_f32_slice()?[0];
+            gate = 1.0 / (1.0 + (-logit).exp());
+        }
+        be.axpy(acc.as_ref(), tmp.as_ref(), gate, cfg.n_embd)?;
     }
     be.copy(acc.as_ref(), out, cfg.n_embd)
 }
 
+struct ExpertRef<'a> {
+    gate_w: &'a Weight,
+    gate_h: WeightHandle,
+    up_w: &'a Weight,
+    up_h: WeightHandle,
+    down_w: &'a Weight,
+    down_h: WeightHandle,
+}
+
 fn expert_ffn(
     be: &dyn ComputeBackend,
-    gate_w: &Weight,
-    up_w: &Weight,
-    down_w: &Weight,
+    expert: ExpertRef<'_>,
     x: &dyn redpyre_hal::Buffer,
     out: &dyn redpyre_hal::Buffer,
     n_ff: usize,
 ) -> Result<()> {
+    let ExpertRef {
+        gate_w,
+        gate_h,
+        up_w,
+        up_h,
+        down_w,
+        down_h,
+    } = expert;
     let gate = be.alloc_f32(n_ff)?;
     let up = be.alloc_f32(n_ff)?;
     let hid = be.alloc_f32(n_ff)?;
-    matvec_buf(be, gate_w, x, gate.as_ref())?;
-    matvec_buf(be, up_w, x, up.as_ref())?;
+    matvec_buf(be, gate_w, gate_h, x, gate.as_ref())?;
+    matvec_buf(be, up_w, up_h, x, up.as_ref())?;
     be.swiglu(gate.as_ref(), up.as_ref(), hid.as_ref(), n_ff)?;
-    matvec_buf(be, down_w, hid.as_ref(), out)
+    matvec_buf(be, down_w, down_h, hid.as_ref(), out)
 }
 
 fn gguf_weight(g: &GgufFile, names: &[&str]) -> Result<Weight> {
@@ -553,6 +768,52 @@ fn gguf_f32(g: &GgufFile, names: &[&str]) -> Result<Vec<f32>> {
     w.f32_vec()
 }
 
+fn gguf_f32_opt(g: &GgufFile, name: &str) -> Result<Option<Vec<f32>>> {
+    if g.tensor(name).is_some() {
+        Ok(Some(gguf_f32(g, &[name])?))
+    } else {
+        Ok(None)
+    }
+}
+
+fn validate_loaded(
+    cfg: &ModelConfig,
+    embed: &Weight,
+    lm_head: &Weight,
+    layers: &[LayerWeights],
+) -> Result<()> {
+    cfg.validate()?;
+    let q_out = cfg.n_head * cfg.head_dim;
+    let kv_out = cfg.n_head_kv * cfg.head_dim;
+    if embed.cols != cfg.n_embd && embed.rows != cfg.n_embd {
+        return Err(error_map("embedding shape does not match n_embd"));
+    }
+    if lm_head.cols != cfg.n_embd && lm_head.rows != cfg.n_vocab {
+        return Err(error_map("lm_head shape does not match config"));
+    }
+    for (i, layer) in layers.iter().enumerate() {
+        if layer.wq.rows != q_out || layer.wq.cols != cfg.n_embd {
+            return Err(error_map(format!(
+                "layer {i} attn_q shape {}x{} != {q_out}x{}",
+                layer.wq.rows, layer.wq.cols, cfg.n_embd
+            )));
+        }
+        if layer.wk.rows != kv_out || layer.wv.rows != kv_out {
+            return Err(error_map(format!(
+                "layer {i} K/V rows must equal n_head_kv * head_dim ({kv_out})"
+            )));
+        }
+        if cfg.kind == ArchKind::Moe
+            && (layer.experts_gate.len() != cfg.n_expert
+                || layer.experts_up.len() != cfg.n_expert
+                || layer.experts_down.len() != cfg.n_expert)
+        {
+            return Err(error_map(format!("layer {i} expert count mismatch")));
+        }
+    }
+    Ok(())
+}
+
 fn load_gguf_layer(g: &GgufFile, i: usize, cfg: &ModelConfig) -> Result<LayerWeights> {
     let p = |s: &str| format!("blk.{i}.{s}");
     let attn_norm = gguf_f32(g, &[&p("attn_norm.weight")])?;
@@ -560,6 +821,9 @@ fn load_gguf_layer(g: &GgufFile, i: usize, cfg: &ModelConfig) -> Result<LayerWei
     let wk = gguf_weight(g, &[&p("attn_k.weight")])?;
     let wv = gguf_weight(g, &[&p("attn_v.weight")])?;
     let wo = gguf_weight(g, &[&p("attn_output.weight")])?;
+    let bq = gguf_f32_opt(g, &p("attn_q.bias"))?;
+    let bk = gguf_f32_opt(g, &p("attn_k.bias"))?;
+    let bv = gguf_f32_opt(g, &p("attn_v.bias"))?;
     let ffn_norm = gguf_f32(g, &[&p("ffn_norm.weight")])?;
     match cfg.kind {
         ArchKind::Dense => Ok(LayerWeights {
@@ -568,6 +832,9 @@ fn load_gguf_layer(g: &GgufFile, i: usize, cfg: &ModelConfig) -> Result<LayerWei
             wk,
             wv,
             wo,
+            bq,
+            bk,
+            bv,
             ffn_norm,
             ffn_gate: Some(gguf_weight(g, &[&p("ffn_gate.weight")])?),
             ffn_up: Some(gguf_weight(g, &[&p("ffn_up.weight")])?),
@@ -579,6 +846,7 @@ fn load_gguf_layer(g: &GgufFile, i: usize, cfg: &ModelConfig) -> Result<LayerWei
             shared_gate: None,
             shared_up: None,
             shared_down: None,
+            shared_gate_inp: None,
         }),
         ArchKind::Moe => {
             let router = gguf_weight(g, &[&p("ffn_gate_inp.weight"), &p("ffn_gate.weight")])?;
@@ -614,6 +882,9 @@ fn load_gguf_layer(g: &GgufFile, i: usize, cfg: &ModelConfig) -> Result<LayerWei
                 wk,
                 wv,
                 wo,
+                bq,
+                bk,
+                bv,
                 ffn_norm,
                 ffn_gate: None,
                 ffn_up: None,
@@ -634,6 +905,10 @@ fn load_gguf_layer(g: &GgufFile, i: usize, cfg: &ModelConfig) -> Result<LayerWei
                     .tensor(&p("ffn_down_shexp.weight"))
                     .map(|_| gguf_weight(g, &[&p("ffn_down_shexp.weight")]))
                     .transpose()?,
+                shared_gate_inp: g
+                    .tensor(&p("ffn_gate_inp_shexp.weight"))
+                    .map(|_| gguf_weight(g, &[&p("ffn_gate_inp_shexp.weight")]))
+                    .transpose()?,
             })
         }
     }
@@ -643,9 +918,16 @@ fn split_experts(packed: &Weight, n_expert: usize, out: &mut Vec<Weight>) -> Res
     if n_expert == 0 {
         return Err(error_map("n_expert is 0"));
     }
+    if !packed.bytes.len().is_multiple_of(n_expert) || !packed.rows.is_multiple_of(n_expert) {
+        return Err(error_map(format!(
+            "packed expert tensor rows {} / bytes {} not divisible by n_expert {n_expert}",
+            packed.rows,
+            packed.bytes.len()
+        )));
+    }
     let bytes_per = packed.bytes.len() / n_expert;
     // Packed expert tensors are typically [cols, rows, n_expert] so rows_total = rows * n_expert
-    let rows = packed.rows / n_expert.max(1);
+    let rows = packed.rows / n_expert;
     for e in 0..n_expert {
         out.push(Weight {
             kind: packed.kind,
@@ -694,6 +976,14 @@ fn st_f32(st: &SafetensorsFile, names: &[&str]) -> Result<Vec<f32>> {
     st_weight(st, names)?.f32_vec()
 }
 
+fn st_f32_opt(st: &SafetensorsFile, name: &str) -> Result<Option<Vec<f32>>> {
+    if st.tensor(name).is_some() {
+        Ok(Some(st_f32(st, &[name])?))
+    } else {
+        Ok(None)
+    }
+}
+
 fn load_st_layer(st: &SafetensorsFile, i: usize, cfg: &ModelConfig) -> Result<LayerWeights> {
     let p = |s: &str| format!("model.layers.{i}.{s}");
     let attn_norm = st_f32(
@@ -707,6 +997,9 @@ fn load_st_layer(st: &SafetensorsFile, i: usize, cfg: &ModelConfig) -> Result<La
     let wk = st_weight(st, &[&p("self_attn.k_proj.weight")])?;
     let wv = st_weight(st, &[&p("self_attn.v_proj.weight")])?;
     let wo = st_weight(st, &[&p("self_attn.o_proj.weight")])?;
+    let bq = st_f32_opt(st, &p("self_attn.q_proj.bias"))?;
+    let bk = st_f32_opt(st, &p("self_attn.k_proj.bias"))?;
+    let bv = st_f32_opt(st, &p("self_attn.v_proj.bias"))?;
     let ffn_norm = st_f32(st, &[&p("post_attention_layernorm.weight")])?;
     match cfg.kind {
         ArchKind::Dense => Ok(LayerWeights {
@@ -715,6 +1008,9 @@ fn load_st_layer(st: &SafetensorsFile, i: usize, cfg: &ModelConfig) -> Result<La
             wk,
             wv,
             wo,
+            bq,
+            bk,
+            bv,
             ffn_norm,
             ffn_gate: Some(st_weight(st, &[&p("mlp.gate_proj.weight")])?),
             ffn_up: Some(st_weight(st, &[&p("mlp.up_proj.weight")])?),
@@ -726,6 +1022,7 @@ fn load_st_layer(st: &SafetensorsFile, i: usize, cfg: &ModelConfig) -> Result<La
             shared_gate: None,
             shared_up: None,
             shared_down: None,
+            shared_gate_inp: None,
         }),
         ArchKind::Moe => {
             let router = st_weight(
@@ -764,6 +1061,9 @@ fn load_st_layer(st: &SafetensorsFile, i: usize, cfg: &ModelConfig) -> Result<La
                 wk,
                 wv,
                 wo,
+                bq,
+                bk,
+                bv,
                 ffn_norm,
                 ffn_gate: None,
                 ffn_up: None,
@@ -775,6 +1075,7 @@ fn load_st_layer(st: &SafetensorsFile, i: usize, cfg: &ModelConfig) -> Result<La
                 shared_gate: None,
                 shared_up: None,
                 shared_down: None,
+                shared_gate_inp: None,
             })
         }
     }

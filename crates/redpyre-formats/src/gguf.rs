@@ -13,6 +13,12 @@ use crate::quant::dequantize_tensor;
 
 const GGUF_MAGIC: u32 = 0x4655_4747; // "GGUF" LE
 const DEFAULT_ALIGNMENT: u64 = 32;
+const MAX_TENSORS: u64 = 1_000_000;
+const MAX_KV: u64 = 1_000_000;
+const MAX_ARRAY: u64 = 16_000_000;
+const MAX_STRING: u64 = 64 * 1024 * 1024;
+const MAX_NESTING: u32 = 4;
+const MAX_DIMS: u32 = 8;
 
 #[derive(Debug, Clone)]
 pub enum GgufValue {
@@ -112,7 +118,7 @@ pub struct GgufTensor {
 
 impl GgufTensor {
     pub fn n_elements(&self) -> usize {
-        self.dims.iter().product::<u64>() as usize
+        checked_dim_product(&self.dims).unwrap_or(0)
     }
 
     /// Innermost (contiguous) dimension — `ne[0]` in ggml.
@@ -125,7 +131,7 @@ impl GgufTensor {
         if self.dims.len() <= 1 {
             1
         } else {
-            self.dims[1..].iter().product::<u64>() as usize
+            checked_dim_product(&self.dims[1..]).unwrap_or(0)
         }
     }
 }
@@ -182,36 +188,51 @@ impl GgufFile {
         }
         let tensor_count = cursor.read_u64::<LittleEndian>()?;
         let kv_count = cursor.read_u64::<LittleEndian>()?;
+        if tensor_count > MAX_TENSORS || kv_count > MAX_KV {
+            return Err(FormatError::Gguf(format!(
+                "unreasonable counts tensors={tensor_count} kv={kv_count}"
+            )));
+        }
+        let remaining = bytes.len().saturating_sub(cursor.position() as usize) as u64;
+        if kv_count > remaining || tensor_count > remaining {
+            return Err(FormatError::Gguf(
+                "tensor/kv count exceeds remaining file bytes".into(),
+            ));
+        }
 
         let mut metadata = HashMap::new();
         for _ in 0..kv_count {
             let key = read_string(&mut cursor)?;
-            let value = read_value(&mut cursor)?;
+            let value = read_value(&mut cursor, 0)?;
             metadata.insert(key, value);
         }
 
         let alignment = metadata
             .get("general.alignment")
             .and_then(GgufValue::as_u64)
-            .unwrap_or(DEFAULT_ALIGNMENT)
-            .max(1);
+            .unwrap_or(DEFAULT_ALIGNMENT);
+        if alignment == 0 || !alignment.is_power_of_two() {
+            return Err(FormatError::Gguf(format!(
+                "general.alignment {alignment} must be a power of two"
+            )));
+        }
 
-        let mut tensors = Vec::with_capacity(tensor_count as usize);
+        let mut tensors = Vec::new();
         for _ in 0..tensor_count {
             let name = read_string(&mut cursor)?;
             let n_dims = cursor.read_u32::<LittleEndian>()?;
-            if n_dims == 0 || n_dims > 8 {
+            if n_dims == 0 || n_dims > MAX_DIMS {
                 return Err(FormatError::Gguf(format!(
                     "tensor '{name}' has invalid n_dims {n_dims}"
                 )));
             }
-            let mut dims = Vec::with_capacity(n_dims as usize);
+            let mut dims = Vec::new();
             for _ in 0..n_dims {
                 dims.push(cursor.read_u64::<LittleEndian>()?);
             }
             let dtype = GgmlType::from_u32(cursor.read_u32::<LittleEndian>()?)?;
             let rel_off = cursor.read_u64::<LittleEndian>()?;
-            let n_elements = dims.iter().product::<u64>() as usize;
+            let n_elements = checked_dim_product(&dims)?;
             let nbytes = dtype.nbytes(n_elements)?;
             tensors.push(GgufTensor {
                 name,
@@ -223,9 +244,12 @@ impl GgufFile {
         }
 
         let pos = cursor.position();
-        let data_offset = align_offset(pos, alignment);
+        let data_offset = align_offset(pos, alignment)?;
         for t in &mut tensors {
-            t.offset += data_offset;
+            t.offset = t
+                .offset
+                .checked_add(data_offset)
+                .ok_or_else(|| FormatError::Gguf("tensor offset overflow".into()))?;
         }
 
         let mut tensor_index = HashMap::new();
@@ -304,28 +328,57 @@ impl GgufFile {
     }
 }
 
-fn align_offset(offset: u64, alignment: u64) -> u64 {
-    offset.div_ceil(alignment) * alignment
+fn checked_dim_product(dims: &[u64]) -> Result<usize> {
+    let mut n = 1u64;
+    for &d in dims {
+        n = n
+            .checked_mul(d)
+            .ok_or_else(|| FormatError::Gguf("dimension product overflow".into()))?;
+    }
+    usize::try_from(n).map_err(|_| FormatError::Gguf("dimension product exceeds usize".into()))
+}
+
+fn align_offset(offset: u64, alignment: u64) -> Result<u64> {
+    let rem = offset % alignment;
+    if rem == 0 {
+        return Ok(offset);
+    }
+    offset
+        .checked_add(alignment - rem)
+        .ok_or_else(|| FormatError::Gguf("alignment overflow".into()))
 }
 
 fn read_string(cursor: &mut std::io::Cursor<&[u8]>) -> Result<String> {
-    let len = cursor.read_u64::<LittleEndian>()? as usize;
+    let len = cursor.read_u64::<LittleEndian>()?;
+    if len > MAX_STRING {
+        return Err(FormatError::Gguf(format!(
+            "string length {len} exceeds limit"
+        )));
+    }
+    let len = len as usize;
     let pos = cursor.position() as usize;
     let bytes = cursor.get_ref();
-    if pos + len > bytes.len() {
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| FormatError::Gguf("string offset overflow".into()))?;
+    if end > bytes.len() {
         return Err(FormatError::Gguf("truncated string".into()));
     }
-    let s = std::str::from_utf8(&bytes[pos..pos + len])?.to_owned();
-    cursor.set_position((pos + len) as u64);
+    let s = std::str::from_utf8(&bytes[pos..end])?.to_owned();
+    cursor.set_position(end as u64);
     Ok(s)
 }
 
-fn read_value(cursor: &mut std::io::Cursor<&[u8]>) -> Result<GgufValue> {
+fn read_value(cursor: &mut std::io::Cursor<&[u8]>, depth: u32) -> Result<GgufValue> {
     let ty = cursor.read_u32::<LittleEndian>()?;
-    read_value_of_type(cursor, ty)
+    read_value_of_type(cursor, ty, depth)
 }
 
-fn read_value_of_type(cursor: &mut std::io::Cursor<&[u8]>, ty: u32) -> Result<GgufValue> {
+fn read_value_of_type(
+    cursor: &mut std::io::Cursor<&[u8]>,
+    ty: u32,
+    depth: u32,
+) -> Result<GgufValue> {
     Ok(match ty {
         0 => GgufValue::U8(cursor.read_u8()?),
         1 => GgufValue::I8(cursor.read_i8()?),
@@ -337,11 +390,28 @@ fn read_value_of_type(cursor: &mut std::io::Cursor<&[u8]>, ty: u32) -> Result<Gg
         7 => GgufValue::Bool(cursor.read_u8()? != 0),
         8 => GgufValue::String(read_string(cursor)?),
         9 => {
+            if depth >= MAX_NESTING {
+                return Err(FormatError::Gguf("metadata array nesting too deep".into()));
+            }
             let elem_ty = cursor.read_u32::<LittleEndian>()?;
-            let len = cursor.read_u64::<LittleEndian>()? as usize;
-            let mut items = Vec::with_capacity(len);
+            let len = cursor.read_u64::<LittleEndian>()?;
+            if len > MAX_ARRAY {
+                return Err(FormatError::Gguf(format!(
+                    "array length {len} exceeds limit"
+                )));
+            }
+            let remaining = cursor
+                .get_ref()
+                .len()
+                .saturating_sub(cursor.position() as usize) as u64;
+            if len > remaining {
+                return Err(FormatError::Gguf(
+                    "array length exceeds remaining file bytes".into(),
+                ));
+            }
+            let mut items = Vec::new();
             for _ in 0..len {
-                items.push(read_value_of_type(cursor, elem_ty)?);
+                items.push(read_value_of_type(cursor, elem_ty, depth + 1)?);
             }
             GgufValue::Array(items)
         }

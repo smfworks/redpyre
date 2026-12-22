@@ -100,7 +100,9 @@ impl GgmlType {
                 self.name()
             )));
         }
-        Ok(n_elements / bs * self.type_size())
+        (n_elements / bs)
+            .checked_mul(self.type_size())
+            .ok_or_else(|| FormatError::Gguf("tensor byte size overflow".into()))
     }
 
     pub fn is_phase1(self) -> bool {

@@ -77,7 +77,7 @@ pub struct SafeTensor {
 
 impl SafeTensor {
     pub fn n_elements(&self) -> usize {
-        self.shape.iter().product()
+        checked_shape_product(&self.shape).unwrap_or(0)
     }
 
     pub fn nbytes(&self) -> usize {
@@ -139,8 +139,10 @@ impl SafetensorsFile {
             }
             let meta: TensorMeta = serde_json::from_value(value)?;
             let dtype = SafeDtype::parse(&meta.dtype)?;
-            let n: usize = meta.shape.iter().product();
-            let expected = n * dtype.size();
+            let n = checked_shape_product(&meta.shape)?;
+            let expected = n
+                .checked_mul(dtype.size())
+                .ok_or_else(|| FormatError::Safetensors("tensor byte size overflow".into()))?;
             let start = meta.data_offsets[0];
             let end = meta.data_offsets[1];
             if end < start || end - start != expected {
@@ -184,8 +186,14 @@ impl SafetensorsFile {
         let t = self
             .tensor(name)
             .ok_or_else(|| FormatError::Safetensors(format!("missing tensor '{name}'")))?;
-        let start = self.data_offset + t.start;
-        let end = self.data_offset + t.end;
+        let start = self
+            .data_offset
+            .checked_add(t.start)
+            .ok_or_else(|| FormatError::Safetensors("tensor start overflow".into()))?;
+        let end = self
+            .data_offset
+            .checked_add(t.end)
+            .ok_or_else(|| FormatError::Safetensors("tensor end overflow".into()))?;
         if end > self.mmap.len() {
             return Err(FormatError::Safetensors(format!(
                 "tensor '{name}' extends past EOF"
@@ -207,4 +215,14 @@ impl SafetensorsFile {
             other => Err(FormatError::UnsupportedDtype(other.name().into())),
         }
     }
+}
+
+fn checked_shape_product(shape: &[usize]) -> Result<usize> {
+    let mut n = 1usize;
+    for &d in shape {
+        n = n
+            .checked_mul(d)
+            .ok_or_else(|| FormatError::Safetensors("shape product overflow".into()))?;
+    }
+    Ok(n)
 }
