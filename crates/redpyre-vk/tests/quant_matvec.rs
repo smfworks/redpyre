@@ -194,6 +194,56 @@ fn mxfp4_and_packed_expert_offset_matvec_parity() {
 }
 
 #[test]
+fn gemm_q8_and_mxfp4_match_repeated_matvec() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let rows = 8usize;
+    let cols = 32usize;
+    let n_tokens = 5usize;
+    let mut vals = Vec::new();
+    for i in 0..(rows * cols) {
+        vals.push(((i % 13) as f32 - 6.0) * 0.05);
+    }
+    let x: Vec<f32> = (0..n_tokens * cols)
+        .map(|i| ((i % 9) as f32 - 4.0) * 0.04)
+        .collect();
+    for (kind, packed) in [
+        (
+            MatvecKind::Q8_0,
+            redpyre_formats::quant::quantize_q8_0(&vals).unwrap(),
+        ),
+        (
+            MatvecKind::Mxfp4,
+            redpyre_formats::quantize_mxfp4(&vals).unwrap(),
+        ),
+    ] {
+        let cpu = redpyre_hal::cpu::CpuBackend::new();
+        let cw = cpu.upload_weight(&packed).unwrap();
+        let cx = cpu.alloc_f32(x.len()).unwrap();
+        cx.write_f32(&x).unwrap();
+        let cy = cpu.alloc_f32(n_tokens * rows).unwrap();
+        cpu.gemm(kind, cw, cx.as_ref(), cy.as_ref(), n_tokens, rows, cols)
+            .unwrap();
+        let vw = vk.upload_weight(&packed).unwrap();
+        let vx = vk.alloc_f32(x.len()).unwrap();
+        vx.write_f32(&x).unwrap();
+        let vy = vk.alloc_f32(n_tokens * rows).unwrap();
+        vk.gemm(kind, vw, vx.as_ref(), vy.as_ref(), n_tokens, rows, cols)
+            .unwrap();
+        let a = cy.as_f32_slice().unwrap();
+        let b = vy.as_f32_slice().unwrap();
+        let mut max = 0.0f32;
+        for i in 0..a.len() {
+            max = max.max((a[i] - b[i]).abs());
+        }
+        assert!(max < 2e-3, "{kind:?} gemm max abs diff {max}");
+        assert!(a.iter().any(|v| v.abs() > 1e-4));
+        vk.release_weight(vw).unwrap();
+    }
+}
+
+#[test]
 fn gemm_matches_repeated_matvec() {
     let Some(vk) = vk() else {
         return;

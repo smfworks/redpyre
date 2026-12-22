@@ -1,5 +1,7 @@
 #version 460
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
 
 layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
@@ -12,6 +14,9 @@ layout(push_constant) uniform PC {
     uint stride;
     uint slot;
     uint kind;
+    uint n_slots;
+    uint x_stride;
+    uint y_stride;
 } pc;
 
 shared float partial[32];
@@ -22,7 +27,21 @@ uint load_u8(uint byte_off) {
     return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
 }
 uint load_u16(uint byte_off) {
-    return load_u8(byte_off) | (load_u8(byte_off + 1u) << 8u);
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo & 0xFFFFu;
+    if (shift == 16u) return lo >> 16u;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return ((lo >> shift) | (hi << (32u - shift))) & 0xFFFFu;
+}
+uint load_u32(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
 }
 float f16_at(uint byte_off) { return unpackHalf2x16(load_u16(byte_off)).x; }
 float e8m0_half(uint e) {
@@ -108,19 +127,58 @@ uint row_bytes() {
 
 void main() {
     uint row = gl_WorkGroupID.x;
+    uint slot = pc.n_slots > 1u ? gl_WorkGroupID.y : pc.slot;
     if (row >= pc.rows) return;
-    uint expert = uint(ids[pc.slot]);
+    uint expert = uint(ids[slot]);
     uint row_off = expert * pc.stride + row * row_bytes();
+    uint x_off = slot * pc.x_stride;
     uint tid = gl_LocalInvocationID.x;
     float acc = 0.0;
-    for (uint c = tid; c < pc.cols; c += 32u) {
-        acc += weight_at(row_off, c) * x[c];
+    if (pc.kind == 7u) {
+        uint n_blocks = pc.cols / 32u;
+        for (uint b = tid; b < n_blocks; b += 32u) {
+            uint base = row_off + b * 17u;
+            float d = e8m0_half(load_u8(base));
+            uint x0 = x_off + b * 32u;
+            for (uint g = 0u; g < 4u; ++g) {
+                uint packed = load_u32(base + 1u + g * 4u);
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint byte = (packed >> (j * 8u)) & 0xFFu;
+                    uint idx = g * 4u + j;
+                    acc += d * float(kvalues[byte & 15u]) * x[x0 + idx];
+                    acc += d * float(kvalues[byte >> 4u]) * x[x0 + idx + 16u];
+                }
+            }
+        }
+    } else if (pc.kind == 3u) {
+        uint n_blocks = pc.cols / 32u;
+        for (uint b = tid; b < n_blocks; b += 32u) {
+            uint base = row_off + b * 34u;
+            float d = unpackHalf2x16(load_u16(base)).x;
+            uint x0 = x_off + b * 32u;
+            for (uint i = 0u; i < 32u; i += 4u) {
+                uint packed = load_u32(base + 2u + i);
+                acc += d * float(bitfieldExtract(int(packed), 0, 8)) * x[x0 + i];
+                acc += d * float(bitfieldExtract(int(packed), 8, 8)) * x[x0 + i + 1u];
+                acc += d * float(bitfieldExtract(int(packed), 16, 8)) * x[x0 + i + 2u];
+                acc += d * float(bitfieldExtract(int(packed), 24, 8)) * x[x0 + i + 3u];
+            }
+        }
+    } else {
+        for (uint c = tid; c < pc.cols; c += 32u) {
+            acc += weight_at(row_off, c) * x[x_off + c];
+        }
     }
-    partial[tid] = acc;
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) {
+        partial[gl_SubgroupID] = acc;
+    }
     barrier();
-    for (uint s = 16u; s > 0u; s >>= 1u) {
-        if (tid < s) partial[tid] += partial[tid + s];
-        barrier();
+    if (tid == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            sum += partial[s];
+        }
+        y[slot * pc.y_stride + row] = sum;
     }
-    if (tid == 0u) y[row] = partial[0];
 }

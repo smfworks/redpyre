@@ -1,5 +1,5 @@
 #version 460
-layout(local_size_x = 1) in;
+layout(local_size_x = 512) in;
 layout(set = 0, binding = 0) readonly buffer Lb { float logits[]; };
 layout(set = 0, binding = 1) readonly buffer Bb { float bias[]; };
 layout(set = 0, binding = 2) buffer Ib { float ids[]; };
@@ -11,22 +11,25 @@ layout(push_constant) uniform PC {
     uint normalize;
     float scale;
 } pc;
+shared float probs[512];
+shared float sel[512];
 void main() {
-    float probs[512];
-    float sel[512];
+    uint i = gl_LocalInvocationID.x;
     uint n = pc.n_expert;
-    for (uint i = 0u; i < n; ++i) {
+    if (i < n) {
         probs[i] = 1.0 / (1.0 + exp(-logits[i]));
         sel[i] = (pc.bias_on_logits != 0u ? logits[i] : probs[i]) + bias[i];
     }
+    barrier();
+    if (i != 0u) return;
     float sum = 0.0;
     for (uint slot = 0u; slot < pc.n_used; ++slot) {
         float best = -3.402823e38;
         uint best_i = 0u;
-        for (uint i = 0u; i < n; ++i) {
+        for (uint e = 0u; e < n; ++e) {
             bool taken = false;
-            for (uint p = 0u; p < slot; ++p) if (uint(ids[p]) == i) taken = true;
-            if (!taken && sel[i] > best) { best = sel[i]; best_i = i; }
+            for (uint p = 0u; p < slot; ++p) if (uint(ids[p]) == e) taken = true;
+            if (!taken && sel[e] > best) { best = sel[e]; best_i = e; }
         }
         ids[slot] = float(best_i);
         weights[slot] = probs[best_i];

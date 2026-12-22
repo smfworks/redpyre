@@ -3,10 +3,8 @@ layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer Tb { float tokens[]; };
 layout(set = 0, binding = 2) buffer Ob { float outv[]; };
-layout(push_constant) uniform PC { uint n_tokens; uint dim; uint kind; } pc;
+layout(push_constant) uniform PC { uint n_tokens; uint dim; uint kind; uint vocab; } pc;
 
-// Reuse the same element dequant as embed_row by including the body inline.
-// This file duplicates the element reader so a prompt can be embedded in one dispatch.
 uint load_u8(uint byte_off) {
     uint word = w[byte_off >> 2u];
     return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
@@ -86,5 +84,9 @@ void main() {
     if (i >= n) return;
     uint tok = uint(tokens[i / pc.dim]);
     uint d = i % pc.dim;
+    if (tok >= pc.vocab) {
+        outv[i] = 0.0;
+        return;
+    }
     outv[i] = dequant_at(tok * pc.dim + d);
 }

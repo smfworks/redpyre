@@ -213,8 +213,24 @@ pub trait ComputeBackend: Send + Sync {
         rows: usize,
         cols: usize,
     ) -> Result<()> {
+        self.gemm_at(kind, weights, 0, x, y, n_tokens, rows, cols)
+    }
+
+    /// Batched matmul against a packed slice. Default loops `matvec_at`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_at(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        byte_offset: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
         if n_tokens == 1 {
-            return self.matvec(kind, weights, x, y, rows, cols);
+            return self.matvec_at(kind, weights, byte_offset, x, y, rows, cols);
         }
         let xv = x.as_f32_slice()?;
         let mut out = vec![0.0f32; n_tokens * rows];
@@ -223,7 +239,7 @@ pub trait ComputeBackend: Send + Sync {
             let xb = self.alloc_f32(cols)?;
             xb.write_f32(xt)?;
             let yb = self.alloc_f32(rows)?;
-            self.matvec(kind, weights, xb.as_ref(), yb.as_ref(), rows, cols)?;
+            self.matvec_at(kind, weights, byte_offset, xb.as_ref(), yb.as_ref(), rows, cols)?;
             let yt = yb.as_f32_slice()?;
             out[t * rows..(t + 1) * rows].copy_from_slice(&yt);
         }
@@ -619,5 +635,89 @@ pub trait ComputeBackend: Send + Sync {
         Err(crate::error::HalError::Message(
             "copy_slice is not implemented for this backend".into(),
         ))
+    }
+
+    fn rmsnorm_rows(
+        &self,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        for r in 0..rows {
+            let xr = self.alloc_f32(cols)?;
+            self.copy_slice(x, r * cols, xr.as_ref(), 0, cols)?;
+            let yr = self.alloc_f32(cols)?;
+            self.rmsnorm_buf(xr.as_ref(), weight, yr.as_ref(), cols, eps)?;
+            self.copy_slice(yr.as_ref(), 0, y, r * cols, cols)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_id_n(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        ids: &dyn Buffer,
+        n_slots: usize,
+        stride: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+        x_stride: usize,
+        y_stride: usize,
+    ) -> Result<()> {
+        for slot in 0..n_slots {
+            let xs = self.alloc_f32(cols)?;
+            self.copy_slice(x, slot * x_stride, xs.as_ref(), 0, cols)?;
+            let ys = self.alloc_f32(rows)?;
+            self.matvec_id(kind, weights, ids, slot, stride, xs.as_ref(), ys.as_ref(), rows, cols)?;
+            self.copy_slice(ys.as_ref(), 0, y, slot * y_stride, rows)?;
+        }
+        Ok(())
+    }
+
+    fn gather_rows(
+        &self,
+        src: &dyn Buffer,
+        idx: &dyn Buffer,
+        dst: &dyn Buffer,
+        n: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let s = src.as_f32_slice()?;
+        let ids = idx.as_f32_slice()?;
+        let mut out = vec![0.0f32; n * dim];
+        for i in 0..n {
+            let row = ids[i] as usize;
+            out[i * dim..(i + 1) * dim].copy_from_slice(&s[row * dim..(row + 1) * dim]);
+        }
+        dst.write_f32(&out)
+    }
+
+    fn scatter_add_rows(
+        &self,
+        dst: &dyn Buffer,
+        src: &dyn Buffer,
+        idx: &dyn Buffer,
+        scale: &dyn Buffer,
+        n: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let mut d = dst.as_f32_slice()?;
+        let s = src.as_f32_slice()?;
+        let ids = idx.as_f32_slice()?;
+        let w = scale.as_f32_slice()?;
+        for i in 0..n {
+            let row = ids[i] as usize;
+            for c in 0..dim {
+                d[row * dim + c] += w[i] * s[i * dim + c];
+            }
+        }
+        dst.write_f32(&d)
     }
 }

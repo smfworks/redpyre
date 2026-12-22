@@ -1047,6 +1047,213 @@ fn nemochonk_device_ops_match_cpu() {
 }
 
 #[test]
+fn nemochonk_new_ops_match_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+
+    let dim = 32usize;
+    let vocab = 4usize;
+    let mut table = Vec::new();
+    for t in 0..vocab {
+        for d in 0..dim {
+            table.push(((t * 3 + d) as f32 - 8.0) * 0.05);
+        }
+    }
+    let packed = redpyre_formats::quant::quantize_q8_0(&table).unwrap();
+    let ct = cpu.upload_weight(&packed).unwrap();
+    let vt = vk.upload_weight(&packed).unwrap();
+    let cout = cpu.alloc_f32(dim).unwrap();
+    let vout = vk.alloc_f32(dim).unwrap();
+    cpu.embed(MatvecKind::Q8_0, ct, 2, cout.as_ref(), dim, vocab)
+        .unwrap();
+    vk.embed(MatvecKind::Q8_0, vt, 2, vout.as_ref(), dim, vocab)
+        .unwrap();
+    assert_vk_matches_cpu(
+        &cout.as_f32_slice().unwrap(),
+        &vout.as_f32_slice().unwrap(),
+    );
+
+    let ids = [0.0f32, 3.0, 1.0];
+    let cids = cpu.alloc_f32(3).unwrap();
+    let vids = vk.alloc_f32(3).unwrap();
+    cids.write_f32(&ids).unwrap();
+    vids.write_f32(&ids).unwrap();
+    let crows = cpu.alloc_f32(3 * dim).unwrap();
+    let vrows = vk.alloc_f32(3 * dim).unwrap();
+    cpu.embed_rows(
+        MatvecKind::Q8_0,
+        ct,
+        cids.as_ref(),
+        crows.as_ref(),
+        3,
+        dim,
+        vocab,
+    )
+    .unwrap();
+    vk.embed_rows(
+        MatvecKind::Q8_0,
+        vt,
+        vids.as_ref(),
+        vrows.as_ref(),
+        3,
+        dim,
+        vocab,
+    )
+    .unwrap();
+    assert_vk_matches_cpu(
+        &crows.as_f32_slice().unwrap(),
+        &vrows.as_f32_slice().unwrap(),
+    );
+
+    let rows = 4usize;
+    let cols = 32usize;
+    let experts = 3usize;
+    let mut vals = Vec::new();
+    for i in 0..(experts * rows * cols) {
+        vals.push(((i % 11) as f32 - 5.0) * 0.04);
+    }
+    let packed_w = redpyre_formats::quantize_mxfp4(&vals).unwrap();
+    let stride = packed_w.len() / experts;
+    let x: Vec<f32> = (0..cols).map(|i| ((i as f32) - 10.0) * 0.03).collect();
+    let idv = [2.0f32];
+    let cw = cpu.upload_weight(&packed_w).unwrap();
+    let vw = vk.upload_weight(&packed_w).unwrap();
+    let cx = cpu.alloc_f32(cols).unwrap();
+    let vx = vk.alloc_f32(cols).unwrap();
+    cx.write_f32(&x).unwrap();
+    vx.write_f32(&x).unwrap();
+    let cid = cpu.alloc_f32(1).unwrap();
+    let vid = vk.alloc_f32(1).unwrap();
+    cid.write_f32(&idv).unwrap();
+    vid.write_f32(&idv).unwrap();
+    let cy = cpu.alloc_f32(rows).unwrap();
+    let vy = vk.alloc_f32(rows).unwrap();
+    cpu.matvec_id(
+        MatvecKind::Mxfp4,
+        cw,
+        cid.as_ref(),
+        0,
+        stride,
+        cx.as_ref(),
+        cy.as_ref(),
+        rows,
+        cols,
+    )
+    .unwrap();
+    vk.matvec_id(
+        MatvecKind::Mxfp4,
+        vw,
+        vid.as_ref(),
+        0,
+        stride,
+        vx.as_ref(),
+        vy.as_ref(),
+        rows,
+        cols,
+    )
+    .unwrap();
+    assert_vk_matches_cpu(&cy.as_f32_slice().unwrap(), &vy.as_f32_slice().unwrap());
+
+    let src: Vec<f32> = (0..12).map(|i| i as f32 * 0.25).collect();
+    let cs = cpu.alloc_f32(12).unwrap();
+    let vs = vk.alloc_f32(12).unwrap();
+    cs.write_f32(&src).unwrap();
+    vs.write_f32(&src).unwrap();
+    let cd = cpu.alloc_f32(8).unwrap();
+    let vd = vk.alloc_f32(8).unwrap();
+    cd.write_f32(&[0.0; 8]).unwrap();
+    vd.write_f32(&[0.0; 8]).unwrap();
+    cpu.pack_heads(cs.as_ref(), cd.as_ref(), 2, 6, 4).unwrap();
+    vk.pack_heads(vs.as_ref(), vd.as_ref(), 2, 6, 4).unwrap();
+    assert_vk_matches_cpu(&cd.as_f32_slice().unwrap(), &vd.as_f32_slice().unwrap());
+
+    let a = vec![1.0f32, 2.0, 3.0, 4.0];
+    let b = vec![0.5f32, -1.0, 2.0, 0.25];
+    let w = vec![0.2f32, 0.7];
+    let ca = cpu.alloc_f32(4).unwrap();
+    let cb = cpu.alloc_f32(4).unwrap();
+    let cwgt = cpu.alloc_f32(2).unwrap();
+    let co = cpu.alloc_f32(4).unwrap();
+    ca.write_f32(&a).unwrap();
+    cb.write_f32(&b).unwrap();
+    cwgt.write_f32(&w).unwrap();
+    cpu.add_scaled_slot(ca.as_ref(), cb.as_ref(), cwgt.as_ref(), 1, co.as_ref(), 4)
+        .unwrap();
+    let va = vk.alloc_f32(4).unwrap();
+    let vb = vk.alloc_f32(4).unwrap();
+    let vwgt = vk.alloc_f32(2).unwrap();
+    let vo = vk.alloc_f32(4).unwrap();
+    va.write_f32(&a).unwrap();
+    vb.write_f32(&b).unwrap();
+    vwgt.write_f32(&w).unwrap();
+    vk.add_scaled_slot(va.as_ref(), vb.as_ref(), vwgt.as_ref(), 1, vo.as_ref(), 4)
+        .unwrap();
+    assert_vk_matches_cpu(&co.as_f32_slice().unwrap(), &vo.as_f32_slice().unwrap());
+
+    let cz = cpu.alloc_f32(4).unwrap();
+    let vz = vk.alloc_f32(4).unwrap();
+    cz.write_f32(&[9.0, 8.0, 7.0, 6.0]).unwrap();
+    vz.write_f32(&[9.0, 8.0, 7.0, 6.0]).unwrap();
+    cpu.fill_zero(cz.as_ref(), 4).unwrap();
+    vk.fill_zero(vz.as_ref(), 4).unwrap();
+    assert_eq!(cz.as_f32_slice().unwrap(), vec![0.0; 4]);
+    assert_eq!(vz.as_f32_slice().unwrap(), vec![0.0; 4]);
+
+    cpu.release_weight(ct).unwrap();
+    vk.release_weight(vt).unwrap();
+    cpu.release_weight(cw).unwrap();
+    vk.release_weight(vw).unwrap();
+}
+
+#[test]
+fn embed_rows_rejects_out_of_range_token() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let dim = 32usize;
+    let vocab = 2usize;
+    let table: Vec<f32> = (0..vocab * dim).map(|i| i as f32 * 0.01).collect();
+    let packed = redpyre_formats::quant::quantize_q8_0(&table).unwrap();
+    let w = vk.upload_weight(&packed).unwrap();
+    let ids = vk.alloc_f32(1).unwrap();
+    ids.write_f32(&[9.0]).unwrap();
+    let out = vk.alloc_f32(dim).unwrap();
+    vk.embed_rows(MatvecKind::Q8_0, w, ids.as_ref(), out.as_ref(), 1, dim, vocab)
+        .unwrap();
+    let got = out.as_f32_slice().unwrap();
+    assert!(
+        got.iter().all(|v| *v == 0.0),
+        "out-of-range embed_rows must not read past the table, got {got:?}"
+    );
+    vk.release_weight(w).unwrap();
+}
+
+#[test]
+fn recycled_descriptor_sets_survive_buffer_drop() {
+    let Some(be) = vk() else {
+        return;
+    };
+    let wdata = vec![1.0f32; 8];
+    let w = be.upload_weight(&f32_bytes(&wdata)).unwrap();
+    {
+        let x = be.alloc_f32(4).unwrap();
+        x.write_f32(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let y = be.alloc_f32(4).unwrap();
+        be.rmsnorm(x.as_ref(), w, y.as_ref(), 1, 4, 1e-6).unwrap();
+        let _ = y.as_f32_slice().unwrap();
+    }
+    let x = be.alloc_f32(4).unwrap();
+    x.write_f32(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+    let y = be.alloc_f32(4).unwrap();
+    be.rmsnorm(x.as_ref(), w, y.as_ref(), 1, 4, 1e-6).unwrap();
+    let got = y.as_f32_slice().unwrap();
+    assert!(got.iter().any(|v| v.abs() > 1e-6));
+    be.release_weight(w).unwrap();
+}
+
+#[test]
 fn buffer_can_outlive_backend_without_use_after_free() {
     let Some(be) = vk() else {
         return;

@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 
 use ash::vk::Handle;
 use ash::{vk, Device, Entry, Instance};
-use redpyre_formats::{dequantize_tensor, GgmlType};
 use redpyre_hal::error::{HalError, Result};
 use redpyre_hal::ops::{
     AttentionGqa, BackendInfo, Buffer, ComputeBackend, MatvecKind, RopeKind, RopeParams,
@@ -59,6 +58,15 @@ const SHADER_MUL_BUF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mul_buf.
 const SHADER_MATVEC_ID: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_id.spv"));
 const SHADER_PACK_HEADS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pack_heads.spv"));
 const SHADER_EMBED_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/embed_rows.spv"));
+const SHADER_GEMM_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_0.spv"));
+const SHADER_GEMM_MXFP4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4.spv"));
+const SHADER_GATHER_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gather_rows.spv"));
+const SHADER_SCATTER_ADD_ROWS: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/scatter_add_rows.spv"));
+
+fn as_u32(v: usize, what: &str) -> Result<u32> {
+    u32::try_from(v).map_err(|_| HalError::Shape(format!("{what} {v} exceeds u32")))
+}
 
 struct RecordState {
     cmd: vk::CommandBuffer,
@@ -98,12 +106,32 @@ impl AllocState {
             return Ok(());
         }
         let result = unsafe { self.flush_recorded(&mut rec) };
-        let recycled = std::mem::take(&mut rec.pending_sets);
-        for (layout, set) in recycled {
-            rec.free_sets.entry(layout.as_raw()).or_default().push(set);
+        if result.is_ok() {
+            let recycled = std::mem::take(&mut rec.pending_sets);
+            for (layout, set) in recycled {
+                rec.free_sets.entry(layout.as_raw()).or_default().push(set);
+            }
+        } else {
+            // The fence wait failed, so the GPU may still own these sets.
+            rec.pending_sets.clear();
+            rec.free_sets.clear();
         }
         rec.recording = false;
         result
+    }
+
+    fn invalidate_sets(&self) {
+        let _ = self.flush();
+        if let Ok(mut rec) = self.record.lock() {
+            rec.free_sets.clear();
+            rec.pending_sets.clear();
+            unsafe {
+                let _ = self.device.reset_descriptor_pool(
+                    self.descriptor_pool,
+                    vk::DescriptorPoolResetFlags::empty(),
+                );
+            }
+        }
     }
 
     unsafe fn flush_recorded(&self, rec: &mut RecordState) -> Result<()> {
@@ -172,6 +200,7 @@ impl Drop for VkBuf {
             self.state.device.free_memory(self.memory, None);
         }
         self.state.live.fetch_sub(1, Ordering::SeqCst);
+        self.state.invalidate_sets();
     }
 }
 
@@ -255,6 +284,10 @@ struct Pipelines {
     matvec_id: Pipe,
     pack_heads: Pipe,
     embed_rows: Pipe,
+    gemm_q8: Pipe,
+    gemm_mxfp4: Pipe,
+    gather_rows: Pipe,
+    scatter_add_rows: Pipe,
 }
 
 struct Pipe {
@@ -492,7 +525,7 @@ impl VulkanBackend {
             hc_write: create_pipe(&device, SHADER_HC_WRITE, 5, 8)?,
             elem: create_pipe(&device, SHADER_ELEM, 1, 12)?,
             softplus: create_pipe(&device, SHADER_SOFTPLUS, 3, 8)?,
-            rms_buf: create_pipe(&device, SHADER_RMS_BUF, 3, 8)?,
+            rms_buf: create_pipe(&device, SHADER_RMS_BUF, 3, 12)?,
             layernorm: create_pipe(&device, SHADER_LAYERNORM, 4, 8)?,
             l2: create_pipe(&device, SHADER_L2, 1, 12)?,
             gated_rms: create_pipe(&device, SHADER_GATED_RMS, 4, 16)?,
@@ -511,9 +544,13 @@ impl VulkanBackend {
             scale_buf: create_pipe(&device, SHADER_SCALE_BUF, 1, 8)?,
             silu_buf: create_pipe(&device, SHADER_SILU_BUF, 1, 4)?,
             mul_buf: create_pipe(&device, SHADER_MUL_BUF, 3, 4)?,
-            matvec_id: create_pipe(&device, SHADER_MATVEC_ID, 4, 20)?,
+            matvec_id: create_pipe(&device, SHADER_MATVEC_ID, 4, 32)?,
             pack_heads: create_pipe(&device, SHADER_PACK_HEADS, 2, 12)?,
-            embed_rows: create_pipe(&device, SHADER_EMBED_ROWS, 3, 12)?,
+            embed_rows: create_pipe(&device, SHADER_EMBED_ROWS, 3, 16)?,
+            gemm_q8: create_pipe(&device, SHADER_GEMM_Q8, 3, 16)?,
+            gemm_mxfp4: create_pipe(&device, SHADER_GEMM_MXFP4, 3, 16)?,
+            gather_rows: create_pipe(&device, SHADER_GATHER_ROWS, 3, 8)?,
+            scatter_add_rows: create_pipe(&device, SHADER_SCATTER_ADD_ROWS, 4, 8)?,
         };
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
@@ -905,6 +942,10 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.matvec_id);
             destroy_pipe(&self.device, &self.pipelines.pack_heads);
             destroy_pipe(&self.device, &self.pipelines.embed_rows);
+            destroy_pipe(&self.device, &self.pipelines.gemm_q8);
+            destroy_pipe(&self.device, &self.pipelines.gemm_mxfp4);
+            destroy_pipe(&self.device, &self.pipelines.gather_rows);
+            destroy_pipe(&self.device, &self.pipelines.scatter_add_rows);
         }
     }
 }
@@ -1078,19 +1119,6 @@ fn spirv_words(bytes: &[u8]) -> Result<Vec<u32>> {
         .collect())
 }
 
-fn kind_dtype(kind: MatvecKind) -> GgmlType {
-    match kind {
-        MatvecKind::F32 => GgmlType::F32,
-        MatvecKind::F16 => GgmlType::F16,
-        MatvecKind::Bf16 => GgmlType::Bf16,
-        MatvecKind::Q8_0 => GgmlType::Q8_0,
-        MatvecKind::Q4K => GgmlType::Q4K,
-        MatvecKind::Q5K => GgmlType::Q5K,
-        MatvecKind::Q6K => GgmlType::Q6K,
-        MatvecKind::Mxfp4 => GgmlType::Mxfp4,
-    }
-}
-
 // ComputeBackend impl is completed after HAL cookie lands.
 impl ComputeBackend for VulkanBackend {
     fn info(&self) -> BackendInfo {
@@ -1142,6 +1170,7 @@ impl ComputeBackend for VulkanBackend {
             }
             self.alloc.live.fetch_sub(1, Ordering::SeqCst);
         }
+        self.alloc.invalidate_sets();
         Ok(())
     }
 
@@ -1367,49 +1396,86 @@ impl ComputeBackend for VulkanBackend {
         rows: usize,
         cols: usize,
     ) -> Result<()> {
+        self.gemm_at(kind, weights, 0, x, y, n_tokens, rows, cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_at(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        byte_offset: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
         if n_tokens <= 1 {
-            return self.matvec(kind, weights, x, y, rows, cols);
+            return self.matvec_at(kind, weights, byte_offset, x, y, rows, cols);
         }
-        let f32_handle;
-        let (gemm_kind, gemm_w) = if kind == MatvecKind::F32 {
-            (kind, weights)
+        let kind = if kind == MatvecKind::Bf16 {
+            MatvecKind::F32
         } else {
-            let bytes = self.weight_bytes(weights)?;
-            let dtype = kind_dtype(kind);
-            let f = dequantize_tensor(dtype, &bytes, rows * cols)
-                .map_err(|e| HalError::Message(e.to_string()))?;
-            let raw: Vec<u8> = f.iter().flat_map(|v| v.to_le_bytes()).collect();
-            f32_handle = self.upload_weight(&raw)?;
-            (MatvecKind::F32, f32_handle)
+            kind
         };
-        let _ = gemm_kind;
-        let wb = self.weight_buf(gemm_w)?;
-        let mut pc = Vec::new();
-        pc.extend_from_slice(&(n_tokens as u32).to_le_bytes());
-        pc.extend_from_slice(&(rows as u32).to_le_bytes());
-        pc.extend_from_slice(&(cols as u32).to_le_bytes());
-        let gx = if self.pipelines.gemm_coop {
-            rows.div_ceil(16) as u32
-        } else {
-            rows as u32
-        };
-        let gy = if self.pipelines.gemm_coop {
-            n_tokens.div_ceil(16) as u32
-        } else {
-            n_tokens as u32
-        };
-        let result = self.dispatch(
-            &self.pipelines.gemm_f32,
-            &[wb, self.lookup(x)?, self.lookup(y)?],
-            &pc,
-            gx,
-            gy,
-            1,
-        );
-        if kind != MatvecKind::F32 {
-            let _ = self.release_weight(gemm_w);
+        match kind {
+            MatvecKind::Q8_0 | MatvecKind::Mxfp4 => {
+                let pipe = if kind == MatvecKind::Q8_0 {
+                    &self.pipelines.gemm_q8
+                } else {
+                    &self.pipelines.gemm_mxfp4
+                };
+                let mut pc = Vec::new();
+                pc.extend_from_slice(&as_u32(n_tokens, "gemm n_tokens")?.to_le_bytes());
+                pc.extend_from_slice(&as_u32(rows, "gemm rows")?.to_le_bytes());
+                pc.extend_from_slice(&as_u32(cols, "gemm cols")?.to_le_bytes());
+                pc.extend_from_slice(&as_u32(byte_offset, "gemm offset")?.to_le_bytes());
+                self.dispatch(
+                    pipe,
+                    &[self.weight_buf(weights)?, self.lookup(x)?, self.lookup(y)?],
+                    &pc,
+                    as_u32(rows, "gemm rows")?,
+                    as_u32(n_tokens.div_ceil(8), "gemm tiles")?,
+                    1,
+                )
+            }
+            MatvecKind::F32 if byte_offset == 0 => {
+                let wb = self.weight_buf(weights)?;
+                let mut pc = Vec::new();
+                pc.extend_from_slice(&as_u32(n_tokens, "gemm n_tokens")?.to_le_bytes());
+                pc.extend_from_slice(&as_u32(rows, "gemm rows")?.to_le_bytes());
+                pc.extend_from_slice(&as_u32(cols, "gemm cols")?.to_le_bytes());
+                let gx = if self.pipelines.gemm_coop {
+                    rows.div_ceil(16) as u32
+                } else {
+                    rows as u32
+                };
+                let gy = if self.pipelines.gemm_coop {
+                    n_tokens.div_ceil(16) as u32
+                } else {
+                    n_tokens as u32
+                };
+                self.dispatch(
+                    &self.pipelines.gemm_f32,
+                    &[wb, self.lookup(x)?, self.lookup(y)?],
+                    &pc,
+                    gx,
+                    gy,
+                    1,
+                )
+            }
+            _ => {
+                for t in 0..n_tokens {
+                    let xt = self.alloc_f32(cols)?;
+                    self.copy_slice(x, t * cols, xt.as_ref(), 0, cols)?;
+                    let yt = self.alloc_f32(rows)?;
+                    self.matvec_at(kind, weights, byte_offset, xt.as_ref(), yt.as_ref(), rows, cols)?;
+                    self.copy_slice(yt.as_ref(), 0, y, t * rows, rows)?;
+                }
+                Ok(())
+            }
         }
-        result
     }
 
     fn add(&self, a: &dyn Buffer, b: &dyn Buffer, out: &dyn Buffer, n: usize) -> Result<()> {
@@ -1549,14 +1615,27 @@ impl ComputeBackend for VulkanBackend {
         cols: usize,
         eps: f32,
     ) -> Result<()> {
+        self.rmsnorm_rows(x, weight, y, 1, cols, eps)
+    }
+
+    fn rmsnorm_rows(
+        &self,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
         let mut pc = Vec::new();
-        pc.extend_from_slice(&(cols as u32).to_le_bytes());
+        pc.extend_from_slice(&as_u32(cols, "rmsnorm cols")?.to_le_bytes());
         pc.extend_from_slice(&eps.to_le_bytes());
+        pc.extend_from_slice(&as_u32(rows.max(1), "rmsnorm rows")?.to_le_bytes());
         self.dispatch(
             &self.pipelines.rms_buf,
             &[self.lookup(x)?, self.lookup(weight)?, self.lookup(y)?],
             &pc,
-            1,
+            as_u32(rows.max(1), "rmsnorm rows")?,
             1,
             1,
         )
@@ -1972,38 +2051,28 @@ impl ComputeBackend for VulkanBackend {
         rows: usize,
         cols: usize,
     ) -> Result<()> {
-        let kind_id = match kind {
-            MatvecKind::F32 => 0u32,
-            MatvecKind::F16 => 1,
-            MatvecKind::Bf16 => 2,
-            MatvecKind::Q8_0 => 3,
-            MatvecKind::Q4K => 4,
-            MatvecKind::Q5K => 5,
-            MatvecKind::Q6K => 6,
-            MatvecKind::Mxfp4 => 7,
-        };
-        let mut pc = Vec::new();
-        for v in [
-            rows as u32,
-            cols as u32,
-            stride as u32,
-            slot as u32,
-            kind_id,
-        ] {
-            pc.extend_from_slice(&v.to_le_bytes());
-        }
-        self.dispatch(
-            &self.pipelines.matvec_id,
-            &[
-                self.weight_buf(weights)?,
-                self.lookup(x)?,
-                self.lookup(y)?,
-                self.lookup(ids)?,
-            ],
-            &pc,
-            rows as u32,
-            1,
-            1,
+        self.dispatch_matvec_id(
+            kind, weights, ids, slot, 1, stride, x, y, rows, cols, 0, rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matvec_id_n(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        ids: &dyn Buffer,
+        n_slots: usize,
+        stride: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+        x_stride: usize,
+        y_stride: usize,
+    ) -> Result<()> {
+        self.dispatch_matvec_id(
+            kind, weights, ids, 0, n_slots, stride, x, y, rows, cols, x_stride, y_stride,
         )
     }
 
@@ -2045,7 +2114,6 @@ impl ComputeBackend for VulkanBackend {
         dim: usize,
         vocab: usize,
     ) -> Result<()> {
-        let _ = vocab;
         let kind_id = match kind {
             MatvecKind::F32 => 0u32,
             MatvecKind::F16 => 1,
@@ -2057,9 +2125,10 @@ impl ComputeBackend for VulkanBackend {
             MatvecKind::Mxfp4 => 7,
         };
         let mut pc = Vec::new();
-        pc.extend_from_slice(&(n_tokens as u32).to_le_bytes());
-        pc.extend_from_slice(&(dim as u32).to_le_bytes());
+        pc.extend_from_slice(&as_u32(n_tokens, "embed_rows n_tokens")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(dim, "embed_rows dim")?.to_le_bytes());
         pc.extend_from_slice(&kind_id.to_le_bytes());
+        pc.extend_from_slice(&as_u32(vocab, "embed_rows vocab")?.to_le_bytes());
         let n = n_tokens * dim;
         self.dispatch(
             &self.pipelines.embed_rows,
@@ -2181,6 +2250,112 @@ impl ComputeBackend for VulkanBackend {
             &pc,
             n.div_ceil(64) as u32,
             1,
+            1,
+        )
+    }
+
+    fn gather_rows(
+        &self,
+        src: &dyn Buffer,
+        idx: &dyn Buffer,
+        dst: &dyn Buffer,
+        n: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&as_u32(n, "gather n")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(dim, "gather dim")?.to_le_bytes());
+        let total = n.saturating_mul(dim);
+        self.dispatch(
+            &self.pipelines.gather_rows,
+            &[self.lookup(src)?, self.lookup(idx)?, self.lookup(dst)?],
+            &pc,
+            total.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
+    fn scatter_add_rows(
+        &self,
+        dst: &dyn Buffer,
+        src: &dyn Buffer,
+        idx: &dyn Buffer,
+        scale: &dyn Buffer,
+        n: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&as_u32(n, "scatter n")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(dim, "scatter dim")?.to_le_bytes());
+        let total = n.saturating_mul(dim);
+        self.dispatch(
+            &self.pipelines.scatter_add_rows,
+            &[
+                self.lookup(dst)?,
+                self.lookup(src)?,
+                self.lookup(idx)?,
+                self.lookup(scale)?,
+            ],
+            &pc,
+            total.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+}
+
+impl VulkanBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_matvec_id(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        ids: &dyn Buffer,
+        slot: usize,
+        n_slots: usize,
+        stride: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+        x_stride: usize,
+        y_stride: usize,
+    ) -> Result<()> {
+        let kind_id = match kind {
+            MatvecKind::F32 => 0u32,
+            MatvecKind::F16 => 1,
+            MatvecKind::Bf16 => 2,
+            MatvecKind::Q8_0 => 3,
+            MatvecKind::Q4K => 4,
+            MatvecKind::Q5K => 5,
+            MatvecKind::Q6K => 6,
+            MatvecKind::Mxfp4 => 7,
+        };
+        let mut pc = Vec::new();
+        for v in [
+            as_u32(rows, "matvec_id rows")?,
+            as_u32(cols, "matvec_id cols")?,
+            as_u32(stride, "matvec_id stride")?,
+            as_u32(slot, "matvec_id slot")?,
+            kind_id,
+            as_u32(n_slots.max(1), "matvec_id slots")?,
+            as_u32(x_stride, "matvec_id x_stride")?,
+            as_u32(y_stride, "matvec_id y_stride")?,
+        ] {
+            pc.extend_from_slice(&v.to_le_bytes());
+        }
+        self.dispatch(
+            &self.pipelines.matvec_id,
+            &[
+                self.weight_buf(weights)?,
+                self.lookup(x)?,
+                self.lookup(y)?,
+                self.lookup(ids)?,
+            ],
+            &pc,
+            as_u32(rows, "matvec_id rows")?,
+            as_u32(n_slots.max(1), "matvec_id slots")?,
             1,
         )
     }

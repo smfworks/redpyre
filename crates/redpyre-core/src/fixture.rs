@@ -427,7 +427,28 @@ pub fn tiny_nemochonk_gguf_bytes() -> Vec<u8> {
     tiny_nemochonk_gguf_bytes_decay(0.0)
 }
 
+/// Same tiny graph, with expert matrices stored as BF16 so bind expands them to F32.
+pub fn tiny_nemochonk_gguf_bytes_bf16_experts() -> Vec<u8> {
+    tiny_nemochonk_gguf_bytes_ex(0.0, ExpertStore::Bf16)
+}
+
+/// Same values as the BF16 expert fixture, stored as F32. Used as the stride reference.
+pub fn tiny_nemochonk_gguf_bytes_f32_experts() -> Vec<u8> {
+    tiny_nemochonk_gguf_bytes_ex(0.0, ExpertStore::F32)
+}
+
 pub fn tiny_nemochonk_gguf_bytes_decay(decay_min: f32) -> Vec<u8> {
+    tiny_nemochonk_gguf_bytes_ex(decay_min, ExpertStore::Mxfp4)
+}
+
+#[derive(Clone, Copy)]
+enum ExpertStore {
+    Mxfp4,
+    Bf16,
+    F32,
+}
+
+fn tiny_nemochonk_gguf_bytes_ex(decay_min: f32, experts: ExpertStore) -> Vec<u8> {
     let n_vocab = 128usize;
     let n_embd = 128usize;
     let n_layer = 4usize;
@@ -805,19 +826,21 @@ pub fn tiny_nemochonk_gguf_bytes_decay(decay_min: f32) -> Vec<u8> {
                 0.04,
             );
             add_norm(&mut w, &format!("blk.{i}.ffn_routed_norm.weight"), latent);
-            add_mxfp4(
+            add_experts(
                 &mut w,
                 &format!("blk.{i}.ffn_up_exps.weight"),
                 &[latent as u64, exp_ff as u64, n_expert as u64],
                 &mut rng,
                 0.05,
+                experts,
             );
-            add_mxfp4(
+            add_experts(
                 &mut w,
                 &format!("blk.{i}.ffn_down_exps.weight"),
                 &[exp_ff as u64, latent as u64, n_expert as u64],
                 &mut rng,
                 0.05,
+                experts,
             );
             add_q8(
                 &mut w,
@@ -882,6 +905,30 @@ fn add_q8(w: &mut GgufWriter, name: &str, dims: &[u64], rng: &mut Lcg, scale: f3
     }
     let data = redpyre_formats::quant::quantize_q8_0(&vals).expect("q8 fixture");
     w.add_tensor(name, dims.to_vec(), GgmlType::Q8_0, data);
+}
+
+fn add_experts(
+    w: &mut GgufWriter,
+    name: &str,
+    dims: &[u64],
+    rng: &mut Lcg,
+    scale: f32,
+    store: ExpertStore,
+) {
+    match store {
+        ExpertStore::Mxfp4 => add_mxfp4(w, name, dims, rng, scale),
+        ExpertStore::Bf16 => add_bf16(w, name, dims, rng, scale),
+        ExpertStore::F32 => {
+            // Match the BF16 fixture: round each value through BF16, then store F32.
+            let n: usize = dims.iter().product::<u64>() as usize;
+            let mut data = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                let v = half::bf16::from_f32(rng.f32() * scale).to_f32();
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            w.add_tensor(name, dims.to_vec(), GgmlType::F32, data);
+        }
+    }
 }
 
 fn add_mxfp4(w: &mut GgufWriter, name: &str, dims: &[u64], rng: &mut Lcg, scale: f32) {

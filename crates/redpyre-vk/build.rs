@@ -47,6 +47,10 @@ const SHADERS: &[&str] = &[
     "matvec_id",
     "pack_heads",
     "embed_rows",
+    "gemm_q8_0",
+    "gemm_mxfp4",
+    "gather_rows",
+    "scatter_add_rows",
 ];
 
 fn main() {

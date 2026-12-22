@@ -15,6 +15,12 @@ const SHADERS: &[&str] = &[
     "matvec_q6_k",
     "matvec_mxfp4",
     "gemm_f32_fallback",
+    "gemm_q8_0",
+    "gemm_mxfp4",
+    "matvec_id",
+    "moe_route",
+    "embed_rows",
+    "rmsnorm_buf",
 ];
 
 fn manifest() -> PathBuf {

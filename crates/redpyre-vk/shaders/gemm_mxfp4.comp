@@ -1,0 +1,83 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint rows;
+    uint cols;
+    uint w_off;
+} pc;
+
+const uint TILE = 8u;
+shared float partial[8 * 32];
+const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+
+uint load_u8(uint byte_off) {
+    uint word = w[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+uint load_u32(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+float e8m0_half(uint e) {
+    uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
+    return uintBitsToFloat(bits);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tok0 = gl_WorkGroupID.y * TILE;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint n_blocks = pc.cols / 32u;
+    uint row_off = pc.w_off + row * n_blocks * 17u;
+    float acc[8];
+    for (uint t = 0u; t < TILE; ++t) acc[t] = 0.0;
+    for (uint b = tid; b < n_blocks; b += 32u) {
+        uint base = row_off + b * 17u;
+        float d = e8m0_half(load_u8(base));
+        float wv[32];
+        for (uint g = 0u; g < 4u; ++g) {
+            uint packed = load_u32(base + 1u + g * 4u);
+            for (uint j = 0u; j < 4u; ++j) {
+                uint byte = (packed >> (j * 8u)) & 0xFFu;
+                uint idx = g * 4u + j;
+                wv[idx] = d * float(kvalues[byte & 15u]);
+                wv[idx + 16u] = d * float(kvalues[byte >> 4u]);
+            }
+        }
+        uint x0 = b * 32u;
+        for (uint t = 0u; t < TILE; ++t) {
+            uint tok = tok0 + t;
+            if (tok < pc.n_tokens) {
+                uint xo = tok * pc.cols + x0;
+                for (uint j = 0u; j < 32u; ++j) acc[t] += wv[j] * x[xo + j];
+            }
+        }
+    }
+    for (uint t = 0u; t < TILE; ++t) {
+        float sum = subgroupAdd(acc[t]);
+        if (gl_SubgroupInvocationID == 0u) partial[t * 32u + gl_SubgroupID] = sum;
+    }
+    barrier();
+    if (tid == 0u) {
+        for (uint t = 0u; t < TILE; ++t) {
+            uint tok = tok0 + t;
+            if (tok < pc.n_tokens) {
+                float sum = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[t * 32u + s];
+                y[tok * pc.rows + row] = sum;
+            }
+        }
+    }
+}

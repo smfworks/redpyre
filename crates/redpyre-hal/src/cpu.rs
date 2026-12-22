@@ -344,6 +344,21 @@ impl ComputeBackend for CpuBackend {
         rows: usize,
         cols: usize,
     ) -> Result<()> {
+        self.gemm_at(kind, weights, 0, x, y, n_tokens, rows, cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_at(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        byte_offset: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
         let xv = read(x)?;
         if xv.len() < n_tokens * cols {
             return Err(HalError::Shape("gemm x too small".into()));
@@ -353,7 +368,15 @@ impl ComputeBackend for CpuBackend {
             let xb = self.alloc_f32(cols)?;
             xb.write_f32(&xv[t * cols..(t + 1) * cols])?;
             let yb = self.alloc_f32(rows)?;
-            self.matvec(kind, weights, xb.as_ref(), yb.as_ref(), rows, cols)?;
+            self.matvec_at(
+                kind,
+                weights,
+                byte_offset,
+                xb.as_ref(),
+                yb.as_ref(),
+                rows,
+                cols,
+            )?;
             let yt = read(yb.as_ref())?;
             out[t * rows..(t + 1) * rows].copy_from_slice(&yt);
         }
@@ -1030,6 +1053,32 @@ impl ComputeBackend for CpuBackend {
         let mut d = read(dst)?;
         d[dst_off..dst_off + n].copy_from_slice(&s[src_off..src_off + n]);
         write(dst, &d)
+    }
+
+    fn rmsnorm_rows(
+        &self,
+        x: &dyn Buffer,
+        weight: &dyn Buffer,
+        y: &dyn Buffer,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let xv = read(x)?;
+        let wv = read(weight)?;
+        let mut out = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            let base = r * cols;
+            let mut ss = 0.0f32;
+            for c in 0..cols {
+                ss += xv[base + c] * xv[base + c];
+            }
+            let inv = 1.0 / (ss / cols as f32 + eps).sqrt();
+            for c in 0..cols {
+                out[base + c] = xv[base + c] * inv * wv[c];
+            }
+        }
+        write(y, &out)
     }
 }
 

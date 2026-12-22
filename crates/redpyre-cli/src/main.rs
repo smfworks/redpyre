@@ -294,11 +294,10 @@ fn cmd_bench(model: PathBuf, pp: usize, tg: usize, backend: String) -> Result<()
     let max_seq = pp + tg + 8;
     let mut rt = Runtime::new(be, loaded, max_seq)?;
 
+    let prompt: Vec<u32> = (0..pp).map(|i| (i % vocab) as u32).collect();
     let t0 = Instant::now();
-    let mut logits = Vec::new();
-    for i in 0..pp {
-        logits = rt.forward_token((i % vocab) as u32)?;
-    }
+    // Use the same batched prefill path as generation, not token-by-token decode.
+    let mut logits = rt.prefill(&prompt)?;
     let pp_s = t0.elapsed().as_secs_f64().max(1e-9);
 
     let t1 = Instant::now();

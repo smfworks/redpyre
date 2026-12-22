@@ -3,12 +3,15 @@ layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) readonly buffer Xb { float x[]; };
 layout(set = 0, binding = 1) readonly buffer Wb { float w[]; };
 layout(set = 0, binding = 2) buffer Yb { float y[]; };
-layout(push_constant) uniform PC { uint cols; float eps; } pc;
+layout(push_constant) uniform PC { uint cols; float eps; uint rows; } pc;
 shared float red[64];
 void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= max(pc.rows, 1u)) return;
     uint tid = gl_LocalInvocationID.x;
+    uint base = row * pc.cols;
     float ss = 0.0;
-    for (uint i = tid; i < pc.cols; i += 64u) ss += x[i] * x[i];
+    for (uint i = tid; i < pc.cols; i += 64u) ss += x[base + i] * x[base + i];
     red[tid] = ss;
     barrier();
     for (uint s = 32u; s > 0u; s >>= 1u) {
@@ -16,5 +19,5 @@ void main() {
         barrier();
     }
     float inv = inversesqrt(red[0] / float(pc.cols) + pc.eps);
-    for (uint i = tid; i < pc.cols; i += 64u) y[i] = x[i] * inv * w[i];
+    for (uint i = tid; i < pc.cols; i += 64u) y[base + i] = x[base + i] * inv * w[i];
 }

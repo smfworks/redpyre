@@ -1,4 +1,7 @@
-use redpyre_core::fixture::write_tiny_nemochonk_gguf;
+use redpyre_core::fixture::{
+    tiny_nemochonk_gguf_bytes_bf16_experts, tiny_nemochonk_gguf_bytes_f32_experts,
+    write_tiny_nemochonk_gguf,
+};
 use redpyre_core::generate::{generate, GenerateRequest};
 use redpyre_core::model::{LoadedModel, Runtime};
 use redpyre_core::sample::SampleParams;
@@ -213,6 +216,83 @@ fn decay_min_clamp_changes_gdp_logits() {
     let _ = std::fs::remove_file(clamped_path);
 }
 
+fn max_abs(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+fn logits_for(bytes: &[u8], backend: std::sync::Arc<dyn redpyre_hal::ComputeBackend>) -> Vec<f32> {
+    let path = std::env::temp_dir().join(format!(
+        "redpyre-nc-{}-{}.gguf",
+        std::process::id(),
+        backend.info().backend
+    ));
+    std::fs::write(&path, bytes).unwrap();
+    let mut rt = Runtime::new(backend, LoadedModel::load(&path).unwrap(), 16).unwrap();
+    let logits = rt.prefill(&[1, 100, 101]).unwrap();
+    let _ = std::fs::remove_file(path);
+    logits
+}
+
+#[test]
+fn bf16_expert_stride_matches_f32_reference() {
+    let bf16 = tiny_nemochonk_gguf_bytes_bf16_experts();
+    let f32s = tiny_nemochonk_gguf_bytes_f32_experts();
+    let cpu_bf16 = logits_for(&bf16, cpu_backend());
+    let cpu_f32 = logits_for(&f32s, cpu_backend());
+    let diff = max_abs(&cpu_bf16, &cpu_f32);
+    assert!(
+        diff < 1e-4,
+        "BF16 experts must use the expanded F32 stride; cpu max diff {diff}"
+    );
+    let Some(vk) = vulkan_or_skip() else {
+        return;
+    };
+    let vk_bf16 = logits_for(&bf16, vk);
+    let vk_diff = max_abs(&vk_bf16, &cpu_f32);
+    assert!(
+        vk_diff < 1e-3,
+        "Vulkan BF16 experts must match the F32 reference; max diff {vk_diff}"
+    );
+}
+
+#[test]
+fn prefill_matches_token_by_token_forward() {
+    let path = temp("prefill");
+    let tokens = [1u32, 100, 101, 7];
+    let mut stepped = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 16).unwrap();
+    let mut step_logits = Vec::new();
+    for &tok in &tokens {
+        step_logits = stepped.forward_token(tok).unwrap();
+    }
+    let mut batched = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 16).unwrap();
+    let prefill_logits = batched.prefill(&tokens).unwrap();
+    let cpu_diff = max_abs(&step_logits, &prefill_logits);
+    assert!(
+        cpu_diff < 1e-5,
+        "CPU prefill logits diverged from token-by-token forward: {cpu_diff}"
+    );
+    let Some(vk) = vulkan_or_skip() else {
+        let _ = std::fs::remove_file(path);
+        return;
+    };
+    let mut vk_step = Runtime::new(vk.clone(), LoadedModel::load(&path).unwrap(), 16).unwrap();
+    let mut vk_step_logits = Vec::new();
+    for &tok in &tokens {
+        vk_step_logits = vk_step.forward_token(tok).unwrap();
+    }
+    let mut vk_pre = Runtime::new(vk, LoadedModel::load(&path).unwrap(), 16).unwrap();
+    let vk_pre_logits = vk_pre.prefill(&tokens).unwrap();
+    let vk_diff = max_abs(&vk_step_logits, &vk_pre_logits);
+    assert!(
+        vk_diff < 1e-4,
+        "Vulkan prefill logits diverged from token-by-token forward: {vk_diff}"
+    );
+    let _ = std::fs::remove_file(path);
+}
+
 #[test]
 fn vulkan_decode_reads_logits_once() {
     let Ok(vk) = redpyre_vk::VulkanBackend::new() else {
@@ -233,6 +313,10 @@ fn vulkan_decode_reads_logits_once() {
         vk.host_sync_count() <= 2,
         "prefill host syncs {} exceed the documented id upload and logits read",
         vk.host_sync_count()
+    );
+    assert!(
+        logits.iter().any(|v| v.abs() > 1e-6),
+        "prefill logits stayed zero"
     );
     vk.reset_host_sync_count();
     let _ = rt.forward_token(38).unwrap();

@@ -380,8 +380,8 @@ impl NemoCache {
             latent: backend.alloc_f32(cfg.latent.max(1))?,
             ids: backend.alloc_f32(cfg.n_expert_used.max(1))?,
             expert_w: backend.alloc_f32(cfg.n_expert_used.max(1))?,
-            expert_up: backend.alloc_f32(expert_up)?,
-            expert_down: backend.alloc_f32(cfg.latent.max(1))?,
+            expert_up: backend.alloc_f32(expert_up * cfg.n_expert_used.max(1))?,
+            expert_down: backend.alloc_f32(cfg.latent.max(1) * cfg.n_expert_used.max(1))?,
             acc: backend.alloc_f32(cfg.latent.max(1))?,
             shared: backend.alloc_f32(shared_up)?,
             up: backend.alloc_f32(n_embd)?,
@@ -756,8 +756,8 @@ pub fn load_from_gguf(
 }
 
 /// Device-resident NemoChonk decode. Activations stay in backend buffers for the
-/// whole token. The host reads expert ids (to pick packed expert slices) and the
-/// final logits. Recurrent GDP / MQA state stays on the device between tokens.
+/// whole token. Expert ids stay on the device; the host reads only the final
+/// logits. Recurrent GDP / MQA state stays on the device between tokens.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_token_ex(
     backend: &dyn ComputeBackend,
@@ -944,9 +944,8 @@ fn run_layers(
     Ok(logits.into_iter().take(n_vocab.max(1)).collect())
 }
 
-/// Embed the whole prompt in one dispatch, then run the recurrent graph.
-/// GDP state still advances one token at a time, but the host does not embed
-/// or read activations between prompt tokens.
+/// Embed the whole prompt, batch the linear projections, and keep GDP / MQA
+/// state recurrent. Logits are read only after the last prompt token.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prefill(
     backend: &dyn ComputeBackend,
@@ -964,11 +963,18 @@ pub(crate) fn prefill(
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
+    if tokens.iter().any(|&t| t as usize >= n_vocab.max(1)) {
+        return Err(HalError::Shape("prefill token id is outside the vocabulary".into()));
+    }
+    if cache.len + tokens.len() > cache.max_seq {
+        return Err(HalError::Shape("context overflow".into()));
+    }
     cache.ensure_device(backend, weights, n_embd, n_vocab.max(lm_head.rows))?;
-    let ids = backend.alloc_f32(tokens.len())?;
+    let n = tokens.len();
+    let ids = backend.alloc_f32(n)?;
     let id_f: Vec<f32> = tokens.iter().map(|&t| t as f32).collect();
     ids.write_f32(&id_f)?;
-    let rows = backend.alloc_f32(tokens.len() * n_embd)?;
+    let rows = backend.alloc_f32(n * n_embd)?;
     backend.embed_rows(
         if embed.kind == MatvecKind::Bf16 {
             MatvecKind::F32
@@ -978,32 +984,711 @@ pub(crate) fn prefill(
         embed_h,
         ids.as_ref(),
         rows.as_ref(),
-        tokens.len(),
+        n,
         n_embd,
         n_vocab,
     )?;
-    let mut logits = Vec::new();
-    for i in 0..tokens.len() {
-        if cache.len >= cache.max_seq {
-            return Err(HalError::Shape("context overflow".into()));
-        }
-        let pos = cache.len;
-        {
-            let dev = cache.dev.as_ref().unwrap();
-            backend.copy_slice(rows.as_ref(), i * n_embd, dev.scratch.x.as_ref(), 0, n_embd)?;
-            backend.fill_streams(
-                dev.streams.as_ref(),
-                dev.scratch.x.as_ref(),
-                n_embd,
-                weights.cfg.hc,
-            )?;
-        }
-        let last = i + 1 == tokens.len();
-        logits = run_layers(
-            backend, lm_head, lm_head_h, weights, bound, cache, n_embd, n_vocab, last, pos,
+    let hc = weights.cfg.hc;
+    let streams = backend.alloc_f32(n * hc * n_embd)?;
+    for t in 0..n {
+        let dev = cache.dev.as_ref().unwrap();
+        backend.copy_slice(rows.as_ref(), t * n_embd, dev.scratch.x.as_ref(), 0, n_embd)?;
+        backend.fill_streams(
+            dev.streams.as_ref(),
+            dev.scratch.x.as_ref(),
+            n_embd,
+            hc,
+        )?;
+        backend.copy_slice(
+            dev.streams.as_ref(),
+            0,
+            streams.as_ref(),
+            t * hc * n_embd,
+            hc * n_embd,
         )?;
     }
-    Ok(logits)
+    let start = cache.len;
+    run_layers_batch(
+        backend, weights, bound, cache, streams.as_ref(), n, n_embd, start,
+    )?;
+    cache.len = start + n;
+    let dev = cache.dev.as_ref().unwrap();
+    backend.copy_slice(
+        streams.as_ref(),
+        (n - 1) * hc * n_embd,
+        dev.streams.as_ref(),
+        0,
+        hc * n_embd,
+    )?;
+    backend.hc_read(
+        dev.streams.as_ref(),
+        bound.hc_head_read.as_ref(),
+        dev.scratch.hidden.as_ref(),
+        n_embd,
+        hc,
+    )?;
+    backend.rmsnorm_buf(
+        dev.scratch.hidden.as_ref(),
+        bound.output_norm.as_ref(),
+        dev.scratch.hidden.as_ref(),
+        n_embd,
+        weights.cfg.rms_eps,
+    )?;
+    mv_buf(
+        backend,
+        lm_head,
+        lm_head_h,
+        dev.scratch.hidden.as_ref(),
+        dev.scratch.logits.as_ref(),
+    )?;
+    let logits = dev.scratch.logits.as_f32_slice()?;
+    Ok(logits.into_iter().take(n_vocab.max(1)).collect())
+}
+
+fn gemm_w(
+    backend: &dyn ComputeBackend,
+    w: &Weight,
+    handle: WeightHandle,
+    x: &dyn redpyre_hal::Buffer,
+    y: &dyn redpyre_hal::Buffer,
+    n_tokens: usize,
+) -> Result<()> {
+    backend.gemm(kind_of(w), handle, x, y, n_tokens, w.rows, w.cols)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_layers_batch(
+    backend: &dyn ComputeBackend,
+    weights: &NemoChonkWeights,
+    bound: &NemoBound,
+    cache: &mut NemoCache,
+    streams: &dyn redpyre_hal::Buffer,
+    n: usize,
+    n_embd: usize,
+    start: usize,
+) -> Result<()> {
+    let cfg = &weights.cfg;
+    let hc = cfg.hc;
+    let cur = backend.alloc_f32(n * n_embd)?;
+    let shortcut = backend.alloc_f32(n * n_embd)?;
+    let mixed = backend.alloc_f32(n * n_embd)?;
+    let update = backend.alloc_f32(n * n_embd)?;
+    for (il, layer) in weights.layers.iter().enumerate() {
+        let b = &bound.layers[il];
+        for t in 0..n {
+            let dev = cache.dev.as_ref().unwrap();
+            backend.copy_slice(
+                streams,
+                t * hc * n_embd,
+                dev.streams.as_ref(),
+                0,
+                hc * n_embd,
+            )?;
+            backend.hc_read(
+                dev.streams.as_ref(),
+                b.hc_attn_read.as_ref(),
+                dev.scratch.cur.as_ref(),
+                n_embd,
+                hc,
+            )?;
+            backend.copy_slice(
+                dev.scratch.cur.as_ref(),
+                0,
+                cur.as_ref(),
+                t * n_embd,
+                n_embd,
+            )?;
+            if let Some(side) = &b.moe_side {
+                backend.hc_read(
+                    dev.streams.as_ref(),
+                    side.hc_moe_read.as_ref(),
+                    dev.scratch.shortcut.as_ref(),
+                    n_embd,
+                    hc,
+                )?;
+                backend.copy_slice(
+                    dev.scratch.shortcut.as_ref(),
+                    0,
+                    shortcut.as_ref(),
+                    t * n_embd,
+                    n_embd,
+                )?;
+            }
+        }
+        backend.rmsnorm_rows(
+            cur.as_ref(),
+            b.attn_norm.as_ref(),
+            cur.as_ref(),
+            n,
+            n_embd,
+            cfg.rms_eps,
+        )?;
+        if let Some(side) = &b.moe_side {
+            backend.rmsnorm_rows(
+                shortcut.as_ref(),
+                side.pre_exp_norm.as_ref(),
+                shortcut.as_ref(),
+                n,
+                n_embd,
+                cfg.rms_eps,
+            )?;
+        }
+        if layer.gdp.is_some() {
+            gdp_batch(backend, layer, b, cache, cfg, cur.as_ref(), mixed.as_ref(), n, il)?;
+        } else {
+            mqa_batch(
+                backend,
+                layer,
+                b,
+                cache,
+                cfg,
+                cur.as_ref(),
+                mixed.as_ref(),
+                n,
+                n_embd,
+                il,
+                start,
+            )?;
+        }
+        for t in 0..n {
+            let dev = cache.dev.as_ref().unwrap();
+            backend.copy_slice(
+                streams,
+                t * hc * n_embd,
+                dev.streams.as_ref(),
+                0,
+                hc * n_embd,
+            )?;
+            backend.copy_slice(
+                mixed.as_ref(),
+                t * n_embd,
+                dev.scratch.mixed.as_ref(),
+                0,
+                n_embd,
+            )?;
+            backend.hc_write(
+                dev.streams.as_ref(),
+                b.hc_attn_mix.as_ref(),
+                b.hc_attn_write.as_ref(),
+                dev.scratch.mixed.as_ref(),
+                dev.prev.as_ref(),
+                n_embd,
+                hc,
+            )?;
+            backend.copy_slice(
+                dev.streams.as_ref(),
+                0,
+                streams,
+                t * hc * n_embd,
+                hc * n_embd,
+            )?;
+        }
+        if layer.ffn_norm.is_some() {
+            for t in 0..n {
+                let dev = cache.dev.as_ref().unwrap();
+                backend.copy_slice(
+                    streams,
+                    t * hc * n_embd,
+                    dev.streams.as_ref(),
+                    0,
+                    hc * n_embd,
+                )?;
+                backend.hc_read(
+                    dev.streams.as_ref(),
+                    b.hc_ffn_read.as_ref().unwrap().as_ref(),
+                    dev.scratch.cur.as_ref(),
+                    n_embd,
+                    hc,
+                )?;
+                backend.copy_slice(
+                    dev.scratch.cur.as_ref(),
+                    0,
+                    cur.as_ref(),
+                    t * n_embd,
+                    n_embd,
+                )?;
+            }
+            backend.rmsnorm_rows(
+                cur.as_ref(),
+                b.ffn_norm.as_ref().unwrap().as_ref(),
+                cur.as_ref(),
+                n,
+                n_embd,
+                cfg.rms_eps,
+            )?;
+            if layer.moe.is_some() {
+                moe_batch(
+                    backend,
+                    layer,
+                    b,
+                    cache,
+                    cfg,
+                    cur.as_ref(),
+                    shortcut.as_ref(),
+                    update.as_ref(),
+                    n,
+                    n_embd,
+                )?;
+            } else if let Some(dense) = &layer.dense {
+                dense_batch(backend, dense, b, cur.as_ref(), update.as_ref(), n)?;
+            }
+            for t in 0..n {
+                let dev = cache.dev.as_ref().unwrap();
+                backend.copy_slice(
+                    streams,
+                    t * hc * n_embd,
+                    dev.streams.as_ref(),
+                    0,
+                    hc * n_embd,
+                )?;
+                backend.copy_slice(
+                    update.as_ref(),
+                    t * n_embd,
+                    dev.scratch.update.as_ref(),
+                    0,
+                    n_embd,
+                )?;
+                backend.hc_write(
+                    dev.streams.as_ref(),
+                    b.hc_ffn_mix.as_ref().unwrap().as_ref(),
+                    b.hc_ffn_write.as_ref().unwrap().as_ref(),
+                    dev.scratch.update.as_ref(),
+                    dev.prev.as_ref(),
+                    n_embd,
+                    hc,
+                )?;
+                backend.copy_slice(
+                    dev.streams.as_ref(),
+                    0,
+                    streams,
+                    t * hc * n_embd,
+                    hc * n_embd,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gdp_batch(
+    backend: &dyn ComputeBackend,
+    layer: &NemoLayer,
+    bound: &BoundLayer,
+    cache: &mut NemoCache,
+    cfg: &NemoChonkConfig,
+    cur: &dyn redpyre_hal::Buffer,
+    mixed: &dyn redpyre_hal::Buffer,
+    n: usize,
+    il: usize,
+) -> Result<()> {
+    let w = layer.gdp.as_ref().unwrap();
+    let b = bound.gdp.as_ref().unwrap();
+    let h = cfg.ssm_heads;
+    let d = cfg.ssm_state;
+    let v = cfg.ssm_inner / h.max(1);
+    let r = HOUSEHOLDER;
+    let qn = h * d;
+    let kn = r * h * d;
+    let vn = r * h * v;
+    let q = backend.alloc_f32(n * qn)?;
+    let k = backend.alloc_f32(n * kn)?;
+    let vv = backend.alloc_f32(n * vn)?;
+    let alpha = backend.alloc_f32(n * h)?;
+    let beta = backend.alloc_f32(n * r * h)?;
+    let gate = backend.alloc_f32(n * h * v)?;
+    let gated = backend.alloc_f32(n * h * v)?;
+    gemm_w(backend, &w.wq, b.wq.h(), cur, q.as_ref(), n)?;
+    gemm_w(backend, &w.wk, b.wk.h(), cur, k.as_ref(), n)?;
+    gemm_w(backend, &w.wv, b.wv.h(), cur, vv.as_ref(), n)?;
+    gemm_w(backend, &w.alpha, b.alpha.h(), cur, alpha.as_ref(), n)?;
+    gemm_w(backend, &w.beta, b.beta.h(), cur, beta.as_ref(), n)?;
+    gemm_w(backend, &w.wg, b.wg.h(), cur, gate.as_ref(), n)?;
+    backend.sigmoid_inplace(beta.as_ref(), n * r * h)?;
+    for t in 0..n {
+        let dev = cache.dev.as_ref().unwrap();
+        let st = cache.dev.as_ref().unwrap().gdp[il].as_ref().unwrap();
+        let side = bound.gdp_side.as_ref().unwrap();
+        backend.copy_slice(q.as_ref(), t * qn, dev.scratch.q.as_ref(), 0, qn)?;
+        backend.copy_slice(k.as_ref(), t * kn, dev.scratch.k.as_ref(), 0, kn)?;
+        backend.copy_slice(vv.as_ref(), t * vn, dev.scratch.v.as_ref(), 0, vn)?;
+        backend.copy_slice(dev.scratch.q.as_ref(), 0, dev.scratch.qkv.as_ref(), 0, qn)?;
+        backend.copy_slice(dev.scratch.k.as_ref(), 0, dev.scratch.qkv.as_ref(), qn, kn)?;
+        backend.copy_slice(
+            dev.scratch.v.as_ref(),
+            0,
+            dev.scratch.qkv.as_ref(),
+            qn + kn,
+            vn,
+        )?;
+        backend.causal_conv_silu(
+            st.conv.as_ref(),
+            dev.scratch.qkv.as_ref(),
+            side.conv.as_ref(),
+            dev.scratch.conv_out.as_ref(),
+            qn + kn + vn,
+            cfg.ssm_conv,
+        )?;
+        backend.copy_slice(dev.scratch.conv_out.as_ref(), 0, dev.scratch.q.as_ref(), 0, qn)?;
+        backend.copy_slice(dev.scratch.conv_out.as_ref(), qn, dev.scratch.k.as_ref(), 0, kn)?;
+        backend.copy_slice(
+            dev.scratch.conv_out.as_ref(),
+            qn + kn,
+            dev.scratch.v.as_ref(),
+            0,
+            vn,
+        )?;
+        backend.l2norm_heads(dev.scratch.q.as_ref(), h, d, GDN_L2_EPS)?;
+        for step in 0..r {
+            backend.copy_slice(
+                dev.scratch.k.as_ref(),
+                step * h * d,
+                dev.scratch.packed.as_ref(),
+                0,
+                h * d,
+            )?;
+            backend.l2norm_heads(dev.scratch.packed.as_ref(), h, d, GDN_L2_EPS)?;
+            backend.copy_slice(
+                dev.scratch.packed.as_ref(),
+                0,
+                dev.scratch.k.as_ref(),
+                step * h * d,
+                h * d,
+            )?;
+        }
+        backend.copy_slice(beta.as_ref(), t * r * h, dev.scratch.beta.as_ref(), 0, r * h)?;
+        backend.copy_slice(alpha.as_ref(), t * h, dev.scratch.alpha.as_ref(), 0, h)?;
+        backend.softplus_decay(
+            dev.scratch.alpha.as_ref(),
+            side.dt_bias.as_ref(),
+            side.a.as_ref(),
+            h,
+            cfg.ssm_decay_min,
+        )?;
+        backend.gdp_recurrent(
+            st.ssm.as_ref(),
+            dev.scratch.q.as_ref(),
+            dev.scratch.k.as_ref(),
+            dev.scratch.v.as_ref(),
+            dev.scratch.alpha.as_ref(),
+            dev.scratch.beta.as_ref(),
+            dev.scratch.gdp_out.as_ref(),
+            h,
+            d,
+            v,
+            r,
+        )?;
+        backend.copy_slice(gate.as_ref(), t * h * v, dev.scratch.gate.as_ref(), 0, h * v)?;
+        backend.pack_heads(
+            dev.scratch.gdp_out.as_ref(),
+            dev.scratch.packed.as_ref(),
+            h,
+            d,
+            v,
+        )?;
+        backend.gated_rmsnorm(
+            dev.scratch.packed.as_ref(),
+            dev.scratch.gate.as_ref(),
+            side.norm.as_ref(),
+            dev.scratch.gated.as_ref(),
+            h,
+            v,
+            cfg.rms_eps,
+        )?;
+        backend.copy_slice(
+            dev.scratch.gated.as_ref(),
+            0,
+            gated.as_ref(),
+            t * h * v,
+            h * v,
+        )?;
+    }
+    gemm_w(backend, &w.wo, b.wo.h(), gated.as_ref(), mixed, n)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mqa_batch(
+    backend: &dyn ComputeBackend,
+    layer: &NemoLayer,
+    bound: &BoundLayer,
+    cache: &mut NemoCache,
+    cfg: &NemoChonkConfig,
+    cur: &dyn redpyre_hal::Buffer,
+    mixed: &dyn redpyre_hal::Buffer,
+    n: usize,
+    n_embd: usize,
+    il: usize,
+    start: usize,
+) -> Result<()> {
+    let w = layer.mqa.as_ref().unwrap();
+    let b = bound.mqa.as_ref().unwrap();
+    let side = bound.mqa_side.as_ref().unwrap();
+    let hd = cfg.attn_dim;
+    let qn = cfg.attn_heads * hd;
+    let q = backend.alloc_f32(n * qn)?;
+    let k = backend.alloc_f32(n * hd)?;
+    let v = backend.alloc_f32(n * hd)?;
+    let idx = backend.alloc_f32(n * cfg.indexer_dim)?;
+    let attn = backend.alloc_f32(n * qn)?;
+    gemm_w(backend, &w.wq, b.wq.h(), cur, q.as_ref(), n)?;
+    gemm_w(backend, &w.wk, b.wk.h(), cur, k.as_ref(), n)?;
+    gemm_w(backend, &w.wv, b.wv.h(), cur, v.as_ref(), n)?;
+    gemm_w(backend, &w.idx_k, b.idx_k.h(), cur, idx.as_ref(), n)?;
+    for t in 0..n {
+        let pos = start + t;
+        let dev = cache.dev.as_ref().unwrap();
+        let st = dev.mqa[il].as_ref().unwrap();
+        backend.copy_slice(k.as_ref(), t * hd, dev.scratch.mqa_k.as_ref(), 0, hd)?;
+        backend.copy_slice(v.as_ref(), t * hd, dev.scratch.mqa_v.as_ref(), 0, hd)?;
+        backend.write_row(dev.scratch.mqa_k.as_ref(), st.k.as_ref(), pos, hd)?;
+        backend.write_row(dev.scratch.mqa_v.as_ref(), st.v.as_ref(), pos, hd)?;
+        backend.copy_slice(
+            idx.as_ref(),
+            t * cfg.indexer_dim,
+            dev.scratch.idx_row.as_ref(),
+            0,
+            cfg.indexer_dim,
+        )?;
+        backend.layernorm(
+            dev.scratch.idx_row.as_ref(),
+            side.idx_k_norm.as_ref(),
+            side.idx_k_bias.as_ref(),
+            dev.scratch.idx_row.as_ref(),
+            cfg.indexer_dim,
+            cfg.norm_eps,
+        )?;
+        backend.write_row(
+            dev.scratch.idx_row.as_ref(),
+            st.idx_k.as_ref(),
+            pos,
+            cfg.indexer_dim,
+        )?;
+        backend.copy_slice(q.as_ref(), t * qn, dev.scratch.mqa_q.as_ref(), 0, qn)?;
+        backend.copy_slice(cur, t * n_embd, dev.scratch.cur.as_ref(), 0, n_embd)?;
+        let n_kv = pos + 1;
+        let ksel = if n_kv <= cfg.indexer_top_k {
+            backend.fill_iota(dev.scratch.indices.as_ref(), n_kv)?;
+            n_kv
+        } else {
+            backend.layernorm(
+                dev.scratch.cur.as_ref(),
+                side.idx_q_norm.as_ref(),
+                side.idx_q_bias.as_ref(),
+                dev.scratch.hidden.as_ref(),
+                n_embd,
+                cfg.norm_eps,
+            )?;
+            mv_buf(
+                backend,
+                &w.idx_q_b,
+                b.idx_q_b.h(),
+                dev.scratch.hidden.as_ref(),
+                dev.scratch.iq.as_ref(),
+            )?;
+            mv_buf(
+                backend,
+                &w.idx_proj,
+                b.idx_proj.h(),
+                dev.scratch.cur.as_ref(),
+                dev.scratch.idx_w.as_ref(),
+            )?;
+            let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
+            backend.indexer_scores(
+                dev.scratch.iq.as_ref(),
+                st.idx_k.as_ref(),
+                dev.scratch.idx_w.as_ref(),
+                dev.scratch.scores.as_ref(),
+                cfg.indexer_heads,
+                cfg.indexer_dim,
+                n_kv,
+                scale,
+            )?;
+            backend.topk_indices(
+                dev.scratch.scores.as_ref(),
+                dev.scratch.indices.as_ref(),
+                n_kv,
+                cfg.indexer_top_k,
+            )?;
+            cfg.indexer_top_k
+        };
+        backend.sparse_mqa(
+            dev.scratch.mqa_q.as_ref(),
+            st.k.as_ref(),
+            st.v.as_ref(),
+            dev.scratch.indices.as_ref(),
+            dev.scratch.attn.as_ref(),
+            cfg.attn_heads,
+            hd,
+            ksel,
+        )?;
+        backend.copy_slice(
+            dev.scratch.attn.as_ref(),
+            0,
+            attn.as_ref(),
+            t * qn,
+            qn,
+        )?;
+    }
+    gemm_w(backend, &w.wo, b.wo.h(), attn.as_ref(), mixed, n)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn moe_batch(
+    backend: &dyn ComputeBackend,
+    layer: &NemoLayer,
+    bound: &BoundLayer,
+    cache: &mut NemoCache,
+    cfg: &NemoChonkConfig,
+    cur: &dyn redpyre_hal::Buffer,
+    shortcut: &dyn redpyre_hal::Buffer,
+    update: &dyn redpyre_hal::Buffer,
+    n: usize,
+    n_embd: usize,
+) -> Result<()> {
+    let w = layer.moe.as_ref().unwrap();
+    let b = bound.moe.as_ref().unwrap();
+    let side = bound.moe_side.as_ref().unwrap();
+    let logits = backend.alloc_f32(n * cfg.n_expert.max(1))?;
+    let latent = backend.alloc_f32(n * cfg.latent.max(1))?;
+    gemm_w(backend, &w.gate_inp, b.gate_inp.h(), shortcut, logits.as_ref(), n)?;
+    gemm_w(
+        backend,
+        &w.latent_down,
+        b.latent_down.h(),
+        shortcut,
+        latent.as_ref(),
+        n,
+    )?;
+    let routed = backend.alloc_f32(n * cfg.latent.max(1))?;
+    for t in 0..n {
+        let dev = cache.dev.as_ref().unwrap();
+        backend.copy_slice(
+            logits.as_ref(),
+            t * cfg.n_expert,
+            dev.scratch.route_logits.as_ref(),
+            0,
+            cfg.n_expert,
+        )?;
+        backend.copy_slice(
+            latent.as_ref(),
+            t * cfg.latent,
+            dev.scratch.latent.as_ref(),
+            0,
+            cfg.latent,
+        )?;
+        backend.copy_slice(cur, t * n_embd, dev.scratch.cur.as_ref(), 0, n_embd)?;
+        backend.moe_route(
+            dev.scratch.route_logits.as_ref(),
+            side.exp_probs_b.as_ref(),
+            dev.scratch.ids.as_ref(),
+            dev.scratch.expert_w.as_ref(),
+            cfg.n_expert,
+            cfg.n_expert_used,
+            cfg.router_bias_on_logits,
+            cfg.expert_norm,
+            cfg.expert_scale,
+        )?;
+        // Reuse the decode expert path for this token's routed latent.
+        let n_expert = cfg.n_expert.max(1);
+        let up_rows = w.up_exps.rows / n_expert;
+        let up_cols = w.up_exps.cols;
+        let down_rows = w.down_exps.rows / n_expert;
+        let down_cols = w.down_exps.cols;
+        let used = cfg.n_expert_used.max(1);
+        backend.fill_zero(dev.scratch.acc.as_ref(), cfg.latent)?;
+        backend.matvec_id_n(
+            kind_of(&w.up_exps),
+            b.up_exps.h(),
+            dev.scratch.ids.as_ref(),
+            used,
+            b.up_stride,
+            dev.scratch.latent.as_ref(),
+            dev.scratch.expert_up.as_ref(),
+            up_rows,
+            up_cols,
+            0,
+            up_rows,
+        )?;
+        backend.relu_sqr_clamp(dev.scratch.expert_up.as_ref(), used * up_rows, RELU_CLAMP)?;
+        backend.matvec_id_n(
+            kind_of(&w.down_exps),
+            b.down_exps.h(),
+            dev.scratch.ids.as_ref(),
+            used,
+            b.down_stride,
+            dev.scratch.expert_up.as_ref(),
+            dev.scratch.expert_down.as_ref(),
+            down_rows,
+            down_cols,
+            up_rows,
+            down_rows,
+        )?;
+        for slot in 0..used {
+            backend.copy_slice(
+                dev.scratch.expert_down.as_ref(),
+                slot * down_rows,
+                dev.scratch.latent.as_ref(),
+                0,
+                down_rows,
+            )?;
+            backend.add_scaled_slot(
+                dev.scratch.acc.as_ref(),
+                dev.scratch.latent.as_ref(),
+                dev.scratch.expert_w.as_ref(),
+                slot,
+                dev.scratch.acc.as_ref(),
+                cfg.latent,
+            )?;
+        }
+        backend.rmsnorm_buf(
+            dev.scratch.acc.as_ref(),
+            side.routed_norm.as_ref(),
+            dev.scratch.latent.as_ref(),
+            cfg.latent,
+            cfg.rms_eps,
+        )?;
+        backend.copy_slice(
+            dev.scratch.latent.as_ref(),
+            0,
+            routed.as_ref(),
+            t * cfg.latent,
+            cfg.latent,
+        )?;
+    }
+    let shared_up = backend.alloc_f32(n * w.up_shexp.rows.max(1))?;
+    let shared = backend.alloc_f32(n * n_embd)?;
+    let up = backend.alloc_f32(n * n_embd)?;
+    gemm_w(backend, &w.up_shexp, b.up_shexp.h(), cur, shared_up.as_ref(), n)?;
+    backend.relu_sqr_clamp(shared_up.as_ref(), n * w.up_shexp.rows, RELU_CLAMP)?;
+    gemm_w(
+        backend,
+        &w.down_shexp,
+        b.down_shexp.h(),
+        shared_up.as_ref(),
+        shared.as_ref(),
+        n,
+    )?;
+    gemm_w(backend, &w.latent_up, b.latent_up.h(), routed.as_ref(), up.as_ref(), n)?;
+    backend.add_scaled(shared.as_ref(), up.as_ref(), update, n * n_embd, 1.0)?;
+    Ok(())
+}
+
+fn dense_batch(
+    backend: &dyn ComputeBackend,
+    w: &DenseFfnWeights,
+    bound: &BoundLayer,
+    cur: &dyn redpyre_hal::Buffer,
+    update: &dyn redpyre_hal::Buffer,
+    n: usize,
+) -> Result<()> {
+    let b = bound.dense.as_ref().unwrap();
+    let up = backend.alloc_f32(n * w.up.rows.max(1))?;
+    gemm_w(backend, &w.up, b.up.h(), cur, up.as_ref(), n)?;
+    backend.relu_sqr_clamp(up.as_ref(), n * w.up.rows, RELU_CLAMP)?;
+    gemm_w(backend, &w.down, b.down.h(), up.as_ref(), update, n)?;
+    Ok(())
 }
 
 fn kind_of(w: &Weight) -> MatvecKind {
@@ -1362,33 +2047,45 @@ fn moe_device(
     let down_rows = w.down_exps.rows / n_expert;
     let down_cols = w.down_exps.cols;
     backend.fill_zero(dev.scratch.acc.as_ref(), cfg.latent)?;
-    for slot in 0..cfg.n_expert_used {
-        backend.matvec_id(
-            kind_of(&w.up_exps),
-            b.up_exps.h(),
-            dev.scratch.ids.as_ref(),
-            slot,
-            b.up_stride,
-            dev.scratch.latent.as_ref(),
-            dev.scratch.expert_up.as_ref(),
-            up_rows,
-            up_cols,
-        )?;
-        backend.relu_sqr_clamp(dev.scratch.expert_up.as_ref(), up_rows, RELU_CLAMP)?;
-        backend.matvec_id(
-            kind_of(&w.down_exps),
-            b.down_exps.h(),
-            dev.scratch.ids.as_ref(),
-            slot,
-            b.down_stride,
-            dev.scratch.expert_up.as_ref(),
+    let used = cfg.n_expert_used.max(1);
+    backend.matvec_id_n(
+        kind_of(&w.up_exps),
+        b.up_exps.h(),
+        dev.scratch.ids.as_ref(),
+        used,
+        b.up_stride,
+        dev.scratch.latent.as_ref(),
+        dev.scratch.expert_up.as_ref(),
+        up_rows,
+        up_cols,
+        0,
+        up_rows,
+    )?;
+    backend.relu_sqr_clamp(dev.scratch.expert_up.as_ref(), used * up_rows, RELU_CLAMP)?;
+    backend.matvec_id_n(
+        kind_of(&w.down_exps),
+        b.down_exps.h(),
+        dev.scratch.ids.as_ref(),
+        used,
+        b.down_stride,
+        dev.scratch.expert_up.as_ref(),
+        dev.scratch.expert_down.as_ref(),
+        down_rows,
+        down_cols,
+        up_rows,
+        down_rows,
+    )?;
+    for slot in 0..used {
+        backend.copy_slice(
             dev.scratch.expert_down.as_ref(),
+            slot * down_rows,
+            dev.scratch.latent.as_ref(),
+            0,
             down_rows,
-            down_cols,
         )?;
         backend.add_scaled_slot(
             dev.scratch.acc.as_ref(),
-            dev.scratch.expert_down.as_ref(),
+            dev.scratch.latent.as_ref(),
             dev.scratch.expert_w.as_ref(),
             slot,
             dev.scratch.acc.as_ref(),
@@ -1679,13 +2376,22 @@ pub(crate) fn bind_weights(
 
 fn expert_stride(w: &Weight, n_expert: usize) -> Result<usize> {
     let n_expert = n_expert.max(1);
-    if !w.bytes.len().is_multiple_of(n_expert) {
+    // BF16 experts are expanded to F32 at bind, so the device stride is the
+    // uploaded F32 byte length, not the original BF16 payload.
+    let bytes = if w.kind == MatvecKind::Bf16 {
+        w.rows
+            .checked_mul(w.cols)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| HalError::Shape("expert tensor size overflow".into()))?
+    } else {
+        w.bytes.len()
+    };
+    if !bytes.is_multiple_of(n_expert) {
         return Err(HalError::Shape(format!(
-            "expert tensor bytes {} not divisible by {n_expert}",
-            w.bytes.len()
+            "expert tensor bytes {bytes} not divisible by {n_expert}"
         )));
     }
-    Ok(w.bytes.len() / n_expert)
+    Ok(bytes / n_expert)
 }
 
 fn bind_one(
