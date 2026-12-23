@@ -1,0 +1,35 @@
+#version 460
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer Pb { float partial[]; };
+layout(set = 0, binding = 1) buffer Ob { float outv[]; };
+layout(push_constant) uniform PC { uint heads; uint dim; uint splits; } pc;
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.heads) return;
+    float m = -3.402823e38;
+    float l = 0.0;
+    float acc[8];
+    for (uint i = 0u; i < 8u; ++i) acc[i] = 0.0;
+    for (uint split = 0u; split < pc.splits; ++split) {
+        uint base = (h * pc.splits + split) * (pc.dim + 2u);
+        float ms = partial[base];
+        float ls = partial[base + 1u];
+        float m_new = max(m, ms);
+        float a = exp(m - m_new);
+        float b = exp(ms - m_new);
+        l = l * a + ls * b;
+        uint slot = 0u;
+        for (uint d = tid; d < pc.dim; d += 32u) {
+            acc[slot] = acc[slot] * a + partial[base + 2u + d] * b;
+            slot += 1u;
+        }
+        m = m_new;
+    }
+    float inv = l > 0.0 ? 1.0 / l : 0.0;
+    uint slot = 0u;
+    for (uint d = tid; d < pc.dim; d += 32u) {
+        outv[h * pc.dim + d] = acc[slot] * inv;
+        slot += 1u;
+    }
+}

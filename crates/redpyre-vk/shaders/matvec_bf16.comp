@@ -1,4 +1,6 @@
 #version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -24,6 +26,10 @@ uint load_u16(uint byte_off) {
     return ((lo >> shift) | (hi << (32u - shift))) & 0xFFFFu;
 }
 
+float bf16_bits(uint bits) {
+    return uintBitsToFloat(bits << 16u);
+}
+
 void main() {
     uint row = gl_WorkGroupID.x;
     if (row >= pc.rows) {
@@ -32,19 +38,31 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     float acc = 0.0;
     uint row_off = pc.w_off + row * pc.cols * 2u;
-    for (uint c = tid; c < pc.cols; c += 32u) {
-        float wv = uintBitsToFloat(load_u16(row_off + c * 2u) << 16u);
-        acc += wv * x[c];
-    }
-    partial[tid] = acc;
-    barrier();
-    for (uint s = 16u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-            partial[tid] += partial[tid + s];
+    if ((row_off & 3u) == 0u) {
+        uint words = pc.cols >> 1u;
+        for (uint c = tid; c < words; c += 32u) {
+            uint packed = w[(row_off >> 2u) + c];
+            acc += bf16_bits(packed & 0xFFFFu) * x[c * 2u];
+            acc += bf16_bits(packed >> 16u) * x[c * 2u + 1u];
         }
-        barrier();
+        if ((pc.cols & 1u) != 0u && tid == 0u) {
+            acc += bf16_bits(load_u16(row_off + (pc.cols - 1u) * 2u)) * x[pc.cols - 1u];
+        }
+    } else {
+        for (uint c = tid; c < pc.cols; c += 32u) {
+            acc += bf16_bits(load_u16(row_off + c * 2u)) * x[c];
+        }
     }
+    float sub = subgroupAdd(acc);
+    if (gl_NumSubgroups == 1u) {
+        if (tid == 0u) y[row] = sub;
+        return;
+    }
+    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = sub;
+    barrier();
     if (tid == 0u) {
-        y[row] = partial[0];
+        float sum = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) sum += partial[g];
+        y[row] = sum;
     }
 }

@@ -345,11 +345,11 @@ fn vulkan_decode_reads_logits_once() {
     vk.reset_host_sync_count();
     let logits = rt.prefill(&[1, 100, 101]).unwrap();
     assert_eq!(logits.len(), 128);
-    // Prefill uploads the prompt token ids once, reads logits once, and waits
-    // for the final in-flight submission.
+    // Prefill uploads the prompt token ids once and reads logits once.
+    // Each of those flushes waits for the submission fence once.
     assert!(
-        vk.host_sync_count() <= 3,
-        "prefill host syncs {} exceed the id upload, logits read, and final fence wait",
+        vk.host_sync_count() <= 2,
+        "prefill host syncs {} exceed the documented id upload and logits read",
         vk.host_sync_count()
     );
     assert!(
@@ -359,8 +359,8 @@ fn vulkan_decode_reads_logits_once() {
     vk.reset_host_sync_count();
     let _ = rt.forward_token(38).unwrap();
     assert!(
-        vk.host_sync_count() <= 2,
-        "decode host syncs {} exceed the logits read and final fence wait",
+        vk.host_sync_count() <= 1,
+        "decode host syncs {} exceed the documented logits read",
         vk.host_sync_count()
     );
     let _ = std::fs::remove_file(path);

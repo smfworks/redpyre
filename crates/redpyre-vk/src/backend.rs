@@ -77,6 +77,12 @@ const SHADER_GEMM_F32_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_
 const SHADER_GDP_CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_conv_scan.spv"));
 const SHADER_GDP_PREP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_prep.spv"));
 const SHADER_GDP_SCAN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_scan.spv"));
+const SHADER_GDP_SCAN_GENERIC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gdp_scan_generic.spv"));
+const SHADER_SPARSE_MQA_SPLIT: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sparse_mqa_split.spv"));
+const SHADER_SPARSE_MQA_MERGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/sparse_mqa_merge.spv"));
 const SHADER_MV_BF16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_bf16.spv"));
 const SHADER_GEMM_BF16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_bf16.spv"));
 const SHADER_GEMM_BF16_FALLBACK: &[u8] =
@@ -143,15 +149,27 @@ impl AllocState {
             .record
             .lock()
             .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
-        if !rec.recording && rec.inflight.iter().all(|slot| slot.is_none()) {
-            if let Ok(mut retired) = self.retired.lock() {
-                retired.clear();
-            }
-            return Ok(());
-        }
-        // A readback or buffer drop waits for every submission still in flight.
-        self.host_syncs.fetch_add(1, Ordering::SeqCst);
-        unsafe { self.flush_recorded(&mut rec) }
+        let idle = !rec.recording && rec.inflight.iter().all(|slot| slot.is_none());
+        let flushed = if idle {
+            Ok(())
+        } else {
+            // A readback or buffer drop waits for every submission still in flight.
+            unsafe { self.flush_recorded(&mut rec) }
+        };
+        // VkBuf::drop locks `record` again. Release it before dropping retired buffers.
+        drop(rec);
+        flushed?;
+        self.drop_retired();
+        Ok(())
+    }
+
+    fn drop_retired(&self) {
+        let drained = self
+            .retired
+            .lock()
+            .map(|mut retired| std::mem::take(&mut *retired))
+            .unwrap_or_default();
+        drop(drained);
     }
 
     fn submit_budget(&self) -> Result<()> {
@@ -267,9 +285,6 @@ impl AllocState {
         self.wait_slot(rec, 0)?;
         self.wait_slot(rec, 1)?;
         rec.recording = false;
-        if let Ok(mut retired) = self.retired.lock() {
-            retired.clear();
-        }
         Ok(())
     }
 }
@@ -418,7 +433,10 @@ struct Pipelines {
     gdp_conv: Pipe,
     gdp_prep: Pipe,
     gdp_scan: Pipe,
+    gdp_scan_generic: Pipe,
     gdp_post: Pipe,
+    sparse_mqa_split: Pipe,
+    sparse_mqa_merge: Pipe,
     mqa_prefill: Pipe,
     write_rows: Pipe,
     ln_rows: Pipe,
@@ -467,6 +485,7 @@ pub struct VulkanBackend {
     mqa_scores: Mutex<Option<Box<dyn Buffer>>>,
     mqa_indices: Mutex<Option<Box<dyn Buffer>>>,
     topk_taken: Mutex<Option<Box<dyn Buffer>>>,
+    mqa_partial: Mutex<Option<Box<dyn Buffer>>>,
 }
 
 unsafe impl Send for VulkanBackend {}
@@ -477,8 +496,8 @@ impl VulkanBackend {
         unsafe { Self::init() }
     }
 
-    /// Host reads or writes that flushed a recorded GPU batch, including
-    /// waits for a submission that was still in flight.
+    /// Fence waits performed for a host readback, buffer drop, or pipeline stall.
+    /// A flush counts each waited submission once.
     pub fn host_sync_count(&self) -> u64 {
         self.alloc.host_syncs.load(Ordering::SeqCst)
     }
@@ -724,7 +743,10 @@ impl VulkanBackend {
             gdp_conv: create_pipe(&device, SHADER_GDP_CONV, 6, 24)?,
             gdp_prep: create_pipe(&device, SHADER_GDP_PREP, 4, 24)?,
             gdp_scan: create_pipe(&device, SHADER_GDP_SCAN, 7, 24)?,
+            gdp_scan_generic: create_pipe(&device, SHADER_GDP_SCAN_GENERIC, 7, 24)?,
             gdp_post: create_pipe(&device, SHADER_GDP_POST, 4, 20)?,
+            sparse_mqa_split: create_pipe(&device, SHADER_SPARSE_MQA_SPLIT, 5, 16)?,
+            sparse_mqa_merge: create_pipe(&device, SHADER_SPARSE_MQA_MERGE, 2, 12)?,
             mqa_prefill: create_pipe(&device, SHADER_MQA_PREFILL, 5, 28)?,
             write_rows: create_pipe(&device, SHADER_WRITE_ROWS, 2, 12)?,
             ln_rows: create_pipe(&device, SHADER_LN_ROWS, 4, 12)?,
@@ -839,6 +861,7 @@ impl VulkanBackend {
             mqa_scores: Mutex::new(None),
             mqa_indices: Mutex::new(None),
             topk_taken: Mutex::new(None),
+            mqa_partial: Mutex::new(None),
         })
     }
 
@@ -1210,7 +1233,10 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.gdp_conv);
             destroy_pipe(&self.device, &self.pipelines.gdp_prep);
             destroy_pipe(&self.device, &self.pipelines.gdp_scan);
+            destroy_pipe(&self.device, &self.pipelines.gdp_scan_generic);
             destroy_pipe(&self.device, &self.pipelines.gdp_post);
+            destroy_pipe(&self.device, &self.pipelines.sparse_mqa_split);
+            destroy_pipe(&self.device, &self.pipelines.sparse_mqa_merge);
             destroy_pipe(&self.device, &self.pipelines.mqa_prefill);
             destroy_pipe(&self.device, &self.pipelines.write_rows);
             destroy_pipe(&self.device, &self.pipelines.ln_rows);
@@ -2361,6 +2387,55 @@ impl ComputeBackend for VulkanBackend {
         if dim.div_ceil(32) > 8 {
             return Err(HalError::Shape("sparse mqa head dim exceeds 256".into()));
         }
+        // Long decode contexts split the key walk across workgroups. Short
+        // contexts keep the sequential kernel so the reduction order stays put.
+        if k >= 256 {
+            let splits = 8usize;
+            let partial_n = heads.saturating_mul(splits).saturating_mul(dim + 2);
+            {
+                let mut partial = self
+                    .mqa_partial
+                    .lock()
+                    .map_err(|_| HalError::Message("mqa partial mutex poisoned".into()))?;
+                if partial.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < partial_n {
+                    if let Some(old) = partial.replace(self.alloc_f32(partial_n)?) {
+                        self.alloc.retired.lock().unwrap().push(old);
+                    }
+                }
+            }
+            let partial = self.mqa_partial.lock().unwrap();
+            let partial = partial.as_ref().unwrap();
+            let mut pc = Vec::new();
+            for val in [heads as u32, dim as u32, k as u32, splits as u32] {
+                pc.extend_from_slice(&val.to_le_bytes());
+            }
+            self.dispatch(
+                &self.pipelines.sparse_mqa_split,
+                &[
+                    self.lookup(q)?,
+                    self.lookup(k_cache)?,
+                    self.lookup(v_cache)?,
+                    self.lookup(indices)?,
+                    self.lookup(partial.as_ref())?,
+                ],
+                &pc,
+                heads as u32,
+                splits as u32,
+                1,
+            )?;
+            pc.clear();
+            for val in [heads as u32, dim as u32, splits as u32] {
+                pc.extend_from_slice(&val.to_le_bytes());
+            }
+            return self.dispatch(
+                &self.pipelines.sparse_mqa_merge,
+                &[self.lookup(partial.as_ref())?, self.lookup(out)?],
+                &pc,
+                heads as u32,
+                1,
+                1,
+            );
+        }
         let mut pc = Vec::new();
         for val in [heads as u32, dim as u32, k as u32] {
             pc.extend_from_slice(&val.to_le_bytes());
@@ -2934,6 +3009,11 @@ impl ComputeBackend for VulkanBackend {
             } else {
                 n.div_ceil(8) as u32
             };
+            let gx = if kind == MatvecKind::Mxfp4 {
+                rows.div_ceil(4) as u32
+            } else {
+                rows as u32
+            };
             self.dispatch(
                 pipe,
                 &[
@@ -2943,7 +3023,7 @@ impl ComputeBackend for VulkanBackend {
                     self.lookup(expert)?,
                 ],
                 &pc,
-                rows as u32,
+                gx,
                 gy,
                 1,
             )?;
@@ -3119,8 +3199,13 @@ impl ComputeBackend for VulkanBackend {
             for val in [n_tokens, heads, dim, vdim, ranks, tok0] {
                 pc.extend_from_slice(&as_u32(val, "gdp scan")?.to_le_bytes());
             }
+            let (pipe, gy) = if dim == 128 {
+                (&self.pipelines.gdp_scan, 4u32)
+            } else {
+                (&self.pipelines.gdp_scan_generic, 1u32)
+            };
             self.dispatch(
-                &self.pipelines.gdp_scan,
+                pipe,
                 &[
                     self.lookup(ssm)?,
                     self.lookup(q)?,
@@ -3132,7 +3217,7 @@ impl ComputeBackend for VulkanBackend {
                 ],
                 &pc,
                 heads as u32,
-                1,
+                gy,
                 1,
             )?;
             tok0 += 32;

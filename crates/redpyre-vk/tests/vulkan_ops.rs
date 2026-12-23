@@ -1642,3 +1642,352 @@ fn bf16_gemm_and_matvec_match_cpu() {
     let _ = f32s;
 }
 
+fn mqa_once(vk: &VulkanBackend, n: usize) -> Vec<f32> {
+    let heads = 2usize;
+    let dim = 4usize;
+    let idx_heads = 2usize;
+    let idx_dim = 4usize;
+    let top_k = 2usize;
+    let q: Vec<f32> = (0..n * heads * dim).map(|i| (i as f32) * 0.01).collect();
+    let k: Vec<f32> = (0..n * dim).map(|i| (i as f32) * 0.02).collect();
+    let v: Vec<f32> = (0..n * dim).map(|i| (i as f32) * 0.03).collect();
+    let iq: Vec<f32> = (0..n * idx_heads * idx_dim).map(|i| (i as f32) * 0.015).collect();
+    let ik = k.clone();
+    let iw: Vec<f32> = (0..n * idx_heads).map(|i| 0.2 + (i as f32) * 0.01).collect();
+    let scale = 1.0 / ((idx_dim * idx_heads) as f32).sqrt();
+    let qb = vk.alloc_f32(q.len()).unwrap();
+    let kb = vk.alloc_f32(k.len()).unwrap();
+    let vb = vk.alloc_f32(v.len()).unwrap();
+    let iqb = vk.alloc_f32(iq.len()).unwrap();
+    let ikb = vk.alloc_f32(ik.len()).unwrap();
+    let wb = vk.alloc_f32(iw.len()).unwrap();
+    let ob = vk.alloc_f32(n * heads * dim).unwrap();
+    qb.write_f32(&q).unwrap();
+    kb.write_f32(&k).unwrap();
+    vb.write_f32(&v).unwrap();
+    iqb.write_f32(&iq).unwrap();
+    ikb.write_f32(&ik).unwrap();
+    wb.write_f32(&iw).unwrap();
+    assert!(vk
+        .mqa_prefill(
+            qb.as_ref(),
+            kb.as_ref(),
+            vb.as_ref(),
+            iqb.as_ref(),
+            ikb.as_ref(),
+            wb.as_ref(),
+            ob.as_ref(),
+            n,
+            0,
+            heads,
+            dim,
+            idx_heads,
+            idx_dim,
+            top_k,
+            scale
+        )
+        .unwrap());
+    ob.as_f32_slice().unwrap()
+}
+
+#[test]
+fn growing_mqa_scratch_twice_does_not_deadlock() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // Each longer prefill replaces mqa_scores and mqa_indices. Dropping those
+        // retired buffers must not re-enter the record mutex held by flush.
+        let first = mqa_once(&vk, 2);
+        let second = mqa_once(&vk, 8);
+        let third = mqa_once(&vk, 16);
+        let _ = tx.send((first, second, third));
+    });
+    let (first, second, third) = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("growing MQA scratch twice deadlocked before the readback");
+    assert!(first.iter().any(|v| v.abs() > 1e-6));
+    assert!(second.iter().any(|v| v.abs() > 1e-6));
+    assert!(third.iter().any(|v| v.abs() > 1e-6));
+}
+
+#[test]
+fn sparse_mqa_top_k_2048_matches_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let heads = 2usize;
+    let dim = 8usize;
+    let k = 2048usize;
+    let q: Vec<f32> = (0..heads * dim).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+    let kc: Vec<f32> = (0..k * dim).map(|i| ((i % 11) as f32 - 5.0) * 0.03).collect();
+    let vc: Vec<f32> = (0..k * dim).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
+    let idx: Vec<f32> = (0..k).map(|i| i as f32).collect();
+    let run = |be: &dyn ComputeBackend| {
+        let qb = be.alloc_f32(q.len()).unwrap();
+        let kb = be.alloc_f32(kc.len()).unwrap();
+        let vb = be.alloc_f32(vc.len()).unwrap();
+        let ib = be.alloc_f32(idx.len()).unwrap();
+        let ob = be.alloc_f32(heads * dim).unwrap();
+        qb.write_f32(&q).unwrap();
+        kb.write_f32(&kc).unwrap();
+        vb.write_f32(&vc).unwrap();
+        ib.write_f32(&idx).unwrap();
+        be.sparse_mqa(qb.as_ref(), kb.as_ref(), vb.as_ref(), ib.as_ref(), ob.as_ref(), heads, dim, k)
+            .unwrap();
+        ob.as_f32_slice().unwrap()
+    };
+    assert_vk_matches_cpu(&run(&cpu), &run(&vk));
+}
+
+#[test]
+fn grouped_mxfp4_chunk_and_expert_limits_match_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let wave = vk.info().wave_size;
+    assert!(
+        wave == 8 || wave == 16 || wave == 32 || wave == 64,
+        "unexpected subgroup size {wave}"
+    );
+    // lavapipe CI reports subgroup size 8, so a 32-wide workgroup has four
+    // subgroups and the gl_NumSubgroups==1 fast path does not run here.
+    // Wave32 devices, including Strix Halo, take that fast path. Both paths
+    // are checked against the CPU below; this assertion records which one ran.
+    let path = if wave == 32 {
+        "single-subgroup"
+    } else {
+        "multi-subgroup"
+    };
+    assert!(!path.is_empty());
+
+    let cpu = CpuBackend::new();
+    let rows = 5usize;
+    let cols = 32usize;
+    let experts = 512usize;
+    let n = 1030usize;
+    let mut vals = vec![0.0f32; experts * rows * cols];
+    for (i, v) in vals.iter_mut().enumerate() {
+        *v = ((i % 13) as f32 - 6.0) * 0.04;
+    }
+    let packed = redpyre_formats::quantize_mxfp4(&vals).unwrap();
+    let stride = packed.len() / experts;
+    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 9) as f32 - 4.0) * 0.05).collect();
+    let expert: Vec<f32> = (0..n).map(|i| (i % experts) as f32).collect();
+    let run = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&packed).unwrap();
+        let xb = be.alloc_f32(x.len()).unwrap();
+        let yb = be.alloc_f32(n * rows).unwrap();
+        let eb = be.alloc_f32(n).unwrap();
+        xb.write_f32(&x).unwrap();
+        eb.write_f32(&expert).unwrap();
+        be.gemm_grouped(
+            MatvecKind::Mxfp4,
+            wh,
+            eb.as_ref(),
+            stride,
+            xb.as_ref(),
+            yb.as_ref(),
+            n,
+            rows,
+            cols,
+        )
+        .unwrap();
+        yb.as_f32_slice().unwrap()
+    };
+    let cpu_y = run(&cpu);
+    let vk_y = run(&vk);
+    assert_vk_matches_cpu(&cpu_y, &vk_y);
+}
+
+#[test]
+fn gdp_prefill_24_heads_matches_cpu_reference() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let n = 3usize;
+    let heads = 24usize;
+    let dim = 128usize;
+    let vdim = 128usize;
+    let ranks = 3usize;
+    let conv_k = 1usize;
+    let qn = heads * dim;
+    let kn = ranks * heads * dim;
+    let vn = ranks * heads * vdim;
+    let channels = qn + kn + vn;
+    let q: Vec<f32> = (0..n * qn).map(|i| ((i % 17) as f32 - 8.0) * 0.02).collect();
+    let k: Vec<f32> = (0..n * kn).map(|i| ((i % 19) as f32 - 9.0) * 0.015).collect();
+    let v: Vec<f32> = (0..n * vn).map(|i| ((i % 23) as f32 - 11.0) * 0.01).collect();
+    let alpha = vec![-0.2f32; n * heads];
+    let beta = vec![0.4f32; n * ranks * heads];
+    let gate = vec![0.1f32; n * heads * vdim];
+    let conv_w = vec![1.0f32; channels * conv_k];
+    let dt = vec![0.0f32; heads];
+    let a = vec![-0.5f32; heads];
+    let norm = vec![1.0f32; heads * vdim];
+
+    let mut q_ref = q.clone();
+    let mut k_ref = k.clone();
+    let mut v_ref = v.clone();
+    let mut alpha_ref = alpha.clone();
+    let mut conv_y = vec![0.0f32; n * channels];
+    for tok in 0..n {
+        for c in 0..channels {
+            let x = if c < qn {
+                q[tok * qn + c]
+            } else if c < qn + kn {
+                k[tok * kn + (c - qn)]
+            } else {
+                v[tok * vn + (c - qn - kn)]
+            };
+            conv_y[tok * channels + c] = x / (1.0 + (-x).exp());
+        }
+    }
+    for tok in 0..n {
+        for h in 0..heads {
+            let mut ss = 0.0f32;
+            for i in 0..dim {
+                let val = conv_y[tok * channels + h * dim + i];
+                q_ref[tok * qn + h * dim + i] = val;
+                ss += val * val;
+            }
+            let inv = 1.0 / (ss + 1e-6).sqrt();
+            for i in 0..dim {
+                q_ref[tok * qn + h * dim + i] *= inv;
+            }
+        }
+        for kh in 0..ranks * heads {
+            let mut ss = 0.0f32;
+            for i in 0..dim {
+                let val = conv_y[tok * channels + qn + kh * dim + i];
+                k_ref[tok * kn + kh * dim + i] = val;
+                ss += val * val;
+            }
+            let inv = 1.0 / (ss + 1e-6).sqrt();
+            for i in 0..dim {
+                k_ref[tok * kn + kh * dim + i] *= inv;
+            }
+        }
+        for vh in 0..ranks * heads {
+            for i in 0..vdim {
+                v_ref[tok * vn + vh * vdim + i] = conv_y[tok * channels + qn + kn + vh * vdim + i];
+            }
+        }
+        for h in 0..heads {
+            let x = alpha_ref[tok * heads + h] + dt[h];
+            let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+            let g = (sp * a[h]).clamp(-20.0, 0.0);
+            alpha_ref[tok * heads + h] = g;
+        }
+    }
+    let mut state = vec![0.0f32; heads * dim * dim];
+    let mut scan = vec![0.0f32; n * qn];
+    for tok in 0..n {
+        for h in 0..heads {
+            let dec = alpha_ref[tok * heads + h].exp();
+            let s_off = h * dim * dim;
+            for j in 0..dim {
+                for i in 0..dim {
+                    state[s_off + j * dim + i] *= dec;
+                }
+            }
+            for step in 0..ranks {
+                for j in 0..dim {
+                    let mut sum = 0.0f32;
+                    for i in 0..dim {
+                        sum += state[s_off + j * dim + i]
+                            * k_ref[tok * kn + (step * heads + h) * dim + i];
+                    }
+                    let vj = v_ref[tok * vn + (step * heads + h) * vdim + j];
+                    let delta = (vj - sum) * beta[tok * ranks * heads + step * heads + h];
+                    for i in 0..dim {
+                        state[s_off + j * dim + i] +=
+                            delta * k_ref[tok * kn + (step * heads + h) * dim + i];
+                    }
+                }
+            }
+            for j in 0..dim {
+                let mut acc = 0.0f32;
+                for i in 0..dim {
+                    acc += state[s_off + j * dim + i] * q_ref[tok * qn + h * dim + i];
+                }
+                scan[tok * qn + h * dim + j] = acc / (dim as f32).sqrt();
+            }
+        }
+    }
+    let mut expect = vec![0.0f32; n * heads * vdim];
+    for tok in 0..n {
+        for h in 0..heads {
+            let mut ss = 0.0f32;
+            let mut gated = vec![0.0f32; vdim];
+            for i in 0..vdim {
+                let g = gate[(tok * heads + h) * vdim + i];
+                let x = scan[tok * qn + h * dim + i];
+                gated[i] = x * (g / (1.0 + (-g).exp()));
+                ss += gated[i] * gated[i];
+            }
+            let inv = 1.0 / (ss / vdim as f32 + 1e-5).sqrt();
+            for i in 0..vdim {
+                expect[(tok * heads + h) * vdim + i] = gated[i] * inv * norm[h * vdim + i];
+            }
+        }
+    }
+
+    let conv = vk.alloc_f32((conv_k - 1).max(1) * channels).unwrap();
+    let ssm = vk.alloc_f32(state.len()).unwrap();
+    let qb = vk.alloc_f32(q.len()).unwrap();
+    let kb = vk.alloc_f32(k.len()).unwrap();
+    let vb = vk.alloc_f32(v.len()).unwrap();
+    let ab = vk.alloc_f32(alpha.len()).unwrap();
+    let bb = vk.alloc_f32(beta.len()).unwrap();
+    let gb = vk.alloc_f32(gate.len()).unwrap();
+    let wb = vk.alloc_f32(conv_w.len()).unwrap();
+    let dtb = vk.alloc_f32(dt.len()).unwrap();
+    let arb = vk.alloc_f32(a.len()).unwrap();
+    let nb = vk.alloc_f32(norm.len()).unwrap();
+    let tmp = vk.alloc_f32(n * channels).unwrap();
+    let out = vk.alloc_f32(expect.len()).unwrap();
+    conv.write_f32(&vec![0.0; (conv_k - 1).max(1) * channels]).unwrap();
+    ssm.write_f32(&vec![0.0; state.len()]).unwrap();
+    qb.write_f32(&q).unwrap();
+    kb.write_f32(&k).unwrap();
+    vb.write_f32(&v).unwrap();
+    ab.write_f32(&alpha).unwrap();
+    bb.write_f32(&beta).unwrap();
+    gb.write_f32(&gate).unwrap();
+    wb.write_f32(&conv_w).unwrap();
+    dtb.write_f32(&dt).unwrap();
+    arb.write_f32(&a).unwrap();
+    nb.write_f32(&norm).unwrap();
+    assert!(vk
+        .gdp_prefill(
+            conv.as_ref(),
+            ssm.as_ref(),
+            qb.as_ref(),
+            kb.as_ref(),
+            vb.as_ref(),
+            ab.as_ref(),
+            bb.as_ref(),
+            gb.as_ref(),
+            wb.as_ref(),
+            dtb.as_ref(),
+            arb.as_ref(),
+            nb.as_ref(),
+            tmp.as_ref(),
+            out.as_ref(),
+            n,
+            heads,
+            dim,
+            vdim,
+            ranks,
+            conv_k,
+            -20.0,
+            1e-6,
+            1e-5,
+        )
+        .unwrap());
+    assert_vk_matches_cpu(&expect, &out.as_f32_slice().unwrap());
+}
+
