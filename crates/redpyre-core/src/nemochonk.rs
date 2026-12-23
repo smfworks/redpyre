@@ -1758,6 +1758,7 @@ fn moe_batch(
             packed,
             cfg.latent,
         )?;
+        let routed_t0 = std::time::Instant::now();
         backend.gemm_grouped(
             kind_of(&w.up_exps),
             b.up_exps.h(),
@@ -1798,6 +1799,14 @@ fn moe_batch(
             cfg.latent,
             cfg.rms_eps,
         )?;
+        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            backend.sync()?;
+            eprintln!(
+                "redpyre ffn routed_ms={:.3}",
+                routed_t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let shared_t0 = std::time::Instant::now();
         gemm_w(
             backend,
             &w.up_shexp,
@@ -1815,6 +1824,14 @@ fn moe_batch(
             batch.shared.as_ref(),
             n,
         )?;
+        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            backend.sync()?;
+            eprintln!(
+                "redpyre ffn shared_ms={:.3}",
+                shared_t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let latent_t0 = std::time::Instant::now();
         gemm_w(
             backend,
             &w.latent_up,
@@ -1830,6 +1847,13 @@ fn moe_batch(
             n * n_embd,
             1.0,
         )?;
+        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            backend.sync()?;
+            eprintln!(
+                "redpyre ffn latent_up_ms={:.3}",
+                latent_t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
     }
     Ok(())
 }
@@ -1895,6 +1919,7 @@ fn gdp_device(
     let r = HOUSEHOLDER;
     let dev = cache.dev.as_ref().unwrap();
     let st = cache.dev.as_ref().unwrap().gdp[il].as_ref().unwrap();
+    let proj_t0 = std::time::Instant::now();
     mv_buf(
         backend,
         &w.wq,
@@ -1941,6 +1966,13 @@ fn gdp_device(
         dev.scratch.cur.as_ref(),
         dev.scratch.gate.as_ref(),
     )?;
+    if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+        backend.sync()?;
+        eprintln!(
+            "redpyre decode gdp proj_ms={:.3}",
+            proj_t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     if backend.gdp_prefill(
         st.conv.as_ref(),
         st.ssm.as_ref(),
@@ -1966,6 +1998,7 @@ fn gdp_device(
         GDN_L2_EPS,
         cfg.rms_eps,
     )? {
+        let wo_t0 = std::time::Instant::now();
         mv_buf(
             backend,
             &w.wo,
@@ -1973,6 +2006,13 @@ fn gdp_device(
             dev.scratch.gated.as_ref(),
             dev.scratch.mixed.as_ref(),
         )?;
+        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            backend.sync()?;
+            eprintln!(
+                "redpyre decode gdp wo_ms={:.3}",
+                wo_t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         return Ok(());
     }
     backend.copy_slice(dev.scratch.q.as_ref(), 0, dev.scratch.qkv.as_ref(), 0, qn)?;
@@ -2255,6 +2295,7 @@ fn moe_device(
     let down_cols = w.down_exps.cols;
     backend.fill_zero(dev.scratch.acc.as_ref(), cfg.latent)?;
     let used = cfg.n_expert_used.max(1);
+    let expert_t0 = std::time::Instant::now();
     backend.matvec_id_n(
         kind_of(&w.up_exps),
         b.up_exps.h(),
@@ -2289,6 +2330,13 @@ fn moe_device(
         cfg.latent,
         used,
     )?;
+    if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+        backend.sync()?;
+        eprintln!(
+            "redpyre decode moe expert_ms={:.3}",
+            expert_t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     backend.rmsnorm_buf(
         dev.scratch.acc.as_ref(),
         side.routed_norm.as_ref(),

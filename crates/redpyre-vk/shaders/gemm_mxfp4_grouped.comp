@@ -16,7 +16,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint TILE = 8u;
-const uint ROWS = 4u;
+const uint ROWS = 1u;
 shared float partial[8 * 32];
 const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
 

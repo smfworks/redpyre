@@ -1800,6 +1800,14 @@ fn grouped_mxfp4_chunk_and_expert_limits_match_cpu() {
     let cpu_y = run(&cpu);
     let vk_y = run(&vk);
     assert_vk_matches_cpu(&cpu_y, &vk_y);
+    // lavapipe has no 16x16x16 cooperative matrix, so this parity run uses the
+    // scalar grouped kernel. A device that creates the cooperative pipeline is
+    // not covered by this CI shape.
+    if vk.mxfp4_grouped_coop_enabled() {
+        eprintln!("grouped MXFP4 cooperative-matrix pipeline ran");
+    } else {
+        eprintln!("grouped MXFP4 cooperative-matrix pipeline was not created on this device");
+    }
 }
 
 #[test]

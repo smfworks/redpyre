@@ -72,6 +72,8 @@ const SHADER_MOE_PREFIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_p
 const SHADER_MOE_COMBINE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_combine.spv"));
 const SHADER_GEMM_MXFP4_G: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped.spv"));
+const SHADER_GEMM_MXFP4_G_COOP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped_coop.spv"));
 const SHADER_GEMM_Q8_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_grouped.spv"));
 const SHADER_GEMM_F32_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32_grouped.spv"));
 const SHADER_GDP_CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_conv_scan.spv"));
@@ -427,6 +429,7 @@ struct Pipelines {
     moe_prefix: Pipe,
     moe_combine: Pipe,
     gemm_mxfp4_g: Pipe,
+    gemm_mxfp4_g_coop: Option<Pipe>,
     gemm_q8_g: Pipe,
     gemm_f32_g: Pipe,
     gemm_bf16_g: Pipe,
@@ -505,6 +508,16 @@ impl VulkanBackend {
     /// True when decode top-k uses the shared-memory bitonic sort.
     pub fn topk_sort_enabled(&self) -> bool {
         self.pipelines.topk_sort.is_some()
+    }
+
+    /// True when grouped MXFP4 GEMM uses the FP16 cooperative-matrix pipeline.
+    pub fn mxfp4_grouped_coop_enabled(&self) -> bool {
+        self.pipelines.gemm_mxfp4_g_coop.is_some()
+    }
+
+    /// True when BF16 GEMM uses the FP16 cooperative-matrix pipeline.
+    pub fn bf16_gemm_coop_enabled(&self) -> bool {
+        self.pipelines.gemm_bf16_coop
     }
 
     pub fn reset_host_sync_count(&self) {
@@ -737,6 +750,7 @@ impl VulkanBackend {
             moe_prefix: create_pipe(&device, SHADER_MOE_PREFIX, 2, 4)?,
             moe_combine: create_pipe(&device, SHADER_MOE_COMBINE, 4, 12)?,
             gemm_mxfp4_g: create_pipe(&device, SHADER_GEMM_MXFP4_G, 4, 20)?,
+            gemm_mxfp4_g_coop: None,
             gemm_q8_g: create_pipe(&device, SHADER_GEMM_Q8_G, 4, 20)?,
             gemm_f32_g: create_pipe(&device, SHADER_GEMM_F32_G, 4, 20)?,
             gemm_bf16_g: create_pipe(&device, SHADER_GEMM_BF16_G, 4, 20)?,
@@ -772,6 +786,7 @@ impl VulkanBackend {
                         gemm_bf16,
                         gemm_coop: true,
                         gemm_bf16_coop,
+                        gemm_mxfp4_g_coop: create_pipe(&device, SHADER_GEMM_MXFP4_G_COOP, 4, 20).ok(),
                         ..pipelines
                     }
                 }
@@ -1227,6 +1242,9 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.moe_prefix);
             destroy_pipe(&self.device, &self.pipelines.moe_combine);
             destroy_pipe(&self.device, &self.pipelines.gemm_mxfp4_g);
+            if let Some(pipe) = &self.pipelines.gemm_mxfp4_g_coop {
+                destroy_pipe(&self.device, pipe);
+            }
             destroy_pipe(&self.device, &self.pipelines.gemm_q8_g);
             destroy_pipe(&self.device, &self.pipelines.gemm_f32_g);
             destroy_pipe(&self.device, &self.pipelines.gemm_bf16_g);
@@ -1791,7 +1809,7 @@ impl ComputeBackend for VulkanBackend {
                 let gy = if self.pipelines.gemm_bf16_coop {
                     n_tokens.div_ceil(16) as u32
                 } else {
-                    n_tokens as u32
+                    n_tokens.div_ceil(8) as u32
                 };
                 self.dispatch(
                     &self.pipelines.gemm_bf16,
@@ -2996,6 +3014,13 @@ impl ComputeBackend for VulkanBackend {
         } else {
             stride
         };
+        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            eprintln!(
+                "redpyre gemm mxfp4_coop={} bf16_coop={}",
+                u8::from(self.pipelines.gemm_mxfp4_g_coop.is_some()),
+                u8::from(self.pipelines.gemm_bf16_coop)
+            );
+        }
         let chunk = 1024usize;
         let mut tok_base = 0usize;
         while tok_base < n_tokens {
@@ -3009,10 +3034,21 @@ impl ComputeBackend for VulkanBackend {
             } else {
                 n.div_ceil(8) as u32
             };
-            let gx = if kind == MatvecKind::Mxfp4 {
-                rows.div_ceil(4) as u32
+            let coop_mxfp4 = kind == MatvecKind::Mxfp4 && self.pipelines.gemm_mxfp4_g_coop.is_some();
+            let gy = if coop_mxfp4 {
+                n.div_ceil(16) as u32
+            } else {
+                gy
+            };
+            let gx = if coop_mxfp4 {
+                rows.div_ceil(16) as u32
             } else {
                 rows as u32
+            };
+            let pipe = if coop_mxfp4 {
+                self.pipelines.gemm_mxfp4_g_coop.as_ref().unwrap()
+            } else {
+                pipe
             };
             self.dispatch(
                 pipe,

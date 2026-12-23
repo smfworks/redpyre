@@ -17,7 +17,8 @@ layout(push_constant) uniform PC {
     uint w_off;
 } pc;
 
-shared float partial[32];
+const uint TILE = 8u;
+shared float partial[8 * 32];
 
 uint load_u16(uint byte_off) {
     uint aligned = byte_off & ~3u;
@@ -31,29 +32,35 @@ uint load_u16(uint byte_off) {
 
 void main() {
     uint row = gl_WorkGroupID.x;
-    uint tok = gl_WorkGroupID.y;
+    uint tok0 = gl_WorkGroupID.y * TILE;
     uint live = pc.use_count == 0u ? pc.n_tokens : min(pc.n_tokens, uint(count[0]));
-    if (row >= pc.rows || tok >= live) {
+    if (row >= pc.rows || tok0 >= live) {
         return;
     }
     uint tid = gl_LocalInvocationID.x;
-    float acc = 0.0;
+    float acc[8];
+    for (uint t = 0u; t < TILE; ++t) acc[t] = 0.0;
     uint row_off = pc.w_off + row * pc.cols * 2u;
-    uint x_off = tok * pc.cols;
     for (uint c = tid; c < pc.cols; c += 32u) {
         float wv = uintBitsToFloat(load_u16(row_off + c * 2u) << 16u);
-        acc += wv * x[x_off + c];
+        for (uint t = 0u; t < TILE; ++t) {
+            uint tok = tok0 + t;
+            if (tok < live) acc[t] += wv * x[tok * pc.cols + c];
+        }
     }
-    acc = subgroupAdd(acc);
-    if (gl_SubgroupInvocationID == 0u) {
-        partial[gl_SubgroupID] = acc;
+    for (uint t = 0u; t < TILE; ++t) {
+        float sub = subgroupAdd(acc[t]);
+        if (gl_SubgroupInvocationID == 0u) partial[t * 32u + gl_SubgroupID] = sub;
     }
     barrier();
     if (tid == 0u) {
-        float sum = 0.0;
-        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
-            sum += partial[s];
+        for (uint t = 0u; t < TILE; ++t) {
+            uint tok = tok0 + t;
+            if (tok < live) {
+                float sum = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[t * 32u + s];
+                y[tok * pc.rows + row] = sum;
+            }
         }
-        y[tok * pc.rows + row] = sum;
     }
 }

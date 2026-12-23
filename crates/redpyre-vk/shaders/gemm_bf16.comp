@@ -58,7 +58,11 @@ void main() {
             float wv = 0.0;
             if (row < pc.rows && col < pc.cols) {
                 uint byte_off = pc.w_off + (row * pc.cols + col) * 2u;
-                wv = uintBitsToFloat(load_u16(byte_off) << 16u);
+                uint bits;
+                if ((byte_off & 3u) == 0u) bits = w[byte_off >> 2u] & 0xFFFFu;
+                else if ((byte_off & 3u) == 2u) bits = w[byte_off >> 2u] >> 16u;
+                else bits = load_u16(byte_off);
+                wv = uintBitsToFloat(bits << 16u);
             }
             tile_b[i] = float16_t(wv);
         }
