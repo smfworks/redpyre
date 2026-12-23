@@ -1245,10 +1245,18 @@ fn run_layers_batch(
                 )?;
             }
         }
+        let stage_t0 = std::time::Instant::now();
         if layer.gdp.is_some() {
             gdp_batch(backend, layer, b, cache, cfg, n, il)?;
         } else {
             mqa_batch(backend, layer, b, cache, cfg, n, n_embd, il, start)?;
+        }
+        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            backend.sync()?;
+            eprintln!(
+                "redpyre stage layer={il} attn_ms={:.3}",
+                stage_t0.elapsed().as_secs_f64() * 1000.0
+            );
         }
         {
             let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
@@ -1283,10 +1291,18 @@ fn run_layers_batch(
                     cfg.rms_eps,
                 )?;
             }
+            let ffn_t0 = std::time::Instant::now();
             if layer.moe.is_some() {
                 moe_batch(backend, layer, b, cache, cfg, n, n_embd)?;
             } else if let Some(dense) = &layer.dense {
                 dense_batch(backend, dense, b, cache, n)?;
+            }
+            if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+                backend.sync()?;
+                eprintln!(
+                    "redpyre stage layer={il} ffn_ms={:.3}",
+                    ffn_t0.elapsed().as_secs_f64() * 1000.0
+                );
             }
             let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
             backend.hc_write_rows(
@@ -1883,6 +1899,62 @@ fn gdp_device(
     let qn = h * d;
     let kn = r * h * d;
     let vn = r * h * v;
+    mv_buf(
+        backend,
+        &w.beta,
+        b.beta.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.beta.as_ref(),
+    )?;
+    backend.sigmoid_inplace(dev.scratch.beta.as_ref(), r * h)?;
+    mv_buf(
+        backend,
+        &w.alpha,
+        b.alpha.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.alpha.as_ref(),
+    )?;
+    mv_buf(
+        backend,
+        &w.wg,
+        b.wg.h(),
+        dev.scratch.cur.as_ref(),
+        dev.scratch.gate.as_ref(),
+    )?;
+    if backend.gdp_prefill(
+        st.conv.as_ref(),
+        st.ssm.as_ref(),
+        dev.scratch.q.as_ref(),
+        dev.scratch.k.as_ref(),
+        dev.scratch.v.as_ref(),
+        dev.scratch.alpha.as_ref(),
+        dev.scratch.beta.as_ref(),
+        dev.scratch.gate.as_ref(),
+        side.conv.as_ref(),
+        side.dt_bias.as_ref(),
+        side.a.as_ref(),
+        side.norm.as_ref(),
+        dev.scratch.conv_out.as_ref(),
+        dev.scratch.gated.as_ref(),
+        1,
+        h,
+        d,
+        v,
+        r,
+        cfg.ssm_conv,
+        cfg.ssm_decay_min,
+        GDN_L2_EPS,
+        cfg.rms_eps,
+    )? {
+        mv_buf(
+            backend,
+            &w.wo,
+            b.wo.h(),
+            dev.scratch.gated.as_ref(),
+            dev.scratch.mixed.as_ref(),
+        )?;
+        return Ok(());
+    }
     backend.copy_slice(dev.scratch.q.as_ref(), 0, dev.scratch.qkv.as_ref(), 0, qn)?;
     backend.copy_slice(dev.scratch.k.as_ref(), 0, dev.scratch.qkv.as_ref(), qn, kn)?;
     backend.copy_slice(

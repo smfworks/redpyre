@@ -20,6 +20,7 @@ void main() {
     }
     uint base = tok * pc.max_kv;
     for (uint i = tid; i < n_kv; i += 256u) taken[base + i] = 0u;
+    memoryBarrierBuffer();
     barrier();
     for (uint slot = 0u; slot < ksel; ++slot) {
         float best = -3.402823e38;
@@ -46,6 +47,7 @@ void main() {
             indices[tok * pc.top_k + slot] = float(besti[0]);
             taken[base + besti[0]] = 1u;
         }
+        memoryBarrierBuffer();
         barrier();
     }
 }

@@ -70,6 +70,7 @@ const SHADERS: &[&str] = &[
     "topk_serial",
     "indexer_rows",
     "topk_rows",
+    "topk_sort",
 ];
 
 fn main() {

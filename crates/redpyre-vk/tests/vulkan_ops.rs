@@ -1507,3 +1507,25 @@ fn packed_moe_and_mqa_prefill_match_cpu() {
     assert!(vk.mqa_prefill(qb.as_ref(), kb.as_ref(), vb.as_ref(), iqb.as_ref(), ikb.as_ref(), wb.as_ref(), ob.as_ref(), n, 0, heads, dim, idx_heads, idx_dim, top_k, scale).unwrap());
     assert_vk_matches_cpu(&cpu_out, &ob.as_f32_slice().unwrap());
 }
+
+#[test]
+fn topk_sort_matches_cpu_with_ties() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let seq = 2100usize;
+    let k = 2048usize;
+    let mut scores = vec![0.0f32; seq];
+    for (i, s) in scores.iter_mut().enumerate() {
+        *s = ((i * 17) % 11) as f32;
+    }
+    let run = |be: &dyn ComputeBackend| {
+        let sb = be.alloc_f32(seq).unwrap();
+        let ib = be.alloc_f32(k).unwrap();
+        sb.write_f32(&scores).unwrap();
+        be.topk_indices(sb.as_ref(), ib.as_ref(), seq, k).unwrap();
+        ib.as_f32_slice().unwrap()
+    };
+    assert_eq!(run(&cpu), run(&vk));
+}

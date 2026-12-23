@@ -82,6 +82,7 @@ const SHADER_MQA_PREFILL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mqa_
 const SHADER_INDEXER_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/indexer_rows.spv"));
 const SHADER_TOPK_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_rows.spv"));
 const SHADER_TOPK_SERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_serial.spv"));
+const SHADER_TOPK_SORT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_sort.spv"));
 const SHADER_WRITE_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/write_rows.spv"));
 const SHADER_LN_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows.spv"));
 
@@ -364,6 +365,7 @@ struct Pipelines {
     indexer: Pipe,
     topk: Pipe,
     topk_serial: Pipe,
+    topk_sort: Option<Pipe>,
     indexer_rows: Pipe,
     topk_rows: Pipe,
     sparse_mqa: Pipe,
@@ -659,7 +661,8 @@ impl VulkanBackend {
             gated_rms: create_pipe(&device, SHADER_GATED_RMS, 4, 16)?,
             indexer: create_pipe(&device, SHADER_INDEXER, 4, 16)?,
             topk: create_pipe(&device, SHADER_TOPK, 3, 8)?,
-            topk_serial: create_pipe(&device, SHADER_TOPK_SERIAL, 2, 8)?,
+            topk_serial: create_pipe(&device, SHADER_TOPK_SERIAL, 3, 8)?,
+            topk_sort: None,
             indexer_rows: create_pipe(&device, SHADER_INDEXER_ROWS, 4, 28)?,
             topk_rows: create_pipe(&device, SHADER_TOPK_ROWS, 3, 16)?,
             sparse_mqa: create_pipe(&device, SHADER_SPARSE_MQA, 5, 12)?,
@@ -721,6 +724,9 @@ impl VulkanBackend {
         let mut pipelines = pipelines;
         if max_workgroup_invocations >= 512 && max_workgroup_x >= 512 {
             pipelines.moe_route = Some(create_pipe(&device, SHADER_MOE_ROUTE, 4, 24)?);
+        }
+        if max_shared_memory >= 32768 && max_workgroup_invocations >= 256 && max_workgroup_x >= 256 {
+            pipelines.topk_sort = Some(create_pipe(&device, SHADER_TOPK_SORT, 2, 8)?);
         }
 
         let info = BackendInfo {
@@ -1125,6 +1131,9 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.indexer);
             destroy_pipe(&self.device, &self.pipelines.topk);
             destroy_pipe(&self.device, &self.pipelines.topk_serial);
+            if let Some(pipe) = &self.pipelines.topk_sort {
+                destroy_pipe(&self.device, pipe);
+            }
             destroy_pipe(&self.device, &self.pipelines.indexer_rows);
             destroy_pipe(&self.device, &self.pipelines.topk_rows);
             destroy_pipe(&self.device, &self.pipelines.sparse_mqa);
@@ -2245,32 +2254,38 @@ impl ComputeBackend for VulkanBackend {
         let mut pc = Vec::new();
         pc.extend_from_slice(&(seq as u32).to_le_bytes());
         pc.extend_from_slice(&(k as u32).to_le_bytes());
-        if self.max_workgroup_invocations >= 256 && self.max_workgroup_x >= 256 {
-            self.ensure_topk_taken(seq)?;
-            let taken = self.topk_taken.lock().unwrap();
-            let taken = taken.as_ref().unwrap();
-            self.dispatch(
-                &self.pipelines.topk,
-                &[
-                    self.lookup(scores)?,
-                    self.lookup(indices)?,
-                    self.lookup(taken.as_ref())?,
-                ],
-                &pc,
-                1,
-                1,
-                1,
-            )
-        } else {
-            self.dispatch(
-                &self.pipelines.topk_serial,
-                &[self.lookup(scores)?, self.lookup(indices)?],
-                &pc,
-                1,
-                1,
-                1,
-            )
+        if seq <= 4096 {
+            if let Some(pipe) = &self.pipelines.topk_sort {
+                return self.dispatch(
+                    pipe,
+                    &[self.lookup(scores)?, self.lookup(indices)?],
+                    &pc,
+                    1,
+                    1,
+                    1,
+                );
+            }
         }
+        self.ensure_topk_taken(seq)?;
+        let taken = self.topk_taken.lock().unwrap();
+        let taken = taken.as_ref().unwrap();
+        let pipe = if self.max_workgroup_invocations >= 256 && self.max_workgroup_x >= 256 {
+            &self.pipelines.topk
+        } else {
+            &self.pipelines.topk_serial
+        };
+        self.dispatch(
+            pipe,
+            &[
+                self.lookup(scores)?,
+                self.lookup(indices)?,
+                self.lookup(taken.as_ref())?,
+            ],
+            &pc,
+            1,
+            1,
+            1,
+        )
     }
 
     fn sparse_mqa(
