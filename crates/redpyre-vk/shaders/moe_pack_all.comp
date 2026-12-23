@@ -1,5 +1,5 @@
 #version 460
-layout(local_size_x = 256) in;
+layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) readonly buffer Ib { float ids[]; };
 layout(set = 0, binding = 1) readonly buffer Wb { float weights[]; };
 layout(set = 0, binding = 2) buffer Tb { float tok[]; };
@@ -9,20 +9,20 @@ layout(set = 0, binding = 5) buffer Rb { float slot_row[]; };
 layout(set = 0, binding = 6) buffer Cb { float counts[]; };
 layout(set = 0, binding = 7) buffer Ob { float offsets[]; };
 layout(push_constant) uniform PC { uint n_tokens; uint n_used; uint n_expert; uint phase; } pc;
-shared uint cnt[256];
+shared uint cnt[64];
 void main() {
     uint e = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
     if (e >= pc.n_expert) return;
     uint mine = 0u;
-    for (uint t = tid; t < pc.n_tokens; t += 256u) {
+    for (uint t = tid; t < pc.n_tokens; t += 64u) {
         for (uint s = 0u; s < pc.n_used; ++s) {
             if (uint(ids[t * pc.n_used + s]) == e) mine += 1u;
         }
     }
     cnt[tid] = mine;
     barrier();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
         if (tid < stride) cnt[tid] += cnt[tid + stride];
         barrier();
     }
@@ -37,7 +37,7 @@ void main() {
     cnt[tid] = raw;
     barrier();
     // Hillis-Steele inclusive scan, then convert to exclusive.
-    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+    for (uint offset = 1u; offset < 64u; offset <<= 1u) {
         uint add = 0u;
         if (tid >= offset) add = cnt[tid - offset];
         barrier();
@@ -46,7 +46,7 @@ void main() {
     }
     uint base = cnt[tid] - raw;
     uint cursor = base;
-    for (uint t = tid; t < pc.n_tokens; t += 256u) {
+    for (uint t = tid; t < pc.n_tokens; t += 64u) {
         for (uint s = 0u; s < pc.n_used; ++s) {
             uint at = t * pc.n_used + s;
             if (uint(ids[at]) == e) {

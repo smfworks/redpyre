@@ -1373,3 +1373,137 @@ fn moe_route_parallel_matches_cpu_with_ties() {
     assert_vk_matches_cpu(&cw, &vw);
     assert_eq!(vid[0], 3.0, "tie must keep the lower expert index");
 }
+
+#[test]
+fn packed_moe_and_mqa_prefill_match_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let ids_v = [0.0, 1.0, 1.0, 0.0, 2.0, 1.0];
+    let w_v = [0.5, 0.25, 0.75, 0.4, 0.6, 0.1];
+    let run_pack = |be: &dyn ComputeBackend| {
+        let ids = be.alloc_f32(6).unwrap();
+        let w = be.alloc_f32(6).unwrap();
+        let tok = be.alloc_f32(6).unwrap();
+        let scale = be.alloc_f32(6).unwrap();
+        let expert = be.alloc_f32(6).unwrap();
+        let slot = be.alloc_f32(6).unwrap();
+        ids.write_f32(&ids_v).unwrap();
+        w.write_f32(&w_v).unwrap();
+        be.moe_pack_all(ids.as_ref(), w.as_ref(), tok.as_ref(), scale.as_ref(), expert.as_ref(), slot.as_ref(), 3, 2, 3)
+            .unwrap();
+        (
+            tok.as_f32_slice().unwrap(),
+            expert.as_f32_slice().unwrap(),
+            slot.as_f32_slice().unwrap(),
+            scale.as_f32_slice().unwrap(),
+        )
+    };
+    let (ct, ce, cs, cw) = run_pack(&cpu);
+    let (vt, ve, vs, vw) = run_pack(&vk);
+    assert_eq!(ct, vt);
+    assert_eq!(ce, ve);
+    assert_eq!(cs, vs);
+    assert_vk_matches_cpu(&cw, &vw);
+
+    let weights = [1.0f32, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 2.0, 3.0, 0.0, 0.0, 3.0];
+    let x = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let expert = [0.0f32, 1.0, 2.0];
+    let run_gemm = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&f32_bytes(&weights)).unwrap();
+        let xb = be.alloc_f32(6).unwrap();
+        let yb = be.alloc_f32(6).unwrap();
+        let eb = be.alloc_f32(3).unwrap();
+        xb.write_f32(&x).unwrap();
+        eb.write_f32(&expert).unwrap();
+        be.gemm_grouped(MatvecKind::F32, wh, eb.as_ref(), 16, xb.as_ref(), yb.as_ref(), 3, 2, 2)
+            .unwrap();
+        yb.as_f32_slice().unwrap()
+    };
+    assert_vk_matches_cpu(&run_gemm(&cpu), &run_gemm(&vk));
+
+    let down = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let slot = [1.0f32, 0.0, 2.0, 1.0];
+    let scale = [0.5f32, 0.25, 0.75, 0.1];
+    let run_combine = |be: &dyn ComputeBackend| {
+        let db = be.alloc_f32(6).unwrap();
+        let sb = be.alloc_f32(4).unwrap();
+        let wb = be.alloc_f32(4).unwrap();
+        let ob = be.alloc_f32(4).unwrap();
+        db.write_f32(&down).unwrap();
+        sb.write_f32(&slot).unwrap();
+        wb.write_f32(&scale).unwrap();
+        be.moe_combine(db.as_ref(), sb.as_ref(), wb.as_ref(), ob.as_ref(), 2, 2, 2)
+            .unwrap();
+        ob.as_f32_slice().unwrap()
+    };
+    assert_vk_matches_cpu(&run_combine(&cpu), &run_combine(&vk));
+
+    let n = 6usize;
+    let heads = 2usize;
+    let dim = 4usize;
+    let idx_heads = 2usize;
+    let idx_dim = 4usize;
+    let top_k = 2usize;
+    let q: Vec<f32> = (0..n * heads * dim).map(|i| (i as f32) * 0.01).collect();
+    let k: Vec<f32> = (0..n * dim).map(|i| (i as f32) * 0.02).collect();
+    let v: Vec<f32> = (0..n * dim).map(|i| (i as f32) * 0.03).collect();
+    let iq: Vec<f32> = (0..n * idx_heads * idx_dim).map(|i| (i as f32) * 0.015).collect();
+    let ik = k.clone();
+    let iw: Vec<f32> = (0..n * idx_heads).map(|i| 0.2 + (i as f32) * 0.01).collect();
+    let scale = 1.0 / ((idx_dim * idx_heads) as f32).sqrt();
+    let cpu_out = {
+        let mut out = vec![0.0f32; n * heads * dim];
+        for tok in 0..n {
+            let n_kv = tok + 1;
+            let mut indices = vec![0.0f32; top_k];
+            let ksel = if n_kv <= top_k {
+                for (s, slot) in indices.iter_mut().enumerate().take(n_kv) {
+                    *slot = s as f32;
+                }
+                n_kv
+            } else {
+                let iqb = cpu.alloc_f32(idx_heads * idx_dim).unwrap();
+                let ikb = cpu.alloc_f32(n * idx_dim).unwrap();
+                let wb = cpu.alloc_f32(idx_heads).unwrap();
+                let sb = cpu.alloc_f32(n_kv).unwrap();
+                iqb.write_f32(&iq[tok * idx_heads * idx_dim..(tok + 1) * idx_heads * idx_dim]).unwrap();
+                ikb.write_f32(&ik).unwrap();
+                wb.write_f32(&iw[tok * idx_heads..(tok + 1) * idx_heads]).unwrap();
+                cpu.indexer_scores(iqb.as_ref(), ikb.as_ref(), wb.as_ref(), sb.as_ref(), idx_heads, idx_dim, n_kv, scale).unwrap();
+                let ib = cpu.alloc_f32(top_k).unwrap();
+                cpu.topk_indices(sb.as_ref(), ib.as_ref(), n_kv, top_k).unwrap();
+                indices = ib.as_f32_slice().unwrap();
+                top_k
+            };
+            let qb = cpu.alloc_f32(heads * dim).unwrap();
+            let kb = cpu.alloc_f32(n * dim).unwrap();
+            let vb = cpu.alloc_f32(n * dim).unwrap();
+            let ib = cpu.alloc_f32(top_k).unwrap();
+            let ob = cpu.alloc_f32(heads * dim).unwrap();
+            qb.write_f32(&q[tok * heads * dim..(tok + 1) * heads * dim]).unwrap();
+            kb.write_f32(&k).unwrap();
+            vb.write_f32(&v).unwrap();
+            ib.write_f32(&indices).unwrap();
+            cpu.sparse_mqa(qb.as_ref(), kb.as_ref(), vb.as_ref(), ib.as_ref(), ob.as_ref(), heads, dim, ksel).unwrap();
+            out[tok * heads * dim..(tok + 1) * heads * dim].copy_from_slice(&ob.as_f32_slice().unwrap());
+        }
+        out
+    };
+    let qb = vk.alloc_f32(q.len()).unwrap();
+    let kb = vk.alloc_f32(k.len()).unwrap();
+    let vb = vk.alloc_f32(v.len()).unwrap();
+    let iqb = vk.alloc_f32(iq.len()).unwrap();
+    let ikb = vk.alloc_f32(ik.len()).unwrap();
+    let wb = vk.alloc_f32(iw.len()).unwrap();
+    let ob = vk.alloc_f32(n * heads * dim).unwrap();
+    qb.write_f32(&q).unwrap();
+    kb.write_f32(&k).unwrap();
+    vb.write_f32(&v).unwrap();
+    iqb.write_f32(&iq).unwrap();
+    ikb.write_f32(&ik).unwrap();
+    wb.write_f32(&iw).unwrap();
+    assert!(vk.mqa_prefill(qb.as_ref(), kb.as_ref(), vb.as_ref(), iqb.as_ref(), ikb.as_ref(), wb.as_ref(), ob.as_ref(), n, 0, heads, dim, idx_heads, idx_dim, top_k, scale).unwrap());
+    assert_vk_matches_cpu(&cpu_out, &ob.as_f32_slice().unwrap());
+}

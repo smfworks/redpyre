@@ -79,6 +79,9 @@ const SHADER_GDP_PREP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_pre
 const SHADER_GDP_SCAN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_scan.spv"));
 const SHADER_GDP_POST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_post.spv"));
 const SHADER_MQA_PREFILL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mqa_prefill.spv"));
+const SHADER_INDEXER_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/indexer_rows.spv"));
+const SHADER_TOPK_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_rows.spv"));
+const SHADER_TOPK_SERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_serial.spv"));
 const SHADER_WRITE_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/write_rows.spv"));
 const SHADER_LN_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows.spv"));
 
@@ -91,6 +94,7 @@ struct RecordState {
     recording: bool,
     pending_sets: Vec<(vk::DescriptorSetLayout, vk::DescriptorSet)>,
     free_sets: HashMap<u64, Vec<vk::DescriptorSet>>,
+    dispatches: u32,
 }
 
 struct AllocState {
@@ -164,6 +168,7 @@ impl AllocState {
             .device
             .create_fence(&vk::FenceCreateInfo::default(), None)
             .map_err(|e| HalError::Message(format!("fence: {e}")))?;
+        let started = std::time::Instant::now();
         let submitted = self
             .device
             .queue_submit(self.queue, std::slice::from_ref(&submit), fence)
@@ -175,6 +180,14 @@ impl AllocState {
         } else {
             Ok(())
         };
+        if std::env::var_os("REDPYRE_SUBMIT_TRACE").is_some() {
+            eprintln!(
+                "redpyre submit dispatches={} wait_ms={:.3}",
+                rec.dispatches,
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        rec.dispatches = 0;
         self.device.destroy_fence(fence, None);
         submitted?;
         waited?;
@@ -286,6 +299,9 @@ struct Pipelines {
     gated_rms: Pipe,
     indexer: Pipe,
     topk: Pipe,
+    topk_serial: Pipe,
+    indexer_rows: Pipe,
+    topk_rows: Pipe,
     sparse_mqa: Pipe,
     write_row: Pipe,
     moe_route: Option<Pipe>,
@@ -364,6 +380,8 @@ pub struct VulkanBackend {
     gemm_count: Mutex<Option<Box<dyn Buffer>>>,
     moe_counts: Mutex<Option<Box<dyn Buffer>>>,
     moe_offsets: Mutex<Option<Box<dyn Buffer>>>,
+    mqa_scores: Mutex<Option<Box<dyn Buffer>>>,
+    mqa_indices: Mutex<Option<Box<dyn Buffer>>>,
 }
 
 unsafe impl Send for VulkanBackend {}
@@ -574,6 +592,9 @@ impl VulkanBackend {
             gated_rms: create_pipe(&device, SHADER_GATED_RMS, 4, 16)?,
             indexer: create_pipe(&device, SHADER_INDEXER, 4, 16)?,
             topk: create_pipe(&device, SHADER_TOPK, 2, 8)?,
+            topk_serial: create_pipe(&device, SHADER_TOPK_SERIAL, 2, 8)?,
+            indexer_rows: create_pipe(&device, SHADER_INDEXER_ROWS, 4, 24)?,
+            topk_rows: create_pipe(&device, SHADER_TOPK_ROWS, 2, 16)?,
             sparse_mqa: create_pipe(&device, SHADER_SPARSE_MQA, 5, 12)?,
             write_row: create_pipe(&device, SHADER_WRITE_ROW, 2, 8)?,
             moe_route: None,
@@ -600,14 +621,14 @@ impl VulkanBackend {
             moe_pack_all: create_pipe(&device, SHADER_MOE_PACK_ALL, 8, 16)?,
             moe_prefix: create_pipe(&device, SHADER_MOE_PREFIX, 2, 4)?,
             moe_combine: create_pipe(&device, SHADER_MOE_COMBINE, 4, 12)?,
-            gemm_mxfp4_g: create_pipe(&device, SHADER_GEMM_MXFP4_G, 4, 16)?,
-            gemm_q8_g: create_pipe(&device, SHADER_GEMM_Q8_G, 4, 16)?,
-            gemm_f32_g: create_pipe(&device, SHADER_GEMM_F32_G, 4, 16)?,
+            gemm_mxfp4_g: create_pipe(&device, SHADER_GEMM_MXFP4_G, 4, 20)?,
+            gemm_q8_g: create_pipe(&device, SHADER_GEMM_Q8_G, 4, 20)?,
+            gemm_f32_g: create_pipe(&device, SHADER_GEMM_F32_G, 4, 20)?,
             gdp_conv: create_pipe(&device, SHADER_GDP_CONV, 6, 24)?,
             gdp_prep: create_pipe(&device, SHADER_GDP_PREP, 4, 24)?,
             gdp_scan: create_pipe(&device, SHADER_GDP_SCAN, 7, 24)?,
             gdp_post: create_pipe(&device, SHADER_GDP_POST, 4, 20)?,
-            mqa_prefill: create_pipe(&device, SHADER_MQA_PREFILL, 7, 36)?,
+            mqa_prefill: create_pipe(&device, SHADER_MQA_PREFILL, 5, 28)?,
             write_rows: create_pipe(&device, SHADER_WRITE_ROWS, 2, 12)?,
             ln_rows: create_pipe(&device, SHADER_LN_ROWS, 4, 12)?,
         };
@@ -676,6 +697,7 @@ impl VulkanBackend {
                 recording: false,
                 pending_sets: Vec::new(),
                 free_sets: HashMap::new(),
+                dispatches: 0,
             }),
         });
 
@@ -700,6 +722,8 @@ impl VulkanBackend {
             gemm_count: Mutex::new(None),
             moe_counts: Mutex::new(None),
             moe_offsets: Mutex::new(None),
+            mqa_scores: Mutex::new(None),
+            mqa_indices: Mutex::new(None),
         })
     }
 
@@ -830,7 +854,7 @@ impl VulkanBackend {
             let bindings = buffers.len() as u32;
             let sets_live = self.alloc.sets_allocated.load(Ordering::SeqCst);
             let desc_live = self.alloc.descriptors_allocated.load(Ordering::SeqCst);
-            if rec.pending_sets.len() >= 256
+            if rec.pending_sets.len() >= 4096
                 || sets_live + 1 >= self.alloc.pool_max_sets
                 || desc_live + bindings >= self.alloc.pool_descriptors
             {
@@ -956,6 +980,7 @@ impl VulkanBackend {
             }
             self.device
                 .cmd_dispatch(cmd, gx.max(1), gy.max(1), gz.max(1));
+            rec.dispatches = rec.dispatches.saturating_add(1);
             let barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
@@ -1025,6 +1050,9 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.gated_rms);
             destroy_pipe(&self.device, &self.pipelines.indexer);
             destroy_pipe(&self.device, &self.pipelines.topk);
+            destroy_pipe(&self.device, &self.pipelines.topk_serial);
+            destroy_pipe(&self.device, &self.pipelines.indexer_rows);
+            destroy_pipe(&self.device, &self.pipelines.topk_rows);
             destroy_pipe(&self.device, &self.pipelines.sparse_mqa);
             destroy_pipe(&self.device, &self.pipelines.write_row);
             if let Some(pipe) = &self.pipelines.moe_route {
@@ -2143,8 +2171,13 @@ impl ComputeBackend for VulkanBackend {
         let mut pc = Vec::new();
         pc.extend_from_slice(&(seq as u32).to_le_bytes());
         pc.extend_from_slice(&(k as u32).to_le_bytes());
+        let pipe = if self.max_workgroup_invocations >= 256 && self.max_workgroup_x >= 256 {
+            &self.pipelines.topk
+        } else {
+            &self.pipelines.topk_serial
+        };
         self.dispatch(
-            &self.pipelines.topk,
+            pipe,
             &[self.lookup(scores)?, self.lookup(indices)?],
             &pc,
             1,
@@ -2731,28 +2764,35 @@ impl ComputeBackend for VulkanBackend {
         } else {
             stride
         };
-        let mut pc = Vec::new();
-        for v in [n_tokens, rows, cols, stride_units] {
-            pc.extend_from_slice(&as_u32(v, "grouped gemm")?.to_le_bytes());
+        let chunk = 1024usize;
+        let mut tok_base = 0usize;
+        while tok_base < n_tokens {
+            let n = (n_tokens - tok_base).min(chunk);
+            let mut pc: Vec<u8> = Vec::new();
+            for v in [n_tokens, rows, cols, stride_units, tok_base] {
+                pc.extend_from_slice(&as_u32(v, "grouped gemm")?.to_le_bytes());
+            }
+            let gy = if kind == MatvecKind::F32 {
+                n as u32
+            } else {
+                n.div_ceil(8) as u32
+            };
+            self.dispatch(
+                pipe,
+                &[
+                    self.weight_buf(weights)?,
+                    self.lookup(x)?,
+                    self.lookup(y)?,
+                    self.lookup(expert)?,
+                ],
+                &pc,
+                rows as u32,
+                gy,
+                1,
+            )?;
+            tok_base += n;
         }
-        let gy = if kind == MatvecKind::F32 {
-            n_tokens as u32
-        } else {
-            n_tokens.div_ceil(8) as u32
-        };
-        self.dispatch(
-            pipe,
-            &[
-                self.weight_buf(weights)?,
-                self.lookup(x)?,
-                self.lookup(y)?,
-                self.lookup(expert)?,
-            ],
-            &pc,
-            rows as u32,
-            gy,
-            1,
-        )
+        Ok(())
     }
 
     fn gather_exact(
@@ -2869,9 +2909,6 @@ impl ComputeBackend for VulkanBackend {
                 1,
             )?;
             tok0 += 32;
-            if tok0 < n_tokens {
-                self.sync()?;
-            }
         }
         let mut pc = Vec::new();
         for val in [n_tokens, heads, dim, vdim, ranks] {
@@ -2916,9 +2953,6 @@ impl ComputeBackend for VulkanBackend {
                 1,
             )?;
             tok0 += 32;
-            if tok0 < n_tokens {
-                self.sync()?;
-            }
         }
         pc.clear();
         for val in [n_tokens, heads, dim, vdim] {
@@ -2960,27 +2994,63 @@ impl ComputeBackend for VulkanBackend {
         top_k: usize,
         scale: f32,
     ) -> Result<bool> {
-        if top_k > 256 || dim > 256 {
+        if top_k > 2048 || dim > 256 || self.max_workgroup_invocations < 256 || self.max_workgroup_x < 256 {
             return Ok(false);
+        }
+        let max_kv = start + n_tokens;
+        let use_sel = max_kv > top_k;
+        self.ensure_mqa_scratch(n_tokens, max_kv, top_k)?;
+        let scores = self.mqa_scores.lock().unwrap();
+        let indices = self.mqa_indices.lock().unwrap();
+        let scores = scores.as_ref().unwrap();
+        let indices = indices.as_ref().unwrap();
+        if use_sel {
+            let mut pc = Vec::new();
+            for v in [n_tokens, start, idx_heads, idx_dim, max_kv] {
+                pc.extend_from_slice(&as_u32(v, "indexer rows")?.to_le_bytes());
+            }
+            pc.extend_from_slice(&scale.to_le_bytes());
+            let total = n_tokens.saturating_mul(max_kv);
+            self.dispatch(
+                &self.pipelines.indexer_rows,
+                &[
+                    self.lookup(iq)?,
+                    self.lookup(ik)?,
+                    self.lookup(iw)?,
+                    self.lookup(scores.as_ref())?,
+                ],
+                &pc,
+                total.div_ceil(64) as u32,
+                1,
+                1,
+            )?;
+            pc.clear();
+            for v in [n_tokens, start, top_k, max_kv] {
+                pc.extend_from_slice(&as_u32(v, "topk rows")?.to_le_bytes());
+            }
+            self.dispatch(
+                &self.pipelines.topk_rows,
+                &[self.lookup(scores.as_ref())?, self.lookup(indices.as_ref())?],
+                &pc,
+                n_tokens as u32,
+                1,
+                1,
+            )?;
         }
         let mut tok0 = 0usize;
         while tok0 < n_tokens {
-            let chunk = (n_tokens - tok0).min(32);
+            let chunk = (n_tokens - tok0).min(64);
             let mut pc = Vec::new();
-            for v in [n_tokens, start, heads, dim, idx_heads, idx_dim, top_k] {
+            for v in [n_tokens, start, heads, dim, top_k, tok0, usize::from(use_sel)] {
                 pc.extend_from_slice(&as_u32(v, "mqa prefill")?.to_le_bytes());
             }
-            pc.extend_from_slice(&scale.to_le_bytes());
-            pc.extend_from_slice(&as_u32(tok0, "mqa tok0")?.to_le_bytes());
             self.dispatch(
                 &self.pipelines.mqa_prefill,
                 &[
                     self.lookup(q)?,
                     self.lookup(k_cache)?,
                     self.lookup(v_cache)?,
-                    self.lookup(iq)?,
-                    self.lookup(ik)?,
-                    self.lookup(iw)?,
+                    self.lookup(indices.as_ref())?,
                     self.lookup(out)?,
                 ],
                 &pc,
@@ -2989,9 +3059,6 @@ impl ComputeBackend for VulkanBackend {
                 1,
             )?;
             tok0 += chunk;
-            if tok0 < n_tokens {
-                self.sync()?;
-            }
         }
         Ok(true)
     }
@@ -3061,9 +3128,30 @@ impl VulkanBackend {
             .moe_offsets
             .lock()
             .map_err(|_| HalError::Message("moe offsets mutex poisoned".into()))?;
-        if counts.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < n {
-            *counts = Some(self.alloc_f32(n)?);
-            *offsets = Some(self.alloc_f32(n)?);
+        let want = n.max(512);
+        if counts.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < want {
+            *counts = Some(self.alloc_f32(want)?);
+            *offsets = Some(self.alloc_f32(want)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_mqa_scratch(&self, n_tokens: usize, max_kv: usize, top_k: usize) -> Result<()> {
+        let score_n = n_tokens.saturating_mul(max_kv).max(1);
+        let index_n = n_tokens.saturating_mul(top_k.max(1)).max(1);
+        let mut scores = self
+            .mqa_scores
+            .lock()
+            .map_err(|_| HalError::Message("mqa scores mutex poisoned".into()))?;
+        let mut indices = self
+            .mqa_indices
+            .lock()
+            .map_err(|_| HalError::Message("mqa indices mutex poisoned".into()))?;
+        if scores.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < score_n {
+            *scores = Some(self.alloc_f32(score_n)?);
+        }
+        if indices.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < index_n {
+            *indices = Some(self.alloc_f32(index_n)?);
         }
         Ok(())
     }

@@ -67,6 +67,9 @@ const SHADERS: &[&str] = &[
     "mqa_prefill",
     "write_rows",
     "layernorm_rows",
+    "topk_serial",
+    "indexer_rows",
+    "topk_rows",
 ];
 
 fn main() {

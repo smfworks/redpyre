@@ -441,6 +441,11 @@ pub fn tiny_nemochonk_gguf_bytes_decay(decay_min: f32) -> Vec<u8> {
     tiny_nemochonk_gguf_bytes_ex(decay_min, ExpertStore::Mxfp4)
 }
 
+/// Tiny fixture whose sparse indexer keeps more than 256 keys.
+pub fn tiny_nemochonk_gguf_bytes_top_k(top_k: u32) -> Vec<u8> {
+    tiny_nemochonk_gguf_bytes_ex_top(0.0, ExpertStore::Mxfp4, top_k)
+}
+
 #[derive(Clone, Copy)]
 enum ExpertStore {
     Mxfp4,
@@ -449,6 +454,10 @@ enum ExpertStore {
 }
 
 fn tiny_nemochonk_gguf_bytes_ex(decay_min: f32, experts: ExpertStore) -> Vec<u8> {
+    tiny_nemochonk_gguf_bytes_ex_top(decay_min, experts, 4)
+}
+
+fn tiny_nemochonk_gguf_bytes_ex_top(decay_min: f32, experts: ExpertStore, idx_top: u32) -> Vec<u8> {
     let n_vocab = 128usize;
     let n_embd = 128usize;
     let n_layer = 4usize;
@@ -466,7 +475,7 @@ fn tiny_nemochonk_gguf_bytes_ex(decay_min: f32, experts: ExpertStore) -> Vec<u8>
     let dense_ff = 64usize;
     let idx_heads = 2usize;
     let idx_dim = 16usize;
-    let idx_top = 4usize;
+    let idx_top = idx_top as usize;
     // layer kinds: 0 GDP+dense, 1 MQA+MoE, 2 GDP+MoE, 3 MQA+dense
     let kv = [0u32, 1, 0, 1];
     let n_ff = [dense_ff as u32, 0, 0, dense_ff as u32];

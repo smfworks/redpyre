@@ -12,11 +12,12 @@ layout(push_constant) uniform PC {
     uint rows;
     uint cols;
     uint stride;
+    uint tok_base;
 } pc;
 shared float partial[32];
 void main() {
     uint row = gl_WorkGroupID.x;
-    uint tok = gl_WorkGroupID.y;
+    uint tok = pc.tok_base + gl_WorkGroupID.y;
     if (row >= pc.rows || tok >= pc.n_tokens) return;
     uint tid = gl_LocalInvocationID.x;
     uint row_off = uint(expert[tok]) * pc.stride + row * pc.cols;

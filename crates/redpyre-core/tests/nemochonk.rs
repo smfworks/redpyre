@@ -1,6 +1,6 @@
 use redpyre_core::fixture::{
     tiny_nemochonk_gguf_bytes_bf16_experts, tiny_nemochonk_gguf_bytes_f32_experts,
-    write_tiny_nemochonk_gguf,
+    tiny_nemochonk_gguf_bytes_top_k, write_tiny_nemochonk_gguf,
 };
 use redpyre_core::generate::{generate, GenerateRequest};
 use redpyre_core::model::{LoadedModel, Runtime};
@@ -304,18 +304,29 @@ fn shorter_prefill_reuses_batch_capacity() {
     assert_eq!(first.len(), 128);
     rt = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 16).unwrap();
     let _ = rt.prefill(&[1, 100, 101, 7, 8]).unwrap();
+    rt.reset();
     let short = rt.prefill(&[1, 100]).unwrap();
+    let mut fresh = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 16).unwrap();
+    let fresh_short = fresh.prefill(&[1, 100]).unwrap();
     assert_eq!(short.len(), 128);
-    assert!(short.iter().any(|v| v.abs() > 1e-6));
+    assert!(max_abs(&short, &fresh_short) < 1e-5);
     let Some(vk) = vulkan_or_skip() else {
         let _ = std::fs::remove_file(path);
         return;
     };
     let mut vk_rt = Runtime::new(vk, LoadedModel::load(&path).unwrap(), 16).unwrap();
     let _ = vk_rt.prefill(&[1, 100, 101, 7, 8]).unwrap();
+    vk_rt.reset();
     let vk_short = vk_rt.prefill(&[1, 100]).unwrap();
+    let mut vk_fresh = Runtime::new(
+        redpyre_vk::VulkanBackend::new().map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn redpyre_hal::ComputeBackend>).unwrap(),
+        LoadedModel::load(&path).unwrap(),
+        16,
+    )
+    .unwrap();
+    let vk_fresh_short = vk_fresh.prefill(&[1, 100]).unwrap();
     assert_eq!(vk_short.len(), 128);
-    assert!(vk_short.iter().any(|v| v.abs() > 1e-6));
+    assert!(max_abs(&vk_short, &vk_fresh_short) < 1e-4);
     let _ = std::fs::remove_file(path);
 }
 
@@ -397,5 +408,51 @@ fn real_gguf_prefix_matches_baseline_input_ids_when_present() {
         ids, expect,
         "factual chat input ids must match llama.cpp b13517"
     );
+}
+
+fn parity_prompt(backend: std::sync::Arc<dyn redpyre_hal::ComputeBackend>, path: &std::path::Path, tokens: &[u32], ctx: usize) -> (Vec<f32>, Vec<f32>) {
+    let mut stepped = Runtime::new(backend.clone(), LoadedModel::load(path).unwrap(), ctx).unwrap();
+    let mut step_logits = Vec::new();
+    for &tok in tokens {
+        step_logits = stepped.forward_token(tok).unwrap();
+    }
+    let mut batched = Runtime::new(backend, LoadedModel::load(path).unwrap(), ctx).unwrap();
+    let prefill_logits = batched.prefill(tokens).unwrap();
+    (step_logits, prefill_logits)
+}
+
+#[test]
+fn prefill_longer_than_chunk_matches_stepped_decode() {
+    let path = temp("long");
+    let tokens: Vec<u32> = (0..80).map(|i| 1 + (i % 120) as u32).collect();
+    let (cpu_step, cpu_pre) = parity_prompt(cpu_backend(), &path, &tokens, 96);
+    let cpu_diff = max_abs(&cpu_step, &cpu_pre);
+    assert!(cpu_diff < 1e-4, "CPU long prefill diverged: {cpu_diff}");
+    let Some(vk) = vulkan_or_skip() else {
+        let _ = std::fs::remove_file(path);
+        return;
+    };
+    let (vk_step, vk_pre) = parity_prompt(vk, &path, &tokens, 96);
+    let vk_diff = max_abs(&vk_step, &vk_pre);
+    assert!(vk_diff < 1e-3, "Vulkan long prefill diverged: {vk_diff}");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn sparse_mqa_top_k_above_256_matches_stepped_decode() {
+    let path = std::env::temp_dir().join(format!("redpyre-nc-{}-topk.gguf", std::process::id()));
+    std::fs::write(&path, tiny_nemochonk_gguf_bytes_top_k(300)).unwrap();
+    let tokens: Vec<u32> = (0..320).map(|i| 1 + (i % 120) as u32).collect();
+    let (cpu_step, cpu_pre) = parity_prompt(cpu_backend(), &path, &tokens, 384);
+    let cpu_diff = max_abs(&cpu_step, &cpu_pre);
+    assert!(cpu_diff < 1e-4, "CPU top-k 300 prefill diverged: {cpu_diff}");
+    let Some(vk) = vulkan_or_skip() else {
+        let _ = std::fs::remove_file(path);
+        return;
+    };
+    let (vk_step, vk_pre) = parity_prompt(vk, &path, &tokens, 384);
+    let vk_diff = max_abs(&vk_step, &vk_pre);
+    assert!(vk_diff < 2e-3, "Vulkan top-k 300 prefill diverged: {vk_diff}");
+    let _ = std::fs::remove_file(path);
 }
 
