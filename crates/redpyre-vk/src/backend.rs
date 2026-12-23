@@ -89,12 +89,27 @@ fn as_u32(v: usize, what: &str) -> Result<u32> {
     u32::try_from(v).map_err(|_| HalError::Shape(format!("{what} {v} exceeds u32")))
 }
 
+struct InFlight {
+    fence: vk::Fence,
+    sets: Vec<(vk::DescriptorSetLayout, vk::DescriptorSet)>,
+    dispatches: u32,
+}
+
 struct RecordState {
-    cmd: vk::CommandBuffer,
+    cmds: [vk::CommandBuffer; 2],
+    slot: usize,
     recording: bool,
     pending_sets: Vec<(vk::DescriptorSetLayout, vk::DescriptorSet)>,
     free_sets: HashMap<u64, Vec<vk::DescriptorSet>>,
     dispatches: u32,
+    inflight: [Option<InFlight>; 2],
+    submit_seq: u64,
+}
+
+impl RecordState {
+    fn cmd(&self) -> vk::CommandBuffer {
+        self.cmds[self.slot]
+    }
 }
 
 struct AllocState {
@@ -120,24 +135,23 @@ impl AllocState {
             .record
             .lock()
             .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
-        if !rec.recording {
+        if !rec.recording && rec.inflight.iter().all(|slot| slot.is_none()) {
             return Ok(());
         }
-        // Every submit-and-wait is a host sync, including buffer-drop flushes.
+        // A readback or buffer drop waits for every submission still in flight.
         self.host_syncs.fetch_add(1, Ordering::SeqCst);
-        let result = unsafe { self.flush_recorded(&mut rec) };
-        if result.is_ok() {
-            let recycled = std::mem::take(&mut rec.pending_sets);
-            for (layout, set) in recycled {
-                rec.free_sets.entry(layout.as_raw()).or_default().push(set);
-            }
-        } else {
-            // The fence wait failed, so the GPU may still own these sets.
-            rec.pending_sets.clear();
-            rec.free_sets.clear();
+        unsafe { self.flush_recorded(&mut rec) }
+    }
+
+    fn submit_budget(&self) -> Result<()> {
+        let mut rec = self
+            .record
+            .lock()
+            .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
+        if rec.recording && rec.dispatches >= 128 {
+            unsafe { self.submit_async(&mut rec) }?;
         }
-        rec.recording = false;
-        result
+        Ok(())
     }
 
     fn invalidate_sets(&self) {
@@ -147,6 +161,13 @@ impl AllocState {
         if let Ok(mut rec) = self.record.lock() {
             rec.free_sets.clear();
             rec.pending_sets.clear();
+            for slot in &mut rec.inflight {
+                if let Some(flight) = slot.take() {
+                    unsafe {
+                        self.device.destroy_fence(flight.fence, None);
+                    }
+                }
+            }
             unsafe {
                 let _ = self.device.reset_descriptor_pool(
                     self.descriptor_pool,
@@ -158,39 +179,82 @@ impl AllocState {
         }
     }
 
-    unsafe fn flush_recorded(&self, rec: &mut RecordState) -> Result<()> {
+    unsafe fn submit_async(&self, rec: &mut RecordState) -> Result<()> {
+        if !rec.recording {
+            return Ok(());
+        }
+        let slot = rec.slot;
         self.device
-            .end_command_buffer(rec.cmd)
+            .end_command_buffer(rec.cmds[slot])
             .map_err(|e| HalError::Message(format!("end cmd: {e}")))?;
-        let cmds = [rec.cmd];
-        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        rec.recording = false;
+        let other = 1 - slot;
+        if rec.inflight[other].is_some() {
+            self.wait_slot(rec, other)?;
+        }
         let fence = self
             .device
             .create_fence(&vk::FenceCreateInfo::default(), None)
             .map_err(|e| HalError::Message(format!("fence: {e}")))?;
-        let started = std::time::Instant::now();
+        let cmds = [rec.cmds[slot]];
+        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
         let submitted = self
             .device
             .queue_submit(self.queue, std::slice::from_ref(&submit), fence)
             .map_err(|e| HalError::Message(format!("submit: {e}")));
-        let waited = if submitted.is_ok() {
-            self.device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(|e| HalError::Message(format!("wait fence: {e}")))
-        } else {
-            Ok(())
-        };
+        rec.submit_seq += 1;
         if std::env::var_os("REDPYRE_SUBMIT_TRACE").is_some() {
             eprintln!(
-                "redpyre submit dispatches={} wait_ms={:.3}",
-                rec.dispatches,
+                "redpyre submit seq={} dispatches={} queued=1",
+                rec.submit_seq, rec.dispatches
+            );
+        }
+        let sets = std::mem::take(&mut rec.pending_sets);
+        let dispatches = rec.dispatches;
+        rec.dispatches = 0;
+        rec.inflight[slot] = Some(InFlight {
+            fence,
+            sets,
+            dispatches,
+        });
+        rec.slot = other;
+        submitted
+    }
+
+    unsafe fn wait_slot(&self, rec: &mut RecordState, slot: usize) -> Result<()> {
+        let Some(flight) = rec.inflight[slot].take() else {
+            return Ok(());
+        };
+        let started = std::time::Instant::now();
+        let waited = self
+            .device
+            .wait_for_fences(&[flight.fence], true, u64::MAX)
+            .map_err(|e| HalError::Message(format!("wait fence: {e}")));
+        if std::env::var_os("REDPYRE_SUBMIT_TRACE").is_some() {
+            eprintln!(
+                "redpyre wait dispatches={} wait_ms={:.3}",
+                flight.dispatches,
                 started.elapsed().as_secs_f64() * 1000.0
             );
         }
-        rec.dispatches = 0;
-        self.device.destroy_fence(fence, None);
-        submitted?;
-        waited?;
+        self.device.destroy_fence(flight.fence, None);
+        if waited.is_ok() {
+            for (layout, set) in flight.sets {
+                rec.free_sets.entry(layout.as_raw()).or_default().push(set);
+            }
+        } else {
+            rec.free_sets.clear();
+        }
+        waited
+    }
+
+    unsafe fn flush_recorded(&self, rec: &mut RecordState) -> Result<()> {
+        if rec.recording {
+            self.submit_async(rec)?;
+        }
+        self.wait_slot(rec, 0)?;
+        self.wait_slot(rec, 1)?;
+        rec.recording = false;
         Ok(())
     }
 }
@@ -382,6 +446,8 @@ pub struct VulkanBackend {
     moe_offsets: Mutex<Option<Box<dyn Buffer>>>,
     mqa_scores: Mutex<Option<Box<dyn Buffer>>>,
     mqa_indices: Mutex<Option<Box<dyn Buffer>>>,
+    topk_taken: Mutex<Option<Box<dyn Buffer>>>,
+    retired: Mutex<Vec<Box<dyn Buffer>>>,
 }
 
 unsafe impl Send for VulkanBackend {}
@@ -559,10 +625,11 @@ impl VulkanBackend {
         let cmd_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let rec_cmd = device
+            .command_buffer_count(2);
+        let rec_cmds = device
             .allocate_command_buffers(&cmd_info)
-            .map_err(|e| HalError::Message(format!("alloc record cmd: {e}")))?[0];
+            .map_err(|e| HalError::Message(format!("alloc record cmd: {e}")))?;
+        let rec_cmd = [rec_cmds[0], rec_cmds[1]];
 
         let pipelines = Pipelines {
             rmsnorm: create_pipe(&device, SHADER_RMSNORM, 3, 12)?,
@@ -591,10 +658,10 @@ impl VulkanBackend {
             l2: create_pipe(&device, SHADER_L2, 1, 12)?,
             gated_rms: create_pipe(&device, SHADER_GATED_RMS, 4, 16)?,
             indexer: create_pipe(&device, SHADER_INDEXER, 4, 16)?,
-            topk: create_pipe(&device, SHADER_TOPK, 2, 8)?,
+            topk: create_pipe(&device, SHADER_TOPK, 3, 8)?,
             topk_serial: create_pipe(&device, SHADER_TOPK_SERIAL, 2, 8)?,
-            indexer_rows: create_pipe(&device, SHADER_INDEXER_ROWS, 4, 24)?,
-            topk_rows: create_pipe(&device, SHADER_TOPK_ROWS, 2, 16)?,
+            indexer_rows: create_pipe(&device, SHADER_INDEXER_ROWS, 4, 28)?,
+            topk_rows: create_pipe(&device, SHADER_TOPK_ROWS, 3, 16)?,
             sparse_mqa: create_pipe(&device, SHADER_SPARSE_MQA, 5, 12)?,
             write_row: create_pipe(&device, SHADER_WRITE_ROW, 2, 8)?,
             moe_route: None,
@@ -693,11 +760,14 @@ impl VulkanBackend {
             queue,
             host_syncs: AtomicU64::new(0),
             record: Mutex::new(RecordState {
-                cmd: rec_cmd,
+                cmds: rec_cmd,
+                slot: 0,
                 recording: false,
                 pending_sets: Vec::new(),
                 free_sets: HashMap::new(),
                 dispatches: 0,
+                inflight: [None, None],
+                submit_seq: 0,
             }),
         });
 
@@ -724,6 +794,8 @@ impl VulkanBackend {
             moe_offsets: Mutex::new(None),
             mqa_scores: Mutex::new(None),
             mqa_indices: Mutex::new(None),
+            topk_taken: Mutex::new(None),
+            retired: Mutex::new(Vec::new()),
         })
     }
 
@@ -854,16 +926,18 @@ impl VulkanBackend {
             let bindings = buffers.len() as u32;
             let sets_live = self.alloc.sets_allocated.load(Ordering::SeqCst);
             let desc_live = self.alloc.descriptors_allocated.load(Ordering::SeqCst);
-            if rec.pending_sets.len() >= 4096
+            if rec.dispatches >= 128
                 || sets_live + 1 >= self.alloc.pool_max_sets
                 || desc_live + bindings >= self.alloc.pool_descriptors
             {
                 let pool_full = sets_live + 1 >= self.alloc.pool_max_sets
                     || desc_live + bindings >= self.alloc.pool_descriptors;
                 drop(rec);
-                self.alloc.flush()?;
                 if pool_full {
+                    self.alloc.flush()?;
                     self.alloc.invalidate_sets();
+                } else {
+                    self.alloc.submit_budget()?;
                 }
                 rec = self
                     .alloc
@@ -873,12 +947,12 @@ impl VulkanBackend {
             }
             if !rec.recording {
                 self.device
-                    .reset_command_buffer(rec.cmd, vk::CommandBufferResetFlags::empty())
+                    .reset_command_buffer(rec.cmd(), vk::CommandBufferResetFlags::empty())
                     .map_err(|e| HalError::Message(format!("reset cmd: {e}")))?;
                 let begin = vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
                 self.device
-                    .begin_command_buffer(rec.cmd, &begin)
+                    .begin_command_buffer(rec.cmd(), &begin)
                     .map_err(|e| HalError::Message(format!("begin cmd: {e}")))?;
                 rec.recording = true;
             }
@@ -912,12 +986,12 @@ impl VulkanBackend {
                             .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
                         if !rec.recording {
                             self.device
-                                .reset_command_buffer(rec.cmd, vk::CommandBufferResetFlags::empty())
+                                .reset_command_buffer(rec.cmd(), vk::CommandBufferResetFlags::empty())
                                 .map_err(|e| HalError::Message(format!("reset cmd: {e}")))?;
                             let begin = vk::CommandBufferBeginInfo::default()
                                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
                             self.device
-                                .begin_command_buffer(rec.cmd, &begin)
+                                .begin_command_buffer(rec.cmd(), &begin)
                                 .map_err(|e| HalError::Message(format!("begin cmd: {e}")))?;
                             rec.recording = true;
                         }
@@ -958,7 +1032,7 @@ impl VulkanBackend {
                 })
                 .collect();
             self.device.update_descriptor_sets(&writes, &[]);
-            let cmd = rec.cmd;
+            let cmd = rec.cmd();
             self.device
                 .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
             self.device.cmd_bind_descriptor_sets(
@@ -2171,19 +2245,32 @@ impl ComputeBackend for VulkanBackend {
         let mut pc = Vec::new();
         pc.extend_from_slice(&(seq as u32).to_le_bytes());
         pc.extend_from_slice(&(k as u32).to_le_bytes());
-        let pipe = if self.max_workgroup_invocations >= 256 && self.max_workgroup_x >= 256 {
-            &self.pipelines.topk
+        if self.max_workgroup_invocations >= 256 && self.max_workgroup_x >= 256 {
+            self.ensure_topk_taken(seq)?;
+            let taken = self.topk_taken.lock().unwrap();
+            let taken = taken.as_ref().unwrap();
+            self.dispatch(
+                &self.pipelines.topk,
+                &[
+                    self.lookup(scores)?,
+                    self.lookup(indices)?,
+                    self.lookup(taken.as_ref())?,
+                ],
+                &pc,
+                1,
+                1,
+                1,
+            )
         } else {
-            &self.pipelines.topk_serial
-        };
-        self.dispatch(
-            pipe,
-            &[self.lookup(scores)?, self.lookup(indices)?],
-            &pc,
-            1,
-            1,
-            1,
-        )
+            self.dispatch(
+                &self.pipelines.topk_serial,
+                &[self.lookup(scores)?, self.lookup(indices)?],
+                &pc,
+                1,
+                1,
+                1,
+            )
+        }
     }
 
     fn sparse_mqa(
@@ -3011,6 +3098,10 @@ impl ComputeBackend for VulkanBackend {
             }
             pc.extend_from_slice(&scale.to_le_bytes());
             let total = n_tokens.saturating_mul(max_kv);
+            let groups = total.div_ceil(64) as u32;
+            let gx = groups.min(65535);
+            let gy = groups.div_ceil(gx.max(1));
+            pc.extend_from_slice(&gx.to_le_bytes());
             self.dispatch(
                 &self.pipelines.indexer_rows,
                 &[
@@ -3020,17 +3111,24 @@ impl ComputeBackend for VulkanBackend {
                     self.lookup(scores.as_ref())?,
                 ],
                 &pc,
-                total.div_ceil(64) as u32,
-                1,
+                gx,
+                gy,
                 1,
             )?;
             pc.clear();
             for v in [n_tokens, start, top_k, max_kv] {
                 pc.extend_from_slice(&as_u32(v, "topk rows")?.to_le_bytes());
             }
+            self.ensure_topk_taken(n_tokens.saturating_mul(max_kv))?;
+            let taken = self.topk_taken.lock().unwrap();
+            let taken = taken.as_ref().unwrap();
             self.dispatch(
                 &self.pipelines.topk_rows,
-                &[self.lookup(scores.as_ref())?, self.lookup(indices.as_ref())?],
+                &[
+                    self.lookup(scores.as_ref())?,
+                    self.lookup(indices.as_ref())?,
+                    self.lookup(taken.as_ref())?,
+                ],
                 &pc,
                 n_tokens as u32,
                 1,
@@ -3136,6 +3234,19 @@ impl VulkanBackend {
         Ok(())
     }
 
+    fn ensure_topk_taken(&self, n: usize) -> Result<()> {
+        let mut taken = self
+            .topk_taken
+            .lock()
+            .map_err(|_| HalError::Message("topk taken mutex poisoned".into()))?;
+        if taken.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < n.max(1) {
+            if let Some(old) = taken.replace(self.alloc_f32(n.max(1))?) {
+                self.retired.lock().unwrap().push(old);
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_mqa_scratch(&self, n_tokens: usize, max_kv: usize, top_k: usize) -> Result<()> {
         let score_n = n_tokens.saturating_mul(max_kv).max(1);
         let index_n = n_tokens.saturating_mul(top_k.max(1)).max(1);
@@ -3148,10 +3259,14 @@ impl VulkanBackend {
             .lock()
             .map_err(|_| HalError::Message("mqa indices mutex poisoned".into()))?;
         if scores.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < score_n {
-            *scores = Some(self.alloc_f32(score_n)?);
+            if let Some(old) = scores.replace(self.alloc_f32(score_n)?) {
+                self.retired.lock().unwrap().push(old);
+            }
         }
         if indices.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < index_n {
-            *indices = Some(self.alloc_f32(index_n)?);
+            if let Some(old) = indices.replace(self.alloc_f32(index_n)?) {
+                self.retired.lock().unwrap().push(old);
+            }
         }
         Ok(())
     }

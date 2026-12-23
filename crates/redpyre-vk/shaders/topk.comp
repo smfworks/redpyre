@@ -2,20 +2,19 @@
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Sb { float scores[]; };
 layout(set = 0, binding = 1) buffer Ib { float indices[]; };
+layout(set = 0, binding = 2) buffer Tb { uint taken[]; };
 layout(push_constant) uniform PC { uint seq; uint k; } pc;
 shared float bestv[256];
 shared uint besti[256];
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < pc.seq; i += 256u) taken[i] = 0u;
+    barrier();
     for (uint slot = 0u; slot < pc.k; ++slot) {
         float best = -3.402823e38;
         uint best_i = 0u;
         for (uint i = tid; i < pc.seq; i += 256u) {
-            bool taken = false;
-            for (uint p = 0u; p < slot; ++p) {
-                if (uint(indices[p]) == i) { taken = true; break; }
-            }
-            if (!taken && scores[i] > best) {
+            if (taken[i] == 0u && scores[i] > best) {
                 best = scores[i];
                 best_i = i;
             }
@@ -34,7 +33,10 @@ void main() {
             }
             barrier();
         }
-        if (tid == 0u) indices[slot] = float(besti[0]);
+        if (tid == 0u) {
+            indices[slot] = float(besti[0]);
+            taken[besti[0]] = 1u;
+        }
         barrier();
     }
 }
