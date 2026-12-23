@@ -666,6 +666,11 @@ fn cooperative_matrix_gate_requires_16x16x16_f16_subgroup32() {
     assert!(!cooperative_matrix_config_supported(
         8, 8, 8, "FLOAT16", "FLOAT16", "FLOAT32", "FLOAT32", "SUBGROUP", 32
     ));
+    // gfx1151 reports a default subgroup of 64 and a controllable range of 32..64.
+    assert!(redpyre_vk::cooperative_pipeline_wave32(64, 32, 64, true));
+    assert!(!redpyre_vk::cooperative_pipeline_wave32(64, 64, 64, true));
+    assert!(!redpyre_vk::cooperative_pipeline_wave32(64, 32, 64, false));
+    assert!(redpyre_vk::cooperative_pipeline_wave32(32, 32, 64, false));
 }
 
 #[test]
@@ -1807,6 +1812,56 @@ fn grouped_mxfp4_chunk_and_expert_limits_match_cpu() {
         eprintln!("grouped MXFP4 cooperative-matrix pipeline ran");
     } else {
         eprintln!("grouped MXFP4 cooperative-matrix pipeline was not created on this device");
+    }
+}
+
+#[test]
+fn grouped_mxfp4_single_expert_tiles_match_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let rows = 32usize;
+    let cols = 64usize;
+    let experts = 2usize;
+    let n = 32usize;
+    let mut vals = vec![0.0f32; experts * rows * cols];
+    for (i, v) in vals.iter_mut().enumerate() {
+        *v = ((i % 11) as f32 - 5.0) * 0.03;
+    }
+    let packed = redpyre_formats::quantize_mxfp4(&vals).unwrap();
+    let stride = packed.len() / experts;
+    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.04).collect();
+    // Two full 16-token tiles, each tile uses one expert. On a device that
+    // created the cooperative pipeline, this is the matrix path rather than a
+    // mixed-expert tile.
+    let expert: Vec<f32> = (0..n).map(|i| if i < 16 { 0.0 } else { 1.0 }).collect();
+    let run = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&packed).unwrap();
+        let xb = be.alloc_f32(x.len()).unwrap();
+        let yb = be.alloc_f32(n * rows).unwrap();
+        let eb = be.alloc_f32(n).unwrap();
+        xb.write_f32(&x).unwrap();
+        eb.write_f32(&expert).unwrap();
+        be.gemm_grouped(
+            MatvecKind::Mxfp4,
+            wh,
+            eb.as_ref(),
+            stride,
+            xb.as_ref(),
+            yb.as_ref(),
+            n,
+            rows,
+            cols,
+        )
+        .unwrap();
+        yb.as_f32_slice().unwrap()
+    };
+    assert_vk_matches_cpu(&run(&cpu), &run(&vk));
+    if !vk.mxfp4_grouped_coop_enabled() {
+        eprintln!(
+            "single-expert grouped MXFP4 tiles ran on the scalar kernel; cooperative pipeline absent"
+        );
     }
 }
 

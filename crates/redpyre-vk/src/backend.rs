@@ -599,6 +599,7 @@ impl VulkanBackend {
             "VK_KHR_cooperative_matrix",
             "VK_EXT_external_memory_host",
             "VK_KHR_shader_subgroup_extended_types",
+            "VK_EXT_subgroup_size_control",
         ] {
             if ext_names.iter().any(|e| e == want) {
                 enabled_ext_c.push(std::ffi::CString::new(want).unwrap());
@@ -621,11 +622,31 @@ impl VulkanBackend {
         let has_coop = ext_names.iter().any(|e| e == "VK_KHR_cooperative_matrix")
             && coop_query.cooperative_matrix != 0
             && coop_shape_ok;
+        let has_size_control = ext_names.iter().any(|e| e == "VK_EXT_subgroup_size_control")
+            || props.api_version >= vk::API_VERSION_1_3;
+        let mut size_feat = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+        let mut size_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        if has_size_control {
+            let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut size_feat);
+            instance.get_physical_device_features2(chosen, &mut feat2);
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut size_props);
+            instance.get_physical_device_properties2(chosen, &mut props2);
+        }
+        let wave32_control = has_size_control
+            && size_feat.subgroup_size_control != 0
+            && size_props.min_subgroup_size > 0
+            && size_props.min_subgroup_size <= 32
+            && size_props.max_subgroup_size >= 32
+            && size_props
+                .required_subgroup_size_stages
+                .contains(vk::ShaderStageFlags::COMPUTE);
         let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
         let mut s16 =
             vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
         let mut coop_feat =
             vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+        let mut size_enable =
+            vk::PhysicalDeviceSubgroupSizeControlFeatures::default().subgroup_size_control(true);
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&qci))
             .enabled_extension_names(&enabled_ext_ptrs);
@@ -637,6 +658,9 @@ impl VulkanBackend {
         }
         if has_coop {
             dci = dci.push_next(&mut coop_feat);
+        }
+        if wave32_control {
+            dci = dci.push_next(&mut size_enable);
         }
 
         let device = instance
@@ -769,24 +793,41 @@ impl VulkanBackend {
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
         instance.get_physical_device_properties2(chosen, &mut props2);
 
-        let pipelines = if has_coop && subgroup.subgroup_size == 32 {
-            match create_pipe(&device, SHADER_GEMM_F32, 4, 20) {
+        // Cooperative-matrix shaders use one 32-lane subgroup. A device whose
+        // default subgroup is wider, such as RADV gfx1151 at 64, can still run
+        // them when compute pipelines may require subgroup size 32.
+        let coop_wave32 = subgroup.subgroup_size == 32 || wave32_control;
+        let require_wave32 = subgroup.subgroup_size != 32 && wave32_control;
+        let pipelines = if has_coop && coop_wave32 {
+            match create_pipe_subgroup(&device, SHADER_GEMM_F32, 4, 20, require_wave32) {
                 Ok(coop) => {
                     destroy_pipe(&device, &pipelines.gemm_f32);
-                    let (gemm_bf16, gemm_bf16_coop) =
-                        match create_pipe(&device, SHADER_GEMM_BF16, 4, 20) {
-                            Ok(bf16) => {
-                                destroy_pipe(&device, &pipelines.gemm_bf16);
-                                (bf16, true)
-                            }
-                            Err(_) => (pipelines.gemm_bf16, false),
-                        };
+                    let (gemm_bf16, gemm_bf16_coop) = match create_pipe_subgroup(
+                        &device,
+                        SHADER_GEMM_BF16,
+                        4,
+                        20,
+                        require_wave32,
+                    ) {
+                        Ok(bf16) => {
+                            destroy_pipe(&device, &pipelines.gemm_bf16);
+                            (bf16, true)
+                        }
+                        Err(_) => (pipelines.gemm_bf16, false),
+                    };
                     Pipelines {
                         gemm_f32: coop,
                         gemm_bf16,
                         gemm_coop: true,
                         gemm_bf16_coop,
-                        gemm_mxfp4_g_coop: create_pipe(&device, SHADER_GEMM_MXFP4_G_COOP, 4, 20).ok(),
+                        gemm_mxfp4_g_coop: create_pipe_subgroup(
+                            &device,
+                            SHADER_GEMM_MXFP4_G_COOP,
+                            4,
+                            20,
+                            require_wave32,
+                        )
+                        .ok(),
                         ..pipelines
                     }
                 }
@@ -1262,6 +1303,19 @@ impl Drop for VulkanBackend {
     }
 }
 
+/// True when a cooperative-matrix pipeline can run at subgroup size 32.
+/// `default_size` is the device default. A wider default is accepted only when
+/// subgroup-size control can require 32 for compute.
+pub fn cooperative_pipeline_wave32(
+    default_size: u32,
+    min_size: u32,
+    max_size: u32,
+    compute_required_size: bool,
+) -> bool {
+    default_size == 32
+        || (compute_required_size && min_size > 0 && min_size <= 32 && max_size >= 32)
+}
+
 /// True when the device reports the cooperative-matrix shape used by `gemm_f32.comp`.
 #[allow(clippy::too_many_arguments)]
 pub fn cooperative_matrix_config_supported(
@@ -1356,6 +1410,16 @@ unsafe fn create_pipe(
     bindings: u32,
     push_size: u32,
 ) -> Result<Pipe> {
+    create_pipe_subgroup(device, spirv, bindings, push_size, false)
+}
+
+unsafe fn create_pipe_subgroup(
+    device: &Device,
+    spirv: &[u8],
+    bindings: u32,
+    push_size: u32,
+    require_wave32: bool,
+) -> Result<Pipe> {
     let words = spirv_words(spirv)?;
     let sm_info = vk::ShaderModuleCreateInfo::default().code(&words);
     let module = device
@@ -1390,10 +1454,17 @@ unsafe fn create_pipe(
         .create_pipeline_layout(&pl_builder, None)
         .map_err(|e| HalError::Message(format!("pipeline layout: {e}")))?;
     let entry = c"main";
-    let stage = vk::PipelineShaderStageCreateInfo::default()
+    let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+        .required_subgroup_size(32);
+    let mut stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
         .name(entry);
+    if require_wave32 {
+        stage = stage
+            .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+            .push_next(&mut required);
+    }
     let cp_info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
         .layout(layout);

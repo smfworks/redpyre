@@ -5,10 +5,10 @@
 #extension GL_KHR_shader_subgroup_basic : require
 
 // Grouped MXFP4 expert GEMM on the 16x16x16 FP16 cooperative-matrix shape.
-// A tile uses the matrix path only when its 16 packed tokens share one expert.
-// Mixed-expert tiles keep the scalar F32 accumulation of the fallback kernel.
-// MXFP4 codebook values times an E8M0 scale are exact in FP16. Activations are
-// rounded to FP16 for the matrix multiply, matching the existing BF16 GEMM path.
+// Each distinct expert in a 16-token tile gets its own matrix pass. Tokens that
+// belong to another expert contribute zero to that pass, so mixed tiles stay on
+// the matrix units. MXFP4 codebook values times an E8M0 scale are exact in FP16.
+// Activations are rounded to FP16, matching the existing BF16 GEMM path.
 
 layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
@@ -45,41 +45,7 @@ float mxfp4_at(uint expert, uint row, uint col) {
     return e8m0_half(load_u8(base)) * float(kvalues[nib]);
 }
 
-void scalar_tile(uint tile_row, uint tile_tok) {
-    uint tid = gl_LocalInvocationID.x;
-    for (uint t = 0u; t < 16u; ++t) {
-        uint tok = tile_tok + t;
-        if (tok >= pc.n_tokens) continue;
-        uint expert = uint(expert[tok]);
-        for (uint r = tid; r < 16u; r += 32u) {
-            uint row = tile_row + r;
-            if (row >= pc.rows) continue;
-            float acc = 0.0;
-            for (uint c = 0u; c < pc.cols; ++c) {
-                acc += mxfp4_at(expert, row, c) * x[tok * pc.cols + c];
-            }
-            y[tok * pc.rows + row] = acc;
-        }
-    }
-}
-
-void main() {
-    uint tile_row = gl_WorkGroupID.x * 16u;
-    uint tile_tok = pc.tok_base + gl_WorkGroupID.y * 16u;
-    uint tid = gl_LocalInvocationID.x;
-    if (tile_row >= pc.rows || tile_tok >= pc.n_tokens) return;
-
-    uint expert0 = uint(expert[tile_tok]);
-    bool same = true;
-    for (uint t = 1u; t < 16u; ++t) {
-        uint tok = tile_tok + t;
-        if (tok < pc.n_tokens && uint(expert[tok]) != expert0) same = false;
-    }
-    if (!same || (pc.cols % 16u) != 0u) {
-        scalar_tile(tile_row, tile_tok);
-        return;
-    }
-
+void matrix_pass(uint tile_row, uint tile_tok, uint expert_id, uint tid) {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     for (uint k0 = 0u; k0 < pc.cols; k0 += 16u) {
@@ -88,10 +54,11 @@ void main() {
             uint cc = i % 16u;
             uint tok = tile_tok + rr;
             uint col = k0 + cc;
-            float xv = (tok < pc.n_tokens && col < pc.cols) ? x[tok * pc.cols + col] : 0.0;
+            bool live = tok < pc.n_tokens && col < pc.cols && uint(expert[tok]) == expert_id;
+            float xv = live ? x[tok * pc.cols + col] : 0.0;
             tile_a[i] = float16_t(xv);
             uint row = tile_row + rr;
-            float wv = (row < pc.rows && col < pc.cols) ? mxfp4_at(expert0, row, col) : 0.0;
+            float wv = (row < pc.rows && col < pc.cols) ? mxfp4_at(expert_id, row, col) : 0.0;
             tile_b[i] = float16_t(wv);
         }
         barrier();
@@ -107,8 +74,28 @@ void main() {
     for (uint i = tid; i < 256u; i += 32u) {
         uint tok = tile_tok + i / 16u;
         uint row = tile_row + i % 16u;
-        if (tok < pc.n_tokens && row < pc.rows) {
+        if (tok < pc.n_tokens && row < pc.rows && uint(expert[tok]) == expert_id) {
             y[tok * pc.rows + row] = tile_c[i];
         }
+    }
+    barrier();
+}
+
+void main() {
+    uint tile_row = gl_WorkGroupID.x * 16u;
+    uint tile_tok = pc.tok_base + gl_WorkGroupID.y * 16u;
+    uint tid = gl_LocalInvocationID.x;
+    if (tile_row >= pc.rows || tile_tok >= pc.n_tokens) return;
+
+    for (uint t = 0u; t < 16u; ++t) {
+        uint tok = tile_tok + t;
+        if (tok >= pc.n_tokens) continue;
+        uint expert_id = uint(expert[tok]);
+        bool seen = false;
+        for (uint p = 0u; p < t; ++p) {
+            uint prev = tile_tok + p;
+            if (prev < pc.n_tokens && uint(expert[prev]) == expert_id) seen = true;
+        }
+        if (!seen) matrix_pass(tile_row, tile_tok, expert_id, tid);
     }
 }
