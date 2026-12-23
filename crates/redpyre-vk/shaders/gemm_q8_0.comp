@@ -2,7 +2,8 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : require
 
-// Y[tok, row] = X[tok, :] · dequant(W[row, :]). One row, TILE tokens, weight reuse.
+// Y[tok, row] = X[tok, :] · dequant(W[row, :]).
+// Each thread owns Q8_0 blocks. Two rows reuse the same activation loads.
 layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
@@ -17,12 +18,9 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint TILE = 16u;
-shared float partial[16 * 32];
+const uint ROWS = 2u;
+shared float partial[ROWS * TILE * 32u];
 
-uint load_u8(uint byte_off) {
-    uint word = w[byte_off >> 2u];
-    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
-}
 uint load_u16(uint byte_off) {
     uint aligned = byte_off & ~3u;
     uint shift = (byte_off & 3u) * 8u;
@@ -46,48 +44,80 @@ uint live_tokens() {
     return min(pc.n_tokens, uint(count[0]));
 }
 
-void main() {
-    uint row = gl_WorkGroupID.x;
-    uint tok0 = gl_WorkGroupID.y * TILE;
-    if (row >= pc.rows || tok0 >= live_tokens()) return;
-    uint tid = gl_LocalInvocationID.x;
-    uint n_blocks = pc.cols / 32u;
-    uint row_off = pc.w_off + row * n_blocks * 34u;
-    float acc[16];
-    for (uint t = 0u; t < TILE; ++t) acc[t] = 0.0;
-    for (uint b = tid; b < n_blocks; b += 32u) {
-        uint base = row_off + b * 34u;
-        float d = unpackHalf2x16(load_u16(base)).x;
-        float wv[32];
-        for (uint i = 0u; i < 32u; i += 4u) {
-            uint packed = load_u32(base + 2u + i);
-            wv[i] = d * float(bitfieldExtract(int(packed), 0, 8));
-            wv[i + 1u] = d * float(bitfieldExtract(int(packed), 8, 8));
-            wv[i + 2u] = d * float(bitfieldExtract(int(packed), 16, 8));
-            wv[i + 3u] = d * float(bitfieldExtract(int(packed), 24, 8));
-        }
-        uint x0 = b * 32u;
+void decode_block(uint base, out float wv[32]) {
+    float d = unpackHalf2x16(load_u16(base)).x;
+    for (uint i = 0u; i < 32u; i += 4u) {
+        uint packed = load_u32(base + 2u + i);
+        wv[i] = d * float(bitfieldExtract(int(packed), 0, 8));
+        wv[i + 1u] = d * float(bitfieldExtract(int(packed), 8, 8));
+        wv[i + 2u] = d * float(bitfieldExtract(int(packed), 16, 8));
+        wv[i + 3u] = d * float(bitfieldExtract(int(packed), 24, 8));
+    }
+}
+
+void reduce_store(uint slot, uint row, uint tok0, uint live, float acc[16], uint tid) {
+    if (gl_NumSubgroups == 1u) {
         for (uint t = 0u; t < TILE; ++t) {
+            float sum = subgroupAdd(acc[t]);
             uint tok = tok0 + t;
-            if (tok < live_tokens()) {
-                uint xo = tok * pc.cols + x0;
-                for (uint j = 0u; j < 32u; ++j) acc[t] += wv[j] * x[xo + j];
-            }
+            if (tid == 0u && tok < live) y[tok * pc.rows + row] = sum;
         }
+        return;
     }
     for (uint t = 0u; t < TILE; ++t) {
         float sum = subgroupAdd(acc[t]);
-        if (gl_SubgroupInvocationID == 0u) partial[t * 32u + gl_SubgroupID] = sum;
+        if (gl_SubgroupInvocationID == 0u) {
+            partial[(slot * TILE + t) * 32u + gl_SubgroupID] = sum;
+        }
     }
     barrier();
     if (tid == 0u) {
         for (uint t = 0u; t < TILE; ++t) {
             uint tok = tok0 + t;
-            if (tok < live_tokens()) {
+            if (tok < live) {
                 float sum = 0.0;
-                for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[t * 32u + s];
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+                    sum += partial[(slot * TILE + t) * 32u + s];
+                }
                 y[tok * pc.rows + row] = sum;
             }
         }
     }
+    barrier();
+}
+
+void main() {
+    uint row0 = gl_WorkGroupID.x * ROWS;
+    uint tok0 = gl_WorkGroupID.y * TILE;
+    uint live = live_tokens();
+    if (row0 >= pc.rows || tok0 >= live) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint n_blocks = pc.cols / 32u;
+    uint row_bytes = n_blocks * 34u;
+    float acc0[16];
+    float acc1[16];
+    for (uint t = 0u; t < TILE; ++t) {
+        acc0[t] = 0.0;
+        acc1[t] = 0.0;
+    }
+    uint row1 = row0 + 1u;
+    bool have1 = row1 < pc.rows;
+    for (uint b = tid; b < n_blocks; b += 32u) {
+        float wv0[32];
+        decode_block(pc.w_off + row0 * row_bytes + b * 34u, wv0);
+        float wv1[32];
+        if (have1) decode_block(pc.w_off + row1 * row_bytes + b * 34u, wv1);
+        for (uint t = 0u; t < TILE; ++t) {
+            uint tok = tok0 + t;
+            if (tok >= live) continue;
+            uint x0 = tok * pc.cols + b * 32u;
+            for (uint j = 0u; j < 32u; ++j) {
+                float xv = x[x0 + j];
+                acc0[t] += wv0[j] * xv;
+                if (have1) acc1[t] += wv1[j] * xv;
+            }
+        }
+    }
+    reduce_store(0u, row0, tok0, live, acc0, tid);
+    if (have1) reduce_store(1u, row1, tok0, live, acc1, tid);
 }

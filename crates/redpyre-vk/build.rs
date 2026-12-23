@@ -58,7 +58,7 @@ const SHADERS: &[&str] = &[
     "moe_prefix",
     "moe_combine",
     "gemm_mxfp4_grouped",
-    "gemm_mxfp4_grouped_coop",
+    "gemm_mxfp4_grouped_pure",
     "gemm_q8_grouped",
     "gemm_f32_grouped",
     "gdp_conv_scan",

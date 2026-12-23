@@ -1813,14 +1813,8 @@ fn grouped_mxfp4_chunk_and_expert_limits_match_cpu() {
     let cpu_y = run(&cpu);
     let vk_y = run(&vk);
     assert_vk_matches_cpu(&cpu_y, &vk_y);
-    // lavapipe has no 16x16x16 cooperative matrix, so this parity run uses the
-    // scalar grouped kernel. A device that creates the cooperative pipeline is
-    // not covered by this CI shape.
-    if vk.mxfp4_grouped_coop_enabled() {
-        eprintln!("grouped MXFP4 cooperative-matrix pipeline ran");
-    } else {
-        eprintln!("grouped MXFP4 cooperative-matrix pipeline was not created on this device");
-    }
+    assert!(!vk.mxfp4_grouped_coop_enabled());
+    assert!(!vk.bf16_gemm_coop_enabled());
 }
 
 #[test]
@@ -1840,9 +1834,8 @@ fn grouped_mxfp4_single_expert_tiles_match_cpu() {
     let packed = redpyre_formats::quantize_mxfp4(&vals).unwrap();
     let stride = packed.len() / experts;
     let x: Vec<f32> = (0..n * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.04).collect();
-    // Two full 16-token tiles, each tile uses one expert. On a device that
-    // created the cooperative pipeline, this is the matrix path rather than a
-    // mixed-expert tile.
+    // Two contiguous expert runs. Direct gemm_grouped calls are not packed, so
+    // this stays on the scalar grouped kernel.
     let expert: Vec<f32> = (0..n).map(|i| if i < 16 { 0.0 } else { 1.0 }).collect();
     let run = |be: &dyn ComputeBackend| {
         let wh = be.upload_weight(&packed).unwrap();
@@ -1866,11 +1859,72 @@ fn grouped_mxfp4_single_expert_tiles_match_cpu() {
         yb.as_f32_slice().unwrap()
     };
     assert_vk_matches_cpu(&run(&cpu), &run(&vk));
-    if !vk.mxfp4_grouped_coop_enabled() {
-        eprintln!(
-            "single-expert grouped MXFP4 tiles ran on the scalar kernel; cooperative pipeline absent"
-        );
+}
+
+#[test]
+fn packed_mxfp4_expert_pure_gemm_matches_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let rows = 8usize;
+    let cols = 32usize;
+    let experts = 4usize;
+    let n = 256usize;
+    let used = 8usize;
+    let packed_n = n * used;
+    assert!(packed_n >= 2048);
+    let mut vals = vec![0.0f32; experts * rows * cols];
+    for (i, v) in vals.iter_mut().enumerate() {
+        *v = ((i % 9) as f32 - 4.0) * 0.05;
     }
+    let packed = redpyre_formats::quantize_mxfp4(&vals).unwrap();
+    let stride = packed.len() / experts;
+    let ids: Vec<f32> = (0..packed_n).map(|i| (i % experts) as f32).collect();
+    let route_w: Vec<f32> = (0..packed_n).map(|i| 0.1 + (i % 5) as f32 * 0.01).collect();
+    let x: Vec<f32> = (0..packed_n * cols)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.03)
+        .collect();
+    let run = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&packed).unwrap();
+        let idb = be.alloc_f32(packed_n).unwrap();
+        let wb = be.alloc_f32(packed_n).unwrap();
+        let tok = be.alloc_f32(packed_n).unwrap();
+        let scale = be.alloc_f32(packed_n).unwrap();
+        let expert = be.alloc_f32(packed_n).unwrap();
+        let slot = be.alloc_f32(packed_n).unwrap();
+        let xb = be.alloc_f32(x.len()).unwrap();
+        let yb = be.alloc_f32(packed_n * rows).unwrap();
+        idb.write_f32(&ids).unwrap();
+        wb.write_f32(&route_w).unwrap();
+        xb.write_f32(&x).unwrap();
+        be.moe_pack_all(
+            idb.as_ref(),
+            wb.as_ref(),
+            tok.as_ref(),
+            scale.as_ref(),
+            expert.as_ref(),
+            slot.as_ref(),
+            n,
+            used,
+            experts,
+        )
+        .unwrap();
+        be.gemm_grouped(
+            MatvecKind::Mxfp4,
+            wh,
+            expert.as_ref(),
+            stride,
+            xb.as_ref(),
+            yb.as_ref(),
+            packed_n,
+            rows,
+            cols,
+        )
+        .unwrap();
+        yb.as_f32_slice().unwrap()
+    };
+    assert_vk_matches_cpu(&run(&cpu), &run(&vk));
 }
 
 #[test]

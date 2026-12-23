@@ -1,0 +1,88 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+// Expert-pure grouped MXFP4 GEMM. Tokens are packed by expert, so one
+// workgroup owns one output row of one expert. The row is decoded once into
+// shared memory and reused for every token assigned to that expert.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Cb { float counts[]; };
+layout(set = 0, binding = 4) readonly buffer Ob { float offsets[]; };
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint stride;
+    uint n_expert;
+} pc;
+
+const uint MAX_COLS = 4096u;
+shared float wrow[MAX_COLS];
+shared float partial[8];
+const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+
+uint load_u8(uint byte_off) {
+    uint word = w[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+uint load_u32(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+float e8m0_half(uint e) {
+    uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
+    return uintBitsToFloat(bits);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint expert = gl_WorkGroupID.y;
+    if (row >= pc.rows || expert >= pc.n_expert || pc.cols > MAX_COLS) return;
+    uint count = uint(counts[expert]);
+    if (count == 0u) return;
+    uint start = uint(offsets[expert]);
+    uint tid = gl_LocalInvocationID.x;
+    uint n_blocks = pc.cols / 32u;
+    uint row_off = expert * pc.stride + row * n_blocks * 17u;
+    for (uint b = tid; b < n_blocks; b += 32u) {
+        uint base = row_off + b * 17u;
+        float d = e8m0_half(load_u8(base));
+        for (uint g = 0u; g < 4u; ++g) {
+            uint packed = load_u32(base + 1u + g * 4u);
+            for (uint j = 0u; j < 4u; ++j) {
+                uint byte = (packed >> (j * 8u)) & 0xFFu;
+                uint idx = g * 4u + j;
+                wrow[b * 32u + idx] = d * float(kvalues[byte & 15u]);
+                wrow[b * 32u + idx + 16u] = d * float(kvalues[byte >> 4u]);
+            }
+        }
+    }
+    barrier();
+    for (uint t = 0u; t < count; ++t) {
+        uint tok = start + t;
+        float acc = 0.0;
+        uint x0 = tok * pc.cols;
+        for (uint i = tid; i < pc.cols; i += 32u) {
+            acc += wrow[i] * x[x0 + i];
+        }
+        acc = subgroupAdd(acc);
+        if (gl_NumSubgroups == 1u) {
+            if (tid == 0u) y[tok * pc.rows + row] = acc;
+        } else {
+            if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = acc;
+            barrier();
+            if (tid == 0u) {
+                float sum = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[s];
+                y[tok * pc.rows + row] = sum;
+            }
+            barrier();
+        }
+    }
+}
