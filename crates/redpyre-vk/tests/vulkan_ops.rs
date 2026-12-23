@@ -671,6 +671,14 @@ fn cooperative_matrix_gate_requires_16x16x16_f16_subgroup32() {
     assert!(!redpyre_vk::cooperative_pipeline_wave32(64, 64, 64, true));
     assert!(!redpyre_vk::cooperative_pipeline_wave32(64, 32, 64, false));
     assert!(redpyre_vk::cooperative_pipeline_wave32(32, 32, 64, false));
+    let Some(vk) = vk() else {
+        return;
+    };
+    let wave = vk.info().wave_size;
+    // lavapipe defaults to subgroup size 8 and has no matrix hardware. The
+    // helper still records whether this device could host a wave32 pipeline.
+    let can_wave32 = redpyre_vk::cooperative_pipeline_wave32(wave, wave, wave, false);
+    assert_eq!(can_wave32, wave == 32);
 }
 
 #[test]

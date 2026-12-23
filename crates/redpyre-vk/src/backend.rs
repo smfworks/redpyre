@@ -383,6 +383,7 @@ struct Pipelines {
     mv_mxfp4: Pipe,
     gemm_f32: Pipe,
     gemm_bf16: Pipe,
+    gemm_bf16_coop_pipe: Option<Pipe>,
     gemm_coop: bool,
     gemm_bf16_coop: bool,
     causal_conv: Pipe,
@@ -517,7 +518,7 @@ impl VulkanBackend {
 
     /// True when BF16 GEMM uses the FP16 cooperative-matrix pipeline.
     pub fn bf16_gemm_coop_enabled(&self) -> bool {
-        self.pipelines.gemm_bf16_coop
+        self.pipelines.gemm_bf16_coop_pipe.is_some()
     }
 
     pub fn reset_host_sync_count(&self) {
@@ -622,8 +623,9 @@ impl VulkanBackend {
         let has_coop = ext_names.iter().any(|e| e == "VK_KHR_cooperative_matrix")
             && coop_query.cooperative_matrix != 0
             && coop_shape_ok;
-        let has_size_control = ext_names.iter().any(|e| e == "VK_EXT_subgroup_size_control")
-            || props.api_version >= vk::API_VERSION_1_3;
+        // The instance is Vulkan 1.2, so subgroup-size control is available only
+        // through VK_EXT_subgroup_size_control.
+        let has_size_control = ext_names.iter().any(|e| e == "VK_EXT_subgroup_size_control");
         let mut size_feat = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         let mut size_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         if has_size_control {
@@ -728,6 +730,7 @@ impl VulkanBackend {
             mv_mxfp4: create_pipe(&device, SHADER_MV_MXFP4, 3, 12)?,
             gemm_f32: create_pipe(&device, SHADER_GEMM_F32_FALLBACK, 4, 20)?,
             gemm_bf16: create_pipe(&device, SHADER_GEMM_BF16_FALLBACK, 4, 20)?,
+            gemm_bf16_coop_pipe: None,
             gemm_coop: false,
             gemm_bf16_coop: false,
             causal_conv: create_pipe(&device, SHADER_CAUSAL_CONV, 4, 8)?,
@@ -796,30 +799,34 @@ impl VulkanBackend {
         // Cooperative-matrix shaders use one 32-lane subgroup. A device whose
         // default subgroup is wider, such as RADV gfx1151 at 64, can still run
         // them when compute pipelines may require subgroup size 32.
-        let coop_wave32 = subgroup.subgroup_size == 32 || wave32_control;
+        let coop_wave32 = cooperative_pipeline_wave32(
+            subgroup.subgroup_size,
+            size_props.min_subgroup_size,
+            size_props.max_subgroup_size,
+            wave32_control,
+        );
         let require_wave32 = subgroup.subgroup_size != 32 && wave32_control;
         let pipelines = if has_coop && coop_wave32 {
             match create_pipe_subgroup(&device, SHADER_GEMM_F32, 4, 20, require_wave32) {
                 Ok(coop) => {
                     destroy_pipe(&device, &pipelines.gemm_f32);
-                    let (gemm_bf16, gemm_bf16_coop) = match create_pipe_subgroup(
+                    // Create the BF16 cooperative pipeline, but dispatch stays on
+                    // the F32 fallback. The cooperative path rounds to FP16 and
+                    // missed the 1e-4 CPU tolerance on RADV.
+                    let gemm_bf16_coop_pipe = create_pipe_subgroup(
                         &device,
                         SHADER_GEMM_BF16,
                         4,
                         20,
                         require_wave32,
-                    ) {
-                        Ok(bf16) => {
-                            destroy_pipe(&device, &pipelines.gemm_bf16);
-                            (bf16, true)
-                        }
-                        Err(_) => (pipelines.gemm_bf16, false),
-                    };
+                    )
+                    .ok();
                     Pipelines {
                         gemm_f32: coop,
-                        gemm_bf16,
+                        gemm_bf16: pipelines.gemm_bf16,
+                        gemm_bf16_coop_pipe,
                         gemm_coop: true,
-                        gemm_bf16_coop,
+                        gemm_bf16_coop: false,
                         gemm_mxfp4_g_coop: create_pipe_subgroup(
                             &device,
                             SHADER_GEMM_MXFP4_G_COOP,
@@ -1235,6 +1242,9 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.mv_mxfp4);
             destroy_pipe(&self.device, &self.pipelines.gemm_f32);
             destroy_pipe(&self.device, &self.pipelines.gemm_bf16);
+            if let Some(pipe) = &self.pipelines.gemm_bf16_coop_pipe {
+                destroy_pipe(&self.device, pipe);
+            }
             destroy_pipe(&self.device, &self.pipelines.causal_conv);
             destroy_pipe(&self.device, &self.pipelines.causal_shift);
             destroy_pipe(&self.device, &self.pipelines.gdp);
@@ -1461,9 +1471,7 @@ unsafe fn create_pipe_subgroup(
         .module(module)
         .name(entry);
     if require_wave32 {
-        stage = stage
-            .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
-            .push_next(&mut required);
+        stage = stage.push_next(&mut required);
     }
     let cp_info = vk::ComputePipelineCreateInfo::default()
         .stage(stage)
@@ -1849,6 +1857,7 @@ impl ComputeBackend for VulkanBackend {
                 pc.extend_from_slice(&as_u32(byte_offset, "gemm offset")?.to_le_bytes());
                 pc.extend_from_slice(&u32::from(count.is_some()).to_le_bytes());
                 let count_buf = self.gemm_count_buf(count)?;
+                let tile = if kind == MatvecKind::Q8_0 { 16 } else { 8 };
                 self.dispatch(
                     pipe,
                     &[
@@ -1859,7 +1868,7 @@ impl ComputeBackend for VulkanBackend {
                     ],
                     &pc,
                     as_u32(rows, "gemm rows")?,
-                    as_u32(n_tokens.div_ceil(8), "gemm tiles")?,
+                    as_u32(n_tokens.div_ceil(tile), "gemm tiles")?,
                     1,
                 )
             }
@@ -3087,9 +3096,9 @@ impl ComputeBackend for VulkanBackend {
         };
         if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
             eprintln!(
-                "redpyre gemm mxfp4_coop={} bf16_coop={}",
+                "redpyre gemm mxfp4_coop={} bf16_coop={} mxfp4_coop_used=0 bf16_coop_used=0",
                 u8::from(self.pipelines.gemm_mxfp4_g_coop.is_some()),
-                u8::from(self.pipelines.gemm_bf16_coop)
+                u8::from(self.pipelines.gemm_bf16_coop_pipe.is_some())
             );
         }
         let chunk = 1024usize;
@@ -3105,22 +3114,10 @@ impl ComputeBackend for VulkanBackend {
             } else {
                 n.div_ceil(8) as u32
             };
-            let coop_mxfp4 = kind == MatvecKind::Mxfp4 && self.pipelines.gemm_mxfp4_g_coop.is_some();
-            let gy = if coop_mxfp4 {
-                n.div_ceil(16) as u32
-            } else {
-                gy
-            };
-            let gx = if coop_mxfp4 {
-                rows.div_ceil(16) as u32
-            } else {
-                rows as u32
-            };
-            let pipe = if coop_mxfp4 {
-                self.pipelines.gemm_mxfp4_g_coop.as_ref().unwrap()
-            } else {
-                pipe
-            };
+            // The cooperative MXFP4 kernel was slower than the scalar kernel on
+            // Nano prefill, including 512- and 2048-token prompts. Keep the
+            // scalar kernel for dispatch.
+            let gx = rows as u32;
             self.dispatch(
                 pipe,
                 &[

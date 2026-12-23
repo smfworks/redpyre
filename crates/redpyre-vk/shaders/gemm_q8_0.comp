@@ -16,8 +16,8 @@ layout(push_constant) uniform PC {
     uint use_count;
 } pc;
 
-const uint TILE = 8u;
-shared float partial[8 * 32];
+const uint TILE = 16u;
+shared float partial[16 * 32];
 
 uint load_u8(uint byte_off) {
     uint word = w[byte_off >> 2u];
@@ -53,7 +53,7 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint n_blocks = pc.cols / 32u;
     uint row_off = pc.w_off + row * n_blocks * 34u;
-    float acc[8];
+    float acc[16];
     for (uint t = 0u; t < TILE; ++t) acc[t] = 0.0;
     for (uint b = tid; b < n_blocks; b += 32u) {
         uint base = row_off + b * 34u;

@@ -68,11 +68,13 @@ void main() {
                     wloc[idx + 16u] = d * float(kvalues[byte >> 4u]);
                 }
             }
+            uint loaded = expert0;
             for (uint t = 0u; t < TILE; ++t) {
                 uint tok = tok0 + t;
                 if (tok >= pc.n_tokens) continue;
-                if (!same && uint(expert[tok]) != expert0) {
-                    uint other = uint(expert[tok]) * pc.stride + row * n_blocks * 17u + b * 17u;
+                uint expert_id = uint(expert[tok]);
+                if (!same && expert_id != loaded) {
+                    uint other = expert_id * pc.stride + row * n_blocks * 17u + b * 17u;
                     float od = e8m0_half(load_u8(other));
                     for (uint g = 0u; g < 4u; ++g) {
                         uint packed = load_u32(other + 1u + g * 4u);
@@ -83,16 +85,7 @@ void main() {
                             wloc[idx + 16u] = od * float(kvalues[byte >> 4u]);
                         }
                     }
-                } else if (!same) {
-                    for (uint g = 0u; g < 4u; ++g) {
-                        uint packed = load_u32(base + 1u + g * 4u);
-                        for (uint j = 0u; j < 4u; ++j) {
-                            uint byte = (packed >> (j * 8u)) & 0xFFu;
-                            uint idx = g * 4u + j;
-                            wloc[idx] = d * float(kvalues[byte & 15u]);
-                            wloc[idx + 16u] = d * float(kvalues[byte >> 4u]);
-                        }
-                    }
+                    loaded = expert_id;
                 }
                 uint x0 = tok * pc.cols + b * 32u;
                 for (uint i = 0u; i < 32u; ++i) acc[t] += wloc[i] * x[x0 + i];
