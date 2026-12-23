@@ -30,15 +30,20 @@ void main() {
         float partial = 0.0;
         for (uint d = tid; d < pc.dim; d += 32u) partial += q[(tok * pc.heads + h) * pc.dim + d] * kcache[t * pc.dim + d];
         float sub = subgroupAdd(partial);
-        if (gl_SubgroupInvocationID == 0u) s_partial[gl_SubgroupID] = sub;
-        barrier();
-        if (tid == 0u) {
-            float sum = 0.0;
-            for (uint g = 0u; g < gl_NumSubgroups; ++g) sum += s_partial[g];
-            s_dot = sum;
+        float score;
+        if (gl_NumSubgroups == 1u) {
+            score = sub * attn_scale;
+        } else {
+            if (gl_SubgroupInvocationID == 0u) s_partial[gl_SubgroupID] = sub;
+            barrier();
+            if (tid == 0u) {
+                float sum = 0.0;
+                for (uint g = 0u; g < gl_NumSubgroups; ++g) sum += s_partial[g];
+                s_dot = sum;
+            }
+            barrier();
+            score = s_dot * attn_scale;
         }
-        barrier();
-        float score = s_dot * attn_scale;
         float m_new = max(m, score);
         float alpha = exp(m - m_new);
         float e = exp(score - m_new);

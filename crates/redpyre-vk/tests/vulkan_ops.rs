@@ -1528,4 +1528,117 @@ fn topk_sort_matches_cpu_with_ties() {
         ib.as_f32_slice().unwrap()
     };
     assert_eq!(run(&cpu), run(&vk));
+    if !vk.topk_sort_enabled() {
+        panic!("topk sort pipeline was not created, so this test did not exercise the sort path");
+    }
 }
+
+#[test]
+fn grouped_q8_and_mxfp4_gemm_match_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let rows = 4usize;
+    let cols = 32usize;
+    let experts = 3usize;
+    let n = 5usize;
+    let mut vals = Vec::new();
+    for i in 0..(experts * rows * cols) {
+        vals.push(((i % 13) as f32 - 6.0) * 0.05);
+    }
+    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 9) as f32 - 4.0) * 0.07).collect();
+    let expert = [0.0f32, 2.0, 2.0, 1.0, 0.0];
+
+    let q8 = redpyre_formats::quant::quantize_q8_0(&vals).unwrap();
+    let q8_stride = q8.len() / experts;
+    let run_q8 = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&q8).unwrap();
+        let xb = be.alloc_f32(x.len()).unwrap();
+        let yb = be.alloc_f32(n * rows).unwrap();
+        let eb = be.alloc_f32(n).unwrap();
+        xb.write_f32(&x).unwrap();
+        eb.write_f32(&expert).unwrap();
+        be.gemm_grouped(
+            MatvecKind::Q8_0,
+            wh,
+            eb.as_ref(),
+            q8_stride,
+            xb.as_ref(),
+            yb.as_ref(),
+            n,
+            rows,
+            cols,
+        )
+        .unwrap();
+        yb.as_f32_slice().unwrap()
+    };
+    assert_vk_matches_cpu(&run_q8(&cpu), &run_q8(&vk));
+
+    let mx = redpyre_formats::quantize_mxfp4(&vals).unwrap();
+    let mx_stride = mx.len() / experts;
+    let run_mx = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&mx).unwrap();
+        let xb = be.alloc_f32(x.len()).unwrap();
+        let yb = be.alloc_f32(n * rows).unwrap();
+        let eb = be.alloc_f32(n).unwrap();
+        xb.write_f32(&x).unwrap();
+        eb.write_f32(&expert).unwrap();
+        be.gemm_grouped(
+            MatvecKind::Mxfp4,
+            wh,
+            eb.as_ref(),
+            mx_stride,
+            xb.as_ref(),
+            yb.as_ref(),
+            n,
+            rows,
+            cols,
+        )
+        .unwrap();
+        yb.as_f32_slice().unwrap()
+    };
+    assert_vk_matches_cpu(&run_mx(&cpu), &run_mx(&vk));
+}
+
+#[test]
+fn bf16_gemm_and_matvec_match_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let rows = 8usize;
+    let cols = 32usize;
+    let n = 3usize;
+    let mut packed = Vec::new();
+    let mut f32s = Vec::new();
+    for i in 0..(rows * cols) {
+        let v = ((i % 11) as f32 - 5.0) * 0.125;
+        f32s.push(v);
+        let bits = v.to_bits();
+        let bf = (bits >> 16) as u16;
+        packed.extend_from_slice(&bf.to_le_bytes());
+    }
+    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
+    let run = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&packed).unwrap();
+        let xb = be.alloc_f32(cols).unwrap();
+        let yb = be.alloc_f32(rows).unwrap();
+        xb.write_f32(&x[..cols]).unwrap();
+        be.matvec(MatvecKind::Bf16, wh, xb.as_ref(), yb.as_ref(), rows, cols)
+            .unwrap();
+        let mv = yb.as_f32_slice().unwrap();
+        let xg = be.alloc_f32(x.len()).unwrap();
+        let yg = be.alloc_f32(n * rows).unwrap();
+        xg.write_f32(&x).unwrap();
+        be.gemm(MatvecKind::Bf16, wh, xg.as_ref(), yg.as_ref(), n, rows, cols)
+            .unwrap();
+        (mv, yg.as_f32_slice().unwrap())
+    };
+    let (cm, cg) = run(&cpu);
+    let (vm, vg) = run(&vk);
+    assert_vk_matches_cpu(&cm, &vm);
+    assert_vk_matches_cpu(&cg, &vg);
+    let _ = f32s;
+}
+

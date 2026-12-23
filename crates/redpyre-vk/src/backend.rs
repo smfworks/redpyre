@@ -77,6 +77,12 @@ const SHADER_GEMM_F32_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_
 const SHADER_GDP_CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_conv_scan.spv"));
 const SHADER_GDP_PREP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_prep.spv"));
 const SHADER_GDP_SCAN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_scan.spv"));
+const SHADER_MV_BF16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_bf16.spv"));
+const SHADER_GEMM_BF16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_bf16.spv"));
+const SHADER_GEMM_BF16_FALLBACK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_bf16_fallback.spv"));
+const SHADER_GEMM_BF16_G: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_bf16_grouped.spv"));
 const SHADER_GDP_POST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_post.spv"));
 const SHADER_MQA_PREFILL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mqa_prefill.spv"));
 const SHADER_INDEXER_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/indexer_rows.spv"));
@@ -128,6 +134,7 @@ struct AllocState {
     queue: vk::Queue,
     record: Mutex<RecordState>,
     host_syncs: AtomicU64,
+    retired: Mutex<Vec<Box<dyn Buffer>>>,
 }
 
 impl AllocState {
@@ -137,6 +144,9 @@ impl AllocState {
             .lock()
             .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
         if !rec.recording && rec.inflight.iter().all(|slot| slot.is_none()) {
+            if let Ok(mut retired) = self.retired.lock() {
+                retired.clear();
+            }
             return Ok(());
         }
         // A readback or buffer drop waits for every submission still in flight.
@@ -227,6 +237,7 @@ impl AllocState {
             return Ok(());
         };
         let started = std::time::Instant::now();
+        self.host_syncs.fetch_add(1, Ordering::SeqCst);
         let waited = self
             .device
             .wait_for_fences(&[flight.fence], true, u64::MAX)
@@ -256,6 +267,9 @@ impl AllocState {
         self.wait_slot(rec, 0)?;
         self.wait_slot(rec, 1)?;
         rec.recording = false;
+        if let Ok(mut retired) = self.retired.lock() {
+            retired.clear();
+        }
         Ok(())
     }
 }
@@ -343,6 +357,7 @@ struct Pipelines {
     softmax: Pipe,
     attn: Pipe,
     mv_f32: Pipe,
+    mv_bf16: Pipe,
     mv_f16: Pipe,
     mv_q8: Pipe,
     mv_q4k: Pipe,
@@ -350,7 +365,9 @@ struct Pipelines {
     mv_q6k: Pipe,
     mv_mxfp4: Pipe,
     gemm_f32: Pipe,
+    gemm_bf16: Pipe,
     gemm_coop: bool,
+    gemm_bf16_coop: bool,
     causal_conv: Pipe,
     causal_shift: Pipe,
     gdp: Pipe,
@@ -397,6 +414,7 @@ struct Pipelines {
     gemm_mxfp4_g: Pipe,
     gemm_q8_g: Pipe,
     gemm_f32_g: Pipe,
+    gemm_bf16_g: Pipe,
     gdp_conv: Pipe,
     gdp_prep: Pipe,
     gdp_scan: Pipe,
@@ -449,7 +467,6 @@ pub struct VulkanBackend {
     mqa_scores: Mutex<Option<Box<dyn Buffer>>>,
     mqa_indices: Mutex<Option<Box<dyn Buffer>>>,
     topk_taken: Mutex<Option<Box<dyn Buffer>>>,
-    retired: Mutex<Vec<Box<dyn Buffer>>>,
 }
 
 unsafe impl Send for VulkanBackend {}
@@ -460,9 +477,15 @@ impl VulkanBackend {
         unsafe { Self::init() }
     }
 
-    /// Host reads or writes that flushed a recorded GPU batch.
+    /// Host reads or writes that flushed a recorded GPU batch, including
+    /// waits for a submission that was still in flight.
     pub fn host_sync_count(&self) -> u64 {
         self.alloc.host_syncs.load(Ordering::SeqCst)
+    }
+
+    /// True when decode top-k uses the shared-memory bitonic sort.
+    pub fn topk_sort_enabled(&self) -> bool {
+        self.pipelines.topk_sort.is_some()
     }
 
     pub fn reset_host_sync_count(&self) {
@@ -640,6 +663,7 @@ impl VulkanBackend {
             softmax: create_pipe(&device, SHADER_SOFTMAX, 1, 8)?,
             attn: create_pipe(&device, SHADER_ATTN, 4, 24)?,
             mv_f32: create_pipe(&device, SHADER_MV_F32, 3, 12)?,
+            mv_bf16: create_pipe(&device, SHADER_MV_BF16, 3, 12)?,
             mv_f16: create_pipe(&device, SHADER_MV_F16, 3, 12)?,
             mv_q8: create_pipe(&device, SHADER_MV_Q8, 3, 12)?,
             mv_q4k: create_pipe(&device, SHADER_MV_Q4K, 3, 12)?,
@@ -647,7 +671,9 @@ impl VulkanBackend {
             mv_q6k: create_pipe(&device, SHADER_MV_Q6K, 3, 12)?,
             mv_mxfp4: create_pipe(&device, SHADER_MV_MXFP4, 3, 12)?,
             gemm_f32: create_pipe(&device, SHADER_GEMM_F32_FALLBACK, 4, 20)?,
+            gemm_bf16: create_pipe(&device, SHADER_GEMM_BF16_FALLBACK, 4, 20)?,
             gemm_coop: false,
+            gemm_bf16_coop: false,
             causal_conv: create_pipe(&device, SHADER_CAUSAL_CONV, 4, 8)?,
             causal_shift: create_pipe(&device, SHADER_CAUSAL_SHIFT, 2, 8)?,
             gdp: create_pipe(&device, SHADER_GDP, 7, 16)?,
@@ -694,6 +720,7 @@ impl VulkanBackend {
             gemm_mxfp4_g: create_pipe(&device, SHADER_GEMM_MXFP4_G, 4, 20)?,
             gemm_q8_g: create_pipe(&device, SHADER_GEMM_Q8_G, 4, 20)?,
             gemm_f32_g: create_pipe(&device, SHADER_GEMM_F32_G, 4, 20)?,
+            gemm_bf16_g: create_pipe(&device, SHADER_GEMM_BF16_G, 4, 20)?,
             gdp_conv: create_pipe(&device, SHADER_GDP_CONV, 6, 24)?,
             gdp_prep: create_pipe(&device, SHADER_GDP_PREP, 4, 24)?,
             gdp_scan: create_pipe(&device, SHADER_GDP_SCAN, 7, 24)?,
@@ -710,9 +737,19 @@ impl VulkanBackend {
             match create_pipe(&device, SHADER_GEMM_F32, 4, 20) {
                 Ok(coop) => {
                     destroy_pipe(&device, &pipelines.gemm_f32);
+                    let (gemm_bf16, gemm_bf16_coop) =
+                        match create_pipe(&device, SHADER_GEMM_BF16, 4, 20) {
+                            Ok(bf16) => {
+                                destroy_pipe(&device, &pipelines.gemm_bf16);
+                                (bf16, true)
+                            }
+                            Err(_) => (pipelines.gemm_bf16, false),
+                        };
                     Pipelines {
                         gemm_f32: coop,
+                        gemm_bf16,
                         gemm_coop: true,
+                        gemm_bf16_coop,
                         ..pipelines
                     }
                 }
@@ -765,6 +802,7 @@ impl VulkanBackend {
             cookies: Mutex::new(HashMap::new()),
             queue,
             host_syncs: AtomicU64::new(0),
+            retired: Mutex::new(Vec::new()),
             record: Mutex::new(RecordState {
                 cmds: rec_cmd,
                 slot: 0,
@@ -801,7 +839,6 @@ impl VulkanBackend {
             mqa_scores: Mutex::new(None),
             mqa_indices: Mutex::new(None),
             topk_taken: Mutex::new(None),
-            retired: Mutex::new(Vec::new()),
         })
     }
 
@@ -1110,6 +1147,7 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.softmax);
             destroy_pipe(&self.device, &self.pipelines.attn);
             destroy_pipe(&self.device, &self.pipelines.mv_f32);
+            destroy_pipe(&self.device, &self.pipelines.mv_bf16);
             destroy_pipe(&self.device, &self.pipelines.mv_f16);
             destroy_pipe(&self.device, &self.pipelines.mv_q8);
             destroy_pipe(&self.device, &self.pipelines.mv_q4k);
@@ -1117,6 +1155,7 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.mv_q6k);
             destroy_pipe(&self.device, &self.pipelines.mv_mxfp4);
             destroy_pipe(&self.device, &self.pipelines.gemm_f32);
+            destroy_pipe(&self.device, &self.pipelines.gemm_bf16);
             destroy_pipe(&self.device, &self.pipelines.causal_conv);
             destroy_pipe(&self.device, &self.pipelines.causal_shift);
             destroy_pipe(&self.device, &self.pipelines.gdp);
@@ -1167,6 +1206,7 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.gemm_mxfp4_g);
             destroy_pipe(&self.device, &self.pipelines.gemm_q8_g);
             destroy_pipe(&self.device, &self.pipelines.gemm_f32_g);
+            destroy_pipe(&self.device, &self.pipelines.gemm_bf16_g);
             destroy_pipe(&self.device, &self.pipelines.gdp_conv);
             destroy_pipe(&self.device, &self.pipelines.gdp_prep);
             destroy_pipe(&self.device, &self.pipelines.gdp_scan);
@@ -1568,17 +1608,13 @@ impl ComputeBackend for VulkanBackend {
     ) -> Result<()> {
         let pipe = match kind {
             MatvecKind::F32 => &self.pipelines.mv_f32,
+            MatvecKind::Bf16 => &self.pipelines.mv_bf16,
             MatvecKind::F16 => &self.pipelines.mv_f16,
             MatvecKind::Q8_0 => &self.pipelines.mv_q8,
             MatvecKind::Q4K => &self.pipelines.mv_q4k,
             MatvecKind::Q5K => &self.pipelines.mv_q5k,
             MatvecKind::Q6K => &self.pipelines.mv_q6k,
             MatvecKind::Mxfp4 => &self.pipelines.mv_mxfp4,
-            MatvecKind::Bf16 => {
-                return Err(HalError::Message(
-                    "BF16 matvec must be uploaded as F32 at model bind".into(),
-                ));
-            }
         };
         if byte_offset > u32::MAX as usize {
             return Err(HalError::Shape(format!(
@@ -1591,9 +1627,9 @@ impl ComputeBackend for VulkanBackend {
                     "F32 matvec offset must be 4-byte aligned".into(),
                 ));
             }
-            MatvecKind::F16 if !byte_offset.is_multiple_of(2) => {
+            MatvecKind::F16 | MatvecKind::Bf16 if !byte_offset.is_multiple_of(2) => {
                 return Err(HalError::Shape(
-                    "F16 matvec offset must be 2-byte aligned".into(),
+                    "F16/BF16 matvec offset must be 2-byte aligned".into(),
                 ));
             }
             _ => {}
@@ -1684,11 +1720,6 @@ impl ComputeBackend for VulkanBackend {
         if n_tokens <= 1 && count.is_none() {
             return self.matvec_at(kind, weights, byte_offset, x, y, rows, cols);
         }
-        let kind = if kind == MatvecKind::Bf16 {
-            MatvecKind::F32
-        } else {
-            kind
-        };
         match kind {
             MatvecKind::Q8_0 | MatvecKind::Mxfp4 => {
                 let pipe = if kind == MatvecKind::Q8_0 {
@@ -1714,6 +1745,34 @@ impl ComputeBackend for VulkanBackend {
                     &pc,
                     as_u32(rows, "gemm rows")?,
                     as_u32(n_tokens.div_ceil(8), "gemm tiles")?,
+                    1,
+                )
+            }
+            MatvecKind::Bf16 if byte_offset.is_multiple_of(2) => {
+                let wb = self.weight_buf(weights)?;
+                let mut pc = Vec::new();
+                pc.extend_from_slice(&as_u32(n_tokens, "gemm n_tokens")?.to_le_bytes());
+                pc.extend_from_slice(&as_u32(rows, "gemm rows")?.to_le_bytes());
+                pc.extend_from_slice(&as_u32(cols, "gemm cols")?.to_le_bytes());
+                pc.extend_from_slice(&u32::from(count.is_some()).to_le_bytes());
+                pc.extend_from_slice(&as_u32(byte_offset, "gemm bf16 offset")?.to_le_bytes());
+                let count_buf = self.gemm_count_buf(count)?;
+                let gx = if self.pipelines.gemm_bf16_coop {
+                    rows.div_ceil(16) as u32
+                } else {
+                    rows as u32
+                };
+                let gy = if self.pipelines.gemm_bf16_coop {
+                    n_tokens.div_ceil(16) as u32
+                } else {
+                    n_tokens as u32
+                };
+                self.dispatch(
+                    &self.pipelines.gemm_bf16,
+                    &[wb, self.lookup(x)?, self.lookup(y)?, count_buf],
+                    &pc,
+                    gx,
+                    gy,
                     1,
                 )
             }
@@ -2846,18 +2905,14 @@ impl ComputeBackend for VulkanBackend {
         rows: usize,
         cols: usize,
     ) -> Result<()> {
-        let kind = if kind == MatvecKind::Bf16 {
-            MatvecKind::F32
-        } else {
-            kind
-        };
         let pipe = match kind {
             MatvecKind::Mxfp4 => &self.pipelines.gemm_mxfp4_g,
             MatvecKind::Q8_0 => &self.pipelines.gemm_q8_g,
             MatvecKind::F32 => &self.pipelines.gemm_f32_g,
+            MatvecKind::Bf16 => &self.pipelines.gemm_bf16_g,
             _ => {
                 return Err(HalError::Message(
-                    "grouped expert GEMM supports F32, Q8_0, and MXFP4".into(),
+                    "grouped expert GEMM supports F32, BF16, Q8_0, and MXFP4".into(),
                 ))
             }
         };
@@ -2874,7 +2929,7 @@ impl ComputeBackend for VulkanBackend {
             for v in [n_tokens, rows, cols, stride_units, tok_base] {
                 pc.extend_from_slice(&as_u32(v, "grouped gemm")?.to_le_bytes());
             }
-            let gy = if kind == MatvecKind::F32 {
+            let gy = if kind == MatvecKind::F32 || kind == MatvecKind::Bf16 {
                 n as u32
             } else {
                 n.div_ceil(8) as u32
@@ -2985,6 +3040,8 @@ impl ComputeBackend for VulkanBackend {
         if dim > 128 || vdim > 128 {
             return Ok(false);
         }
+        let trace = std::env::var_os("REDPYRE_STAGE_TRACE").is_some();
+        let mut mark = std::time::Instant::now();
         let qn = heads * dim;
         let kn = ranks * heads * dim;
         let vn = ranks * heads * vdim;
@@ -3012,6 +3069,14 @@ impl ComputeBackend for VulkanBackend {
             )?;
             tok0 += 32;
         }
+        if trace {
+            self.sync()?;
+            eprintln!(
+                "redpyre gdp conv_ms={:.3}",
+                mark.elapsed().as_secs_f64() * 1000.0
+            );
+            mark = std::time::Instant::now();
+        }
         let mut pc = Vec::new();
         for val in [n_tokens, heads, dim, vdim, ranks] {
             pc.extend_from_slice(&as_u32(val, "gdp prep")?.to_le_bytes());
@@ -3031,7 +3096,23 @@ impl ComputeBackend for VulkanBackend {
             n_tokens as u32,
             1,
         )?;
+        if trace {
+            self.sync()?;
+            eprintln!(
+                "redpyre gdp prep_ms={:.3}",
+                mark.elapsed().as_secs_f64() * 1000.0
+            );
+            mark = std::time::Instant::now();
+        }
         self.softplus_decay(alpha, dt, a, n_tokens * heads, decay_min)?;
+        if trace {
+            self.sync()?;
+            eprintln!(
+                "redpyre gdp softplus_ms={:.3}",
+                mark.elapsed().as_secs_f64() * 1000.0
+            );
+            mark = std::time::Instant::now();
+        }
         let mut tok0 = 0usize;
         while tok0 < n_tokens {
             let mut pc = Vec::new();
@@ -3056,6 +3137,14 @@ impl ComputeBackend for VulkanBackend {
             )?;
             tok0 += 32;
         }
+        if trace {
+            self.sync()?;
+            eprintln!(
+                "redpyre gdp scan_ms={:.3}",
+                mark.elapsed().as_secs_f64() * 1000.0
+            );
+            mark = std::time::Instant::now();
+        }
         pc.clear();
         for val in [n_tokens, heads, dim, vdim] {
             pc.extend_from_slice(&as_u32(val, "gdp post")?.to_le_bytes());
@@ -3074,6 +3163,13 @@ impl ComputeBackend for VulkanBackend {
             n_tokens as u32,
             1,
         )?;
+        if trace {
+            self.sync()?;
+            eprintln!(
+                "redpyre gdp post_ms={:.3}",
+                mark.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         Ok(true)
     }
 
@@ -3256,7 +3352,7 @@ impl VulkanBackend {
             .map_err(|_| HalError::Message("topk taken mutex poisoned".into()))?;
         if taken.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < n.max(1) {
             if let Some(old) = taken.replace(self.alloc_f32(n.max(1))?) {
-                self.retired.lock().unwrap().push(old);
+                self.alloc.retired.lock().unwrap().push(old);
             }
         }
         Ok(())
@@ -3275,12 +3371,12 @@ impl VulkanBackend {
             .map_err(|_| HalError::Message("mqa indices mutex poisoned".into()))?;
         if scores.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < score_n {
             if let Some(old) = scores.replace(self.alloc_f32(score_n)?) {
-                self.retired.lock().unwrap().push(old);
+                self.alloc.retired.lock().unwrap().push(old);
             }
         }
         if indices.as_ref().map(|b| b.len_bytes() / 4).unwrap_or(0) < index_n {
             if let Some(old) = indices.replace(self.alloc_f32(index_n)?) {
-                self.retired.lock().unwrap().push(old);
+                self.alloc.retired.lock().unwrap().push(old);
             }
         }
         Ok(())

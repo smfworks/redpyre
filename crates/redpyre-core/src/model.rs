@@ -848,12 +848,7 @@ fn matvec_buf(
     x: &dyn redpyre_hal::Buffer,
     y: &dyn redpyre_hal::Buffer,
 ) -> Result<()> {
-    let kind = if w.kind == MatvecKind::Bf16 {
-        MatvecKind::F32
-    } else {
-        w.kind
-    };
-    be.matvec(kind, handle, x, y, w.rows, w.cols)
+    be.matvec(w.kind, handle, x, y, w.rows, w.cols)
 }
 
 fn add_bias(buf: &dyn redpyre_hal::Buffer, bias: Option<&[f32]>) -> Result<()> {
@@ -875,12 +870,7 @@ fn f32_bytes(v: &[f32]) -> Vec<u8> {
 }
 
 fn bind_weight(be: &Arc<dyn ComputeBackend>, w: &Weight) -> Result<BoundWeight> {
-    if w.kind == MatvecKind::Bf16 {
-        let f = w.f32_vec()?;
-        BoundWeight::bind(be, &f32_bytes(&f))
-    } else {
-        BoundWeight::bind(be, &w.bytes)
-    }
+    BoundWeight::bind(be, &w.bytes)
 }
 
 fn weight_nbytes(w: &Weight) -> u64 {

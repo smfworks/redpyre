@@ -88,6 +88,14 @@ void main() {
             for (uint i = 0u; i < 32u; ++i) acc[t] += wloc[i] * x[x0 + i];
         }
     }
+    if (gl_NumSubgroups == 1u) {
+        for (uint t = 0u; t < TILE; ++t) {
+            float sum = subgroupAdd(acc[t]);
+            uint tok = tok0 + t;
+            if (tid == 0u && tok < pc.n_tokens) y[tok * pc.rows + row] = sum;
+        }
+        return;
+    }
     for (uint t = 0u; t < TILE; ++t) {
         float sum = subgroupAdd(acc[t]);
         if (gl_SubgroupInvocationID == 0u) partial[t * 32u + gl_SubgroupID] = sum;

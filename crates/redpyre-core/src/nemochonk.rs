@@ -922,11 +922,7 @@ pub(crate) fn forward_token_ex(
     {
         let dev = cache.dev.as_ref().unwrap();
         backend.embed(
-            if embed.kind == MatvecKind::Bf16 {
-                MatvecKind::F32
-            } else {
-                embed.kind
-            },
+            embed.kind,
             embed_h,
             token,
             dev.scratch.x.as_ref(),
@@ -966,6 +962,7 @@ fn run_layers(
     let cfg = &weights.cfg;
     for (il, layer) in weights.layers.iter().enumerate() {
         let b = &bound.layers[il];
+        let stage_t0 = std::time::Instant::now();
         {
             let dev = cache.dev.as_ref().unwrap();
             backend.hc_read(
@@ -1005,6 +1002,13 @@ fn run_layers(
         } else {
             mqa_device(backend, layer, b, cache, cfg, n_embd, il, pos)?;
         }
+        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            backend.sync()?;
+            eprintln!(
+                "redpyre decode layer={il} attn_ms={:.3}",
+                stage_t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         {
             let dev = cache.dev.as_ref().unwrap();
             backend.hc_write(
@@ -1035,10 +1039,18 @@ fn run_layers(
                     cfg.rms_eps,
                 )?;
             }
+            let ffn_t0 = std::time::Instant::now();
             if layer.moe.is_some() {
                 moe_device(backend, layer, b, cache, cfg, n_embd)?;
             } else if let Some(dense) = &layer.dense {
                 dense_device(backend, dense, b, cache)?;
+            }
+            if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+                backend.sync()?;
+                eprintln!(
+                    "redpyre decode layer={il} ffn_ms={:.3}",
+                    ffn_t0.elapsed().as_secs_f64() * 1000.0
+                );
             }
             let dev = cache.dev.as_ref().unwrap();
             backend.hc_write(
@@ -1120,11 +1132,7 @@ pub(crate) fn prefill(
     {
         let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
         backend.embed_rows(
-            if embed.kind == MatvecKind::Bf16 {
-                MatvecKind::F32
-            } else {
-                embed.kind
-            },
+            embed.kind,
             embed_h,
             batch.ids.as_ref(),
             batch.rows.as_ref(),
@@ -1339,6 +1347,7 @@ fn gdp_batch(
     let qn = h * d;
     let kn = r * h * d;
     let vn = r * h * v;
+    let proj_t0 = std::time::Instant::now();
     {
         let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
         gemm_w(backend, &w.wq, b.wq.h(), batch.cur.as_ref(), batch.q.as_ref(), n)?;
@@ -1348,6 +1357,13 @@ fn gdp_batch(
         gemm_w(backend, &w.beta, b.beta.h(), batch.cur.as_ref(), batch.beta.as_ref(), n)?;
         gemm_w(backend, &w.wg, b.wg.h(), batch.cur.as_ref(), batch.gate.as_ref(), n)?;
         backend.sigmoid_inplace(batch.beta.as_ref(), n * r * h)?;
+    }
+    if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+        backend.sync()?;
+        eprintln!(
+            "redpyre gdp proj_ms={:.3}",
+            proj_t0.elapsed().as_secs_f64() * 1000.0
+        );
     }
     {
         let dev = cache.dev.as_ref().unwrap();
@@ -1379,8 +1395,16 @@ fn gdp_batch(
             GDN_L2_EPS,
             cfg.rms_eps,
         )? {
+            let wo_t0 = std::time::Instant::now();
             let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
             gemm_w(backend, &w.wo, b.wo.h(), batch.gated.as_ref(), batch.mixed.as_ref(), n)?;
+            if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+                backend.sync()?;
+                eprintln!(
+                    "redpyre gdp wo_ms={:.3}",
+                    wo_t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             return Ok(());
         }
     }
@@ -1840,11 +1864,7 @@ fn dense_batch(
 }
 
 fn kind_of(w: &Weight) -> MatvecKind {
-    if w.kind == MatvecKind::Bf16 {
-        MatvecKind::F32
-    } else {
-        w.kind
-    }
+    w.kind
 }
 
 fn mv_buf(
@@ -2553,16 +2573,7 @@ pub(crate) fn bind_weights(
 
 fn expert_stride(w: &Weight, n_expert: usize) -> Result<usize> {
     let n_expert = n_expert.max(1);
-    // BF16 experts are expanded to F32 at bind, so the device stride is the
-    // uploaded F32 byte length, not the original BF16 payload.
-    let bytes = if w.kind == MatvecKind::Bf16 {
-        w.rows
-            .checked_mul(w.cols)
-            .and_then(|n| n.checked_mul(4))
-            .ok_or_else(|| HalError::Shape("expert tensor size overflow".into()))?
-    } else {
-        w.bytes.len()
-    };
+    let bytes = w.bytes.len();
     if !bytes.is_multiple_of(n_expert) {
         return Err(HalError::Shape(format!(
             "expert tensor bytes {bytes} not divisible by {n_expert}"
@@ -2575,14 +2586,7 @@ fn bind_one(
     backend: &std::sync::Arc<dyn ComputeBackend>,
     w: &Weight,
 ) -> Result<crate::model::BoundWeight> {
-    if w.kind == MatvecKind::Bf16 {
-        let f = dequantize_tensor(GgmlType::Bf16, &w.bytes, w.rows * w.cols)
-            .map_err(|e| error_map(e.to_string()))?;
-        let bytes: Vec<u8> = f.iter().flat_map(|x| x.to_le_bytes()).collect();
-        crate::model::BoundWeight::bind(backend, &bytes)
-    } else {
-        crate::model::BoundWeight::bind(backend, &w.bytes)
-    }
+    crate::model::BoundWeight::bind(backend, &w.bytes)
 }
 
 fn upload_f32(
