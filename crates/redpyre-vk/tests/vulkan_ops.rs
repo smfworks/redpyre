@@ -1862,24 +1862,26 @@ fn grouped_mxfp4_single_expert_tiles_match_cpu() {
 }
 
 #[test]
-fn packed_mxfp4_expert_pure_gemm_matches_cpu() {
+fn packed_mxfp4_grouped_gemm_matches_cpu() {
     let Some(vk) = vk() else {
         return;
     };
     let cpu = CpuBackend::new();
-    let rows = 8usize;
-    let cols = 32usize;
+    // Five rows and two MXFP4 blocks make the expert stride 170 bytes, so expert
+    // 1 starts mid-word and the scalar kernel has to load an unaligned block.
+    let rows = 5usize;
+    let cols = 64usize;
     let experts = 4usize;
     let n = 256usize;
     let used = 8usize;
     let packed_n = n * used;
-    assert!(packed_n >= 2048);
     let mut vals = vec![0.0f32; experts * rows * cols];
     for (i, v) in vals.iter_mut().enumerate() {
         *v = ((i % 9) as f32 - 4.0) * 0.05;
     }
     let packed = redpyre_formats::quantize_mxfp4(&vals).unwrap();
     let stride = packed.len() / experts;
+    assert!(!stride.is_multiple_of(4), "expert stride {stride} stayed word-aligned");
     let ids: Vec<f32> = (0..packed_n).map(|i| (i % experts) as f32).collect();
     let route_w: Vec<f32> = (0..packed_n).map(|i| 0.1 + (i % 5) as f32 * 0.01).collect();
     let x: Vec<f32> = (0..packed_n * cols)
@@ -1925,6 +1927,53 @@ fn packed_mxfp4_expert_pure_gemm_matches_cpu() {
         yb.as_f32_slice().unwrap()
     };
     assert_vk_matches_cpu(&run(&cpu), &run(&vk));
+    assert!(!vk.mxfp4_grouped_coop_enabled());
+}
+
+#[test]
+fn f32_gemm_cooperative_tiles_match_cpu_when_available() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let rows = 32usize;
+    let cols = 32usize;
+    let n = 16usize;
+    let weights: Vec<f32> = (0..rows * cols)
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.03)
+        .collect();
+    let bytes: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let x: Vec<f32> = (0..n * cols)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.04)
+        .collect();
+    let run = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&bytes).unwrap();
+        let xb = be.alloc_f32(x.len()).unwrap();
+        let yb = be.alloc_f32(n * rows).unwrap();
+        xb.write_f32(&x).unwrap();
+        be.gemm(MatvecKind::F32, wh, xb.as_ref(), yb.as_ref(), n, rows, cols)
+            .unwrap();
+        yb.as_f32_slice().unwrap()
+    };
+    let cpu_y = run(&cpu);
+    let vk_y = run(&vk);
+    let mut max = 0.0f32;
+    for (a, b) in cpu_y.iter().zip(vk_y.iter()) {
+        max = max.max((a - b).abs());
+    }
+    // The cooperative kernel rounds operands to FP16. The fallback stays in F32.
+    let tol = if vk.f32_gemm_coop_enabled() { 2e-2 } else { 1e-4 };
+    assert!(
+        max < tol,
+        "f32 gemm max abs diff {max} coop={}",
+        vk.f32_gemm_coop_enabled()
+    );
+    assert!(cpu_y.iter().any(|v| v.abs() > 1e-4));
+    if vk.f32_gemm_coop_enabled() {
+        eprintln!("f32 GEMM cooperative-matrix tiles ran");
+    } else {
+        eprintln!("f32 GEMM cooperative-matrix tiles were not available on this device");
+    }
 }
 
 #[test]

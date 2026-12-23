@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk::Handle;
@@ -72,8 +72,6 @@ const SHADER_MOE_PREFIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_p
 const SHADER_MOE_COMBINE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_combine.spv"));
 const SHADER_GEMM_MXFP4_G: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped.spv"));
-const SHADER_GEMM_MXFP4_G_PURE: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped_pure.spv"));
 const SHADER_GEMM_Q8_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_grouped.spv"));
 const SHADER_GEMM_F32_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32_grouped.spv"));
 const SHADER_GDP_CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_conv_scan.spv"));
@@ -428,7 +426,6 @@ struct Pipelines {
     moe_prefix: Pipe,
     moe_combine: Pipe,
     gemm_mxfp4_g: Pipe,
-    gemm_mxfp4_g_pure: Pipe,
     gemm_q8_g: Pipe,
     gemm_f32_g: Pipe,
     gemm_bf16_g: Pipe,
@@ -484,9 +481,6 @@ pub struct VulkanBackend {
     gemm_count: Mutex<Option<Box<dyn Buffer>>>,
     moe_counts: Mutex<Option<Box<dyn Buffer>>>,
     moe_offsets: Mutex<Option<Box<dyn Buffer>>>,
-    moe_pack_cookie: Mutex<Option<usize>>,
-    moe_pack_tokens: Mutex<usize>,
-    moe_pack_experts: Mutex<usize>,
     mqa_scores: Mutex<Option<Box<dyn Buffer>>>,
     mqa_indices: Mutex<Option<Box<dyn Buffer>>>,
     topk_taken: Mutex<Option<Box<dyn Buffer>>>,
@@ -521,6 +515,11 @@ impl VulkanBackend {
     /// BF16 GEMM stays on the F32 fallback so the 1e-4 CPU tolerance holds.
     pub fn bf16_gemm_coop_enabled(&self) -> bool {
         false
+    }
+
+    /// True when F32 GEMM dispatches the 16x16x16 cooperative-matrix kernel.
+    pub fn f32_gemm_coop_enabled(&self) -> bool {
+        self.pipelines.gemm_coop
     }
 
     pub fn reset_host_sync_count(&self) {
@@ -778,7 +777,6 @@ impl VulkanBackend {
             moe_prefix: create_pipe(&device, SHADER_MOE_PREFIX, 2, 4)?,
             moe_combine: create_pipe(&device, SHADER_MOE_COMBINE, 4, 12)?,
             gemm_mxfp4_g: create_pipe(&device, SHADER_GEMM_MXFP4_G, 4, 20)?,
-            gemm_mxfp4_g_pure: create_pipe(&device, SHADER_GEMM_MXFP4_G_PURE, 5, 16)?,
             gemm_q8_g: create_pipe(&device, SHADER_GEMM_Q8_G, 4, 20)?,
             gemm_f32_g: create_pipe(&device, SHADER_GEMM_F32_G, 4, 20)?,
             gemm_bf16_g: create_pipe(&device, SHADER_GEMM_BF16_G, 4, 20)?,
@@ -813,10 +811,9 @@ impl VulkanBackend {
                     destroy_pipe(&device, &pipelines.gemm_f32);
                     // BF16 stays on the F32 fallback. The cooperative BF16 kernel
                     // rounds to FP16 and missed the 1e-4 CPU tolerance on RADV.
-                    // Grouped MXFP4 also stays off cooperative matrices: mixed
-                    // expert tiles repeated a full pass per expert and lost to
-                    // the scalar kernel. Packed prefill uses the expert-pure
-                    // scalar kernel instead.
+                    // Grouped MXFP4 stays on the scalar kernel. The mixed-expert
+                    // cooperative tile lost to that kernel, and the expert-pure
+                    // kernel hung the Strix Halo ring on a 512-token prefill.
                     Pipelines {
                         gemm_f32: coop,
                         gemm_bf16: pipelines.gemm_bf16,
@@ -908,9 +905,6 @@ impl VulkanBackend {
             gemm_count: Mutex::new(None),
             moe_counts: Mutex::new(None),
             moe_offsets: Mutex::new(None),
-            moe_pack_cookie: Mutex::new(None),
-            moe_pack_tokens: Mutex::new(0),
-            moe_pack_experts: Mutex::new(0),
             mqa_scores: Mutex::new(None),
             mqa_indices: Mutex::new(None),
             topk_taken: Mutex::new(None),
@@ -967,15 +961,6 @@ impl VulkanBackend {
                 n_f32,
             })
         }
-    }
-
-    fn weight_nbytes(&self, handle: WeightHandle) -> Result<usize> {
-        self.weights
-            .lock()
-            .map_err(|_| HalError::Message("weight mutex poisoned".into()))?
-            .get(&handle.0)
-            .map(|w| w.nbytes)
-            .ok_or_else(|| HalError::Message(format!("unknown weight handle {}", handle.0)))
     }
 
     fn weight_buf(&self, handle: WeightHandle) -> Result<vk::Buffer> {
@@ -1289,7 +1274,6 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.moe_prefix);
             destroy_pipe(&self.device, &self.pipelines.moe_combine);
             destroy_pipe(&self.device, &self.pipelines.gemm_mxfp4_g);
-            destroy_pipe(&self.device, &self.pipelines.gemm_mxfp4_g_pure);
             destroy_pipe(&self.device, &self.pipelines.gemm_q8_g);
             destroy_pipe(&self.device, &self.pipelines.gemm_f32_g);
             destroy_pipe(&self.device, &self.pipelines.gemm_bf16_g);
@@ -1752,6 +1736,12 @@ impl ComputeBackend for VulkanBackend {
             _ => {}
         }
         let wb = self.weight_buf(weights)?;
+        if kind == MatvecKind::Q8_0 && std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            static TRACE_Q8_MATVEC: AtomicBool = AtomicBool::new(false);
+            if !TRACE_Q8_MATVEC.swap(true, Ordering::Relaxed) {
+                eprintln!("redpyre decode q8_matvec_path=one_row");
+            }
+        }
         let mut pc = Vec::new();
         pc.extend_from_slice(&(rows as u32).to_le_bytes());
         pc.extend_from_slice(&(cols as u32).to_le_bytes());
@@ -1760,7 +1750,7 @@ impl ComputeBackend for VulkanBackend {
             pipe,
             &[wb, self.lookup(x)?, self.lookup(y)?],
             &pc,
-            (rows as u32).div_ceil(if kind == MatvecKind::Q8_0 { 4 } else { 1 }),
+            rows as u32,
             1,
             1,
         )
@@ -1851,6 +1841,9 @@ impl ComputeBackend for VulkanBackend {
                 pc.extend_from_slice(&as_u32(byte_offset, "gemm offset")?.to_le_bytes());
                 pc.extend_from_slice(&u32::from(count.is_some()).to_le_bytes());
                 let count_buf = self.gemm_count_buf(count)?;
+                if kind == MatvecKind::Q8_0 && std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+                    eprintln!("redpyre gemm q8_path=two_row");
+                }
                 let tile = if kind == MatvecKind::Q8_0 { 16 } else { 8 };
                 self.dispatch(
                     pipe,
@@ -3056,21 +3049,7 @@ impl ComputeBackend for VulkanBackend {
             n_expert.max(1) as u32,
             1,
             1,
-        )?;
-        *self
-            .moe_pack_cookie
-            .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? = Some(expert.cookie());
-        *self
-            .moe_pack_tokens
-            .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? =
-            n_tokens.saturating_mul(n_used);
-        *self
-            .moe_pack_experts
-            .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? = n_expert;
-        Ok(())
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3102,59 +3081,10 @@ impl ComputeBackend for VulkanBackend {
         } else {
             stride
         };
-        let packed_cookie = *self
-            .moe_pack_cookie
-            .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))?;
-        let packed_tokens = *self
-            .moe_pack_tokens
-            .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))?;
-        let packed_experts = *self
-            .moe_pack_experts
-            .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))?;
-        let weight_bytes = self.weight_nbytes(weights)?;
-        let pure = kind == MatvecKind::Mxfp4
-            && packed_cookie == Some(expert.cookie())
-            && packed_tokens == n_tokens
-            && packed_experts > 0
-            && n_tokens >= 2048
-            && cols > 0
-            && cols <= 4096
-            && cols.is_multiple_of(32)
-            && stride > 0
-            && weight_bytes.is_multiple_of(stride)
-            && weight_bytes / stride == packed_experts
-            && self.max_shared_memory >= 16_416;
         if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
             eprintln!(
-                "redpyre gemm mxfp4_path={} bf16_path=f32 mxfp4_coop_used=0 bf16_coop_used=0",
-                if pure { "expert_pure" } else { "scalar" }
-            );
-        }
-        if pure {
-            let counts = self.moe_counts.lock().unwrap();
-            let offsets = self.moe_offsets.lock().unwrap();
-            let counts = counts.as_ref().unwrap();
-            let offsets = offsets.as_ref().unwrap();
-            let mut pc: Vec<u8> = Vec::new();
-            for v in [rows, cols, stride_units, packed_experts] {
-                pc.extend_from_slice(&as_u32(v, "pure grouped gemm")?.to_le_bytes());
-            }
-            return self.dispatch(
-                &self.pipelines.gemm_mxfp4_g_pure,
-                &[
-                    self.weight_buf(weights)?,
-                    self.lookup(x)?,
-                    self.lookup(y)?,
-                    self.lookup(counts.as_ref())?,
-                    self.lookup(offsets.as_ref())?,
-                ],
-                &pc,
-                as_u32(rows, "pure grouped rows")?,
-                as_u32(packed_experts, "pure grouped experts")?,
-                1,
+                "redpyre gemm mxfp4_path=scalar bf16_path=f32 f32_path={} mxfp4_coop_used=0 bf16_coop_used=0",
+                if self.pipelines.gemm_coop { "coop" } else { "fallback" }
             );
         }
         let chunk = 1024usize;
@@ -3707,6 +3637,12 @@ impl VulkanBackend {
         ] {
             pc.extend_from_slice(&v.to_le_bytes());
         }
+        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            static TRACE_MATVEC_ID: AtomicBool = AtomicBool::new(false);
+            if !TRACE_MATVEC_ID.swap(true, Ordering::Relaxed) {
+                eprintln!("redpyre decode matvec_id_path=one_row");
+            }
+        }
         self.dispatch(
             &self.pipelines.matvec_id,
             &[
@@ -3716,7 +3652,7 @@ impl VulkanBackend {
                 self.lookup(ids)?,
             ],
             &pc,
-            as_u32(rows.div_ceil(4), "matvec_id rows")?,
+            as_u32(rows, "matvec_id rows")?,
             as_u32(n_slots.max(1), "matvec_id slots")?,
             1,
         )

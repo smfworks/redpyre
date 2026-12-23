@@ -19,10 +19,7 @@ layout(push_constant) uniform PC {
     uint y_stride;
 } pc;
 
-const uint ROWS = 4u;
-const uint MAX_COLS = 4096u;
-shared float xrow[MAX_COLS];
-shared float partial[ROWS * 8u];
+shared float partial[32];
 const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
 
 uint load_u8(uint byte_off) {
@@ -128,74 +125,60 @@ uint row_bytes() {
     return (pc.cols / 32u) * 17u;
 }
 
-float x_at(uint x_off, uint c, bool cached) {
-    return cached ? xrow[c] : x[x_off + c];
-}
-
 void main() {
-    uint row0 = gl_WorkGroupID.x * ROWS;
+    uint row = gl_WorkGroupID.x;
     uint slot = pc.n_slots > 1u ? gl_WorkGroupID.y : pc.slot;
-    if (row0 >= pc.rows) return;
+    if (row >= pc.rows) return;
     uint expert = uint(ids[slot]);
+    uint row_off = expert * pc.stride + row * row_bytes();
     uint x_off = slot * pc.x_stride;
     uint tid = gl_LocalInvocationID.x;
-    bool cached = pc.cols <= MAX_COLS;
-    if (cached) {
-        for (uint c = tid; c < pc.cols; c += 32u) xrow[c] = x[x_off + c];
-        barrier();
+    float acc = 0.0;
+    if (pc.kind == 7u) {
+        uint n_blocks = pc.cols / 32u;
+        for (uint b = tid; b < n_blocks; b += 32u) {
+            uint base = row_off + b * 17u;
+            float d = e8m0_half(load_u8(base));
+            uint x0 = x_off + b * 32u;
+            for (uint g = 0u; g < 4u; ++g) {
+                uint packed = load_u32(base + 1u + g * 4u);
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint byte = (packed >> (j * 8u)) & 0xFFu;
+                    uint idx = g * 4u + j;
+                    acc += d * float(kvalues[byte & 15u]) * x[x0 + idx];
+                    acc += d * float(kvalues[byte >> 4u]) * x[x0 + idx + 16u];
+                }
+            }
+        }
+    } else if (pc.kind == 3u) {
+        uint n_blocks = pc.cols / 32u;
+        for (uint b = tid; b < n_blocks; b += 32u) {
+            uint base = row_off + b * 34u;
+            float d = unpackHalf2x16(load_u16(base)).x;
+            uint x0 = x_off + b * 32u;
+            for (uint i = 0u; i < 32u; i += 4u) {
+                uint packed = load_u32(base + 2u + i);
+                acc += d * float(bitfieldExtract(int(packed), 0, 8)) * x[x0 + i];
+                acc += d * float(bitfieldExtract(int(packed), 8, 8)) * x[x0 + i + 1u];
+                acc += d * float(bitfieldExtract(int(packed), 16, 8)) * x[x0 + i + 2u];
+                acc += d * float(bitfieldExtract(int(packed), 24, 8)) * x[x0 + i + 3u];
+            }
+        }
+    } else {
+        for (uint c = tid; c < pc.cols; c += 32u) {
+            acc += weight_at(row_off, c) * x[x_off + c];
+        }
     }
-    for (uint r = 0u; r < ROWS; ++r) {
-        uint row = row0 + r;
-        if (row >= pc.rows) break;
-        uint row_off = expert * pc.stride + row * row_bytes();
-        float acc = 0.0;
-        if (pc.kind == 7u) {
-            uint n_blocks = pc.cols / 32u;
-            for (uint b = tid; b < n_blocks; b += 32u) {
-                uint base = row_off + b * 17u;
-                float d = e8m0_half(load_u8(base));
-                uint x0 = b * 32u;
-                for (uint g = 0u; g < 4u; ++g) {
-                    uint packed = load_u32(base + 1u + g * 4u);
-                    for (uint j = 0u; j < 4u; ++j) {
-                        uint byte = (packed >> (j * 8u)) & 0xFFu;
-                        uint idx = g * 4u + j;
-                        acc += d * float(kvalues[byte & 15u]) * x_at(x_off, x0 + idx, cached);
-                        acc += d * float(kvalues[byte >> 4u]) * x_at(x_off, x0 + idx + 16u, cached);
-                    }
-                }
-            }
-        } else if (pc.kind == 3u) {
-            uint n_blocks = pc.cols / 32u;
-            for (uint b = tid; b < n_blocks; b += 32u) {
-                uint base = row_off + b * 34u;
-                float d = unpackHalf2x16(load_u16(base)).x;
-                uint x0 = b * 32u;
-                for (uint i = 0u; i < 32u; i += 4u) {
-                    uint packed = load_u32(base + 2u + i);
-                    acc += d * float(bitfieldExtract(int(packed), 0, 8)) * x_at(x_off, x0 + i, cached);
-                    acc += d * float(bitfieldExtract(int(packed), 8, 8)) * x_at(x_off, x0 + i + 1u, cached);
-                    acc += d * float(bitfieldExtract(int(packed), 16, 8)) * x_at(x_off, x0 + i + 2u, cached);
-                    acc += d * float(bitfieldExtract(int(packed), 24, 8)) * x_at(x_off, x0 + i + 3u, cached);
-                }
-            }
-        } else {
-            for (uint c = tid; c < pc.cols; c += 32u) {
-                acc += weight_at(row_off, c) * x_at(x_off, c, cached);
-            }
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) {
+        partial[gl_SubgroupID] = acc;
+    }
+    barrier();
+    if (tid == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            sum += partial[s];
         }
-        acc = subgroupAdd(acc);
-        if (gl_NumSubgroups == 1u) {
-            if (tid == 0u) y[slot * pc.y_stride + row] = acc;
-        } else {
-            if (gl_SubgroupInvocationID == 0u) partial[r * 8u + gl_SubgroupID] = acc;
-            barrier();
-            if (tid == 0u) {
-                float sum = 0.0;
-                for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[r * 8u + s];
-                y[slot * pc.y_stride + row] = sum;
-            }
-            barrier();
-        }
+        y[slot * pc.y_stride + row] = sum;
     }
 }
