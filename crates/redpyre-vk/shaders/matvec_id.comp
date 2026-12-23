@@ -3,7 +3,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : require
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
 layout(set = 0, binding = 2) buffer YBuf { float y[]; };
@@ -136,7 +136,7 @@ void main() {
     float acc = 0.0;
     if (pc.kind == 7u) {
         uint n_blocks = pc.cols / 32u;
-        for (uint b = tid; b < n_blocks; b += 64u) {
+        for (uint b = tid; b < n_blocks; b += 32u) {
             uint base = row_off + b * 17u;
             float d = e8m0_half(load_u8(base));
             uint x0 = x_off + b * 32u;
@@ -152,7 +152,7 @@ void main() {
         }
     } else if (pc.kind == 3u) {
         uint n_blocks = pc.cols / 32u;
-        for (uint b = tid; b < n_blocks; b += 64u) {
+        for (uint b = tid; b < n_blocks; b += 32u) {
             uint base = row_off + b * 34u;
             float d = unpackHalf2x16(load_u16(base)).x;
             uint x0 = x_off + b * 32u;
@@ -165,7 +165,7 @@ void main() {
             }
         }
     } else {
-        for (uint c = tid; c < pc.cols; c += 64u) {
+        for (uint c = tid; c < pc.cols; c += 32u) {
             acc += weight_at(row_off, c) * x[x_off + c];
         }
     }

@@ -298,9 +298,16 @@ fn gemm_matches_repeated_matvec() {
     let vk_y = vy.as_f32_slice().unwrap();
     vk.release_weight(vw).unwrap();
     let mut max = 0.0f32;
+    let mut scale = 0.0f32;
     for i in 0..cpu_y.len() {
         max = max.max((cpu_y[i] - vk_y[i]).abs());
+        scale = scale.max(cpu_y[i].abs());
     }
-    assert!(max < 2e-2, "gemm max abs diff {max}");
+    let tol = if vk.f32_gemm_coop_enabled() {
+        (scale * 2e-3).max(1e-4)
+    } else {
+        1e-4
+    };
+    assert!(max < tol, "gemm max abs diff {max} scale {scale}");
     assert!(cpu_y.iter().any(|v| v.abs() > 1e-4));
 }

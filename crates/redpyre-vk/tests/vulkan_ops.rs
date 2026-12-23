@@ -1925,20 +1925,8 @@ fn packed_mxfp4_grouped_gemm_matches_cpu() {
         .unwrap();
         yb.as_f32_slice().unwrap()
     };
-    let cpu_y = run(&cpu);
-    let vk_y = run(&vk);
-    if vk.mxfp4_grouped_coop_enabled() {
-        let mut max = 0.0f32;
-        let mut scale = 0.0f32;
-        for (a, b) in cpu_y.iter().zip(vk_y.iter()) {
-            max = max.max((a - b).abs());
-            scale = scale.max(a.abs());
-        }
-        let tol = (scale * 2e-3).max(1e-4);
-        assert!(max < tol, "pure MXFP4 max abs diff {max} scale {scale}");
-    } else {
-        assert_vk_matches_cpu(&cpu_y, &vk_y);
-    }
+    assert_vk_matches_cpu(&run(&cpu), &run(&vk));
+    assert!(!vk.mxfp4_grouped_coop_enabled());
 }
 
 #[test]

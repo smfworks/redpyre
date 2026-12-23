@@ -15,9 +15,9 @@ layout(push_constant) uniform PC {
     uint tok_base;
 } pc;
 
-const uint TILE = 16u;
-const uint ROWS = 1u;
-shared float partial[16 * 32];
+const uint TILE = 8u;
+const uint ROWS = 2u;
+shared float partial[ROWS * TILE * 32u];
 const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
 
 uint load_u8(uint byte_off) {
@@ -37,6 +37,46 @@ float e8m0_half(uint e) {
     return uintBitsToFloat(bits);
 }
 
+void decode_block(uint base, out float wloc[32]) {
+    float d = e8m0_half(load_u8(base));
+    for (uint g = 0u; g < 4u; ++g) {
+        uint packed = load_u32(base + 1u + g * 4u);
+        for (uint j = 0u; j < 4u; ++j) {
+            uint byte = (packed >> (j * 8u)) & 0xFFu;
+            uint idx = g * 4u + j;
+            wloc[idx] = d * float(kvalues[byte & 15u]);
+            wloc[idx + 16u] = d * float(kvalues[byte >> 4u]);
+        }
+    }
+}
+
+void reduce_store(uint slot, uint row, uint tok0, float acc[8], uint tid) {
+    if (gl_NumSubgroups == 1u) {
+        for (uint t = 0u; t < TILE; ++t) {
+            float sum = subgroupAdd(acc[t]);
+            uint tok = tok0 + t;
+            if (tid == 0u && tok < pc.n_tokens) y[tok * pc.rows + row] = sum;
+        }
+        return;
+    }
+    for (uint t = 0u; t < TILE; ++t) {
+        float sum = subgroupAdd(acc[t]);
+        if (gl_SubgroupInvocationID == 0u) partial[(slot * TILE + t) * 32u + gl_SubgroupID] = sum;
+    }
+    barrier();
+    if (tid == 0u) {
+        for (uint t = 0u; t < TILE; ++t) {
+            uint tok = tok0 + t;
+            if (tok < pc.n_tokens) {
+                float sum = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[(slot * TILE + t) * 32u + s];
+                y[tok * pc.rows + row] = sum;
+            }
+        }
+    }
+    barrier();
+}
+
 void main() {
     uint row0 = gl_WorkGroupID.x * ROWS;
     uint tok0 = pc.tok_base + gl_WorkGroupID.y * TILE;
@@ -49,71 +89,37 @@ void main() {
         uint tok = tok0 + t;
         if (tok < pc.n_tokens && uint(expert[tok]) != expert0) same = false;
     }
-    for (uint r = 0u; r < ROWS; ++r) {
-        uint row = row0 + r;
-        if (row >= pc.rows) break;
-        float acc[16];
-        for (uint t = 0u; t < TILE; ++t) acc[t] = 0.0;
-        uint row_off = expert0 * pc.stride + row * n_blocks * 17u;
-        for (uint b = tid; b < n_blocks; b += 32u) {
-            uint base = row_off + b * 17u;
-            float d = e8m0_half(load_u8(base));
-            float wloc[32];
-            for (uint g = 0u; g < 4u; ++g) {
-                uint packed = load_u32(base + 1u + g * 4u);
-                for (uint j = 0u; j < 4u; ++j) {
-                    uint byte = (packed >> (j * 8u)) & 0xFFu;
-                    uint idx = g * 4u + j;
-                    wloc[idx] = d * float(kvalues[byte & 15u]);
-                    wloc[idx + 16u] = d * float(kvalues[byte >> 4u]);
-                }
+    uint row1 = row0 + 1u;
+    bool have1 = row1 < pc.rows;
+    float acc0[8];
+    float acc1[8];
+    for (uint t = 0u; t < TILE; ++t) {
+        acc0[t] = 0.0;
+        acc1[t] = 0.0;
+    }
+    for (uint b = tid; b < n_blocks; b += 32u) {
+        float w0[32];
+        float w1[32];
+        decode_block(expert0 * pc.stride + row0 * n_blocks * 17u + b * 17u, w0);
+        if (have1) decode_block(expert0 * pc.stride + row1 * n_blocks * 17u + b * 17u, w1);
+        uint loaded = expert0;
+        for (uint t = 0u; t < TILE; ++t) {
+            uint tok = tok0 + t;
+            if (tok >= pc.n_tokens) continue;
+            uint expert_id = uint(expert[tok]);
+            if (!same && expert_id != loaded) {
+                decode_block(expert_id * pc.stride + row0 * n_blocks * 17u + b * 17u, w0);
+                if (have1) decode_block(expert_id * pc.stride + row1 * n_blocks * 17u + b * 17u, w1);
+                loaded = expert_id;
             }
-            uint loaded = expert0;
-            for (uint t = 0u; t < TILE; ++t) {
-                uint tok = tok0 + t;
-                if (tok >= pc.n_tokens) continue;
-                uint expert_id = uint(expert[tok]);
-                if (!same && expert_id != loaded) {
-                    uint other = expert_id * pc.stride + row * n_blocks * 17u + b * 17u;
-                    float od = e8m0_half(load_u8(other));
-                    for (uint g = 0u; g < 4u; ++g) {
-                        uint packed = load_u32(other + 1u + g * 4u);
-                        for (uint j = 0u; j < 4u; ++j) {
-                            uint byte = (packed >> (j * 8u)) & 0xFFu;
-                            uint idx = g * 4u + j;
-                            wloc[idx] = od * float(kvalues[byte & 15u]);
-                            wloc[idx + 16u] = od * float(kvalues[byte >> 4u]);
-                        }
-                    }
-                    loaded = expert_id;
-                }
-                uint x0 = tok * pc.cols + b * 32u;
-                for (uint i = 0u; i < 32u; ++i) acc[t] += wloc[i] * x[x0 + i];
+            uint x0 = tok * pc.cols + b * 32u;
+            for (uint i = 0u; i < 32u; ++i) {
+                float xv = x[x0 + i];
+                acc0[t] += w0[i] * xv;
+                if (have1) acc1[t] += w1[i] * xv;
             }
-        }
-        if (gl_NumSubgroups == 1u) {
-            for (uint t = 0u; t < TILE; ++t) {
-                float sum = subgroupAdd(acc[t]);
-                uint tok = tok0 + t;
-                if (tid == 0u && tok < pc.n_tokens) y[tok * pc.rows + row] = sum;
-            }
-        } else {
-            for (uint t = 0u; t < TILE; ++t) {
-                float sum = subgroupAdd(acc[t]);
-                if (gl_SubgroupInvocationID == 0u) partial[t * 32u + gl_SubgroupID] = sum;
-            }
-            barrier();
-            if (tid == 0u) {
-                for (uint t = 0u; t < TILE; ++t) {
-                    uint tok = tok0 + t;
-                    if (tok < pc.n_tokens) {
-                        float sum = 0.0;
-                        for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[t * 32u + s];
-                        y[tok * pc.rows + row] = sum;
-                    }
-                }
-            }
-            barrier();
         }
     }
+    reduce_store(0u, row0, tok0, acc0, tid);
+    if (have1) reduce_store(1u, row1, tok0, acc1, tid);
 }
