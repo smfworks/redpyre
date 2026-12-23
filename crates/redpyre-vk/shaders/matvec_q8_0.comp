@@ -2,7 +2,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : require
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
@@ -58,7 +58,7 @@ void main() {
     uint row_bytes = n_blocks * 34u;
     uint row_off = pc.w_off + row * row_bytes;
     float acc = 0.0;
-    for (uint b = tid; b < n_blocks; b += 32u) {
+    for (uint b = tid; b < n_blocks; b += 64u) {
         uint base = row_off + b * 34u;
         float d = unpackHalf2x16(load_u16(base)).x;
         uint x0 = b * 32u;

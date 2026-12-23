@@ -2,13 +2,12 @@
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : require
 
-// Grouped MXFP4 expert GEMM on the 16x16x16 FP16 cooperative-matrix shape.
-// Each distinct expert in a 16-token tile gets its own matrix pass. Tokens that
-// belong to another expert contribute zero to that pass, so mixed tiles stay on
-// the matrix units. MXFP4 codebook values times an E8M0 scale are exact in FP16.
-// Activations are rounded to FP16, matching the existing BF16 GEMM path.
+// Expert-pure 16x16 tile. A tile uses FP16 cooperative matrices only when every
+// live token belongs to one expert. A mixed tile stays on scalar math and does
+// not repeat a matrix pass per expert. Each workgroup covers one short tile.
 
 layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
@@ -32,6 +31,14 @@ uint load_u8(uint byte_off) {
     uint word = w[byte_off >> 2u];
     return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
 }
+uint load_u32(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
+}
 float e8m0_half(uint e) {
     uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
     return uintBitsToFloat(bits);
@@ -45,7 +52,7 @@ float mxfp4_at(uint expert, uint row, uint col) {
     return e8m0_half(load_u8(base)) * float(kvalues[nib]);
 }
 
-void matrix_pass(uint tile_row, uint tile_tok, uint expert_id, uint tid) {
+void matrix_tile(uint tile_row, uint tile_tok, uint expert_id, uint tid) {
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     for (uint k0 = 0u; k0 < pc.cols; k0 += 16u) {
@@ -54,8 +61,7 @@ void matrix_pass(uint tile_row, uint tile_tok, uint expert_id, uint tid) {
             uint cc = i % 16u;
             uint tok = tile_tok + rr;
             uint col = k0 + cc;
-            bool live = tok < pc.n_tokens && col < pc.cols && uint(expert[tok]) == expert_id;
-            float xv = live ? x[tok * pc.cols + col] : 0.0;
+            float xv = (tok < pc.n_tokens && col < pc.cols) ? x[tok * pc.cols + col] : 0.0;
             tile_a[i] = float16_t(xv);
             uint row = tile_row + rr;
             float wv = (row < pc.rows && col < pc.cols) ? mxfp4_at(expert_id, row, col) : 0.0;
@@ -74,11 +80,39 @@ void matrix_pass(uint tile_row, uint tile_tok, uint expert_id, uint tid) {
     for (uint i = tid; i < 256u; i += 32u) {
         uint tok = tile_tok + i / 16u;
         uint row = tile_row + i % 16u;
-        if (tok < pc.n_tokens && row < pc.rows && uint(expert[tok]) == expert_id) {
-            y[tok * pc.rows + row] = tile_c[i];
+        if (tok < pc.n_tokens && row < pc.rows) y[tok * pc.rows + row] = tile_c[i];
+    }
+}
+
+void scalar_tile(uint tile_row, uint tile_tok, uint tid) {
+    uint n_blocks = pc.cols / 32u;
+    for (uint r = 0u; r < 16u; ++r) {
+        uint row = tile_row + r;
+        if (row >= pc.rows) break;
+        for (uint t = 0u; t < 16u; ++t) {
+            uint tok = tile_tok + t;
+            if (tok >= pc.n_tokens) continue;
+            uint expert_id = uint(expert[tok]);
+            uint row_off = expert_id * pc.stride + row * n_blocks * 17u;
+            float acc = 0.0;
+            for (uint b = tid; b < n_blocks; b += 32u) {
+                uint base = row_off + b * 17u;
+                float d = e8m0_half(load_u8(base));
+                uint x0 = tok * pc.cols + b * 32u;
+                for (uint g = 0u; g < 4u; ++g) {
+                    uint packed = load_u32(base + 1u + g * 4u);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        uint byte = (packed >> (j * 8u)) & 0xFFu;
+                        uint idx = g * 4u + j;
+                        acc += d * float(kvalues[byte & 15u]) * x[x0 + idx];
+                        acc += d * float(kvalues[byte >> 4u]) * x[x0 + idx + 16u];
+                    }
+                }
+            }
+            acc = subgroupAdd(acc);
+            if (tid == 0u) y[tok * pc.rows + row] = acc;
         }
     }
-    barrier();
 }
 
 void main() {
@@ -87,15 +121,12 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     if (tile_row >= pc.rows || tile_tok >= pc.n_tokens) return;
 
-    for (uint t = 0u; t < 16u; ++t) {
+    uint expert0 = uint(expert[tile_tok]);
+    bool pure = true;
+    for (uint t = 1u; t < 16u; ++t) {
         uint tok = tile_tok + t;
-        if (tok >= pc.n_tokens) continue;
-        uint expert_id = uint(expert[tok]);
-        bool seen = false;
-        for (uint p = 0u; p < t; ++p) {
-            uint prev = tile_tok + p;
-            if (prev < pc.n_tokens && uint(expert[prev]) == expert_id) seen = true;
-        }
-        if (!seen) matrix_pass(tile_row, tile_tok, expert_id, tid);
+        if (tok < pc.n_tokens && uint(expert[tok]) != expert0) pure = false;
     }
+    if (pure) matrix_tile(tile_row, tile_tok, expert0, tid);
+    else scalar_tile(tile_row, tile_tok, tid);
 }

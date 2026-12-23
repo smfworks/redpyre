@@ -1813,7 +1813,6 @@ fn grouped_mxfp4_chunk_and_expert_limits_match_cpu() {
     let cpu_y = run(&cpu);
     let vk_y = run(&vk);
     assert_vk_matches_cpu(&cpu_y, &vk_y);
-    assert!(!vk.mxfp4_grouped_coop_enabled());
     assert!(!vk.bf16_gemm_coop_enabled());
 }
 
@@ -1926,8 +1925,20 @@ fn packed_mxfp4_grouped_gemm_matches_cpu() {
         .unwrap();
         yb.as_f32_slice().unwrap()
     };
-    assert_vk_matches_cpu(&run(&cpu), &run(&vk));
-    assert!(!vk.mxfp4_grouped_coop_enabled());
+    let cpu_y = run(&cpu);
+    let vk_y = run(&vk);
+    if vk.mxfp4_grouped_coop_enabled() {
+        let mut max = 0.0f32;
+        let mut scale = 0.0f32;
+        for (a, b) in cpu_y.iter().zip(vk_y.iter()) {
+            max = max.max((a - b).abs());
+            scale = scale.max(a.abs());
+        }
+        let tol = (scale * 2e-3).max(1e-4);
+        assert!(max < tol, "pure MXFP4 max abs diff {max} scale {scale}");
+    } else {
+        assert_vk_matches_cpu(&cpu_y, &vk_y);
+    }
 }
 
 #[test]
@@ -1958,14 +1969,21 @@ fn f32_gemm_cooperative_tiles_match_cpu_when_available() {
     let cpu_y = run(&cpu);
     let vk_y = run(&vk);
     let mut max = 0.0f32;
+    let mut scale = 0.0f32;
     for (a, b) in cpu_y.iter().zip(vk_y.iter()) {
         max = max.max((a - b).abs());
+        scale = scale.max(a.abs());
     }
-    // The cooperative kernel rounds operands to FP16. The fallback stays in F32.
-    let tol = if vk.f32_gemm_coop_enabled() { 2e-2 } else { 1e-4 };
+    // The cooperative kernel rounds operands to FP16. Scale the bound to the
+    // output magnitude. The fallback stays in F32 and keeps the 1e-4 bound.
+    let tol = if vk.f32_gemm_coop_enabled() {
+        (scale * 2e-3).max(1e-4)
+    } else {
+        1e-4
+    };
     assert!(
         max < tol,
-        "f32 gemm max abs diff {max} coop={}",
+        "f32 gemm max abs diff {max} scale {scale} coop={}",
         vk.f32_gemm_coop_enabled()
     );
     assert!(cpu_y.iter().any(|v| v.abs() > 1e-4));

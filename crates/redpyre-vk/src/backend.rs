@@ -72,6 +72,8 @@ const SHADER_MOE_PREFIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_p
 const SHADER_MOE_COMBINE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moe_combine.spv"));
 const SHADER_GEMM_MXFP4_G: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped.spv"));
+const SHADER_GEMM_MXFP4_G_PURE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped_pure.spv"));
 const SHADER_GEMM_Q8_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_grouped.spv"));
 const SHADER_GEMM_F32_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32_grouped.spv"));
 const SHADER_GDP_CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_conv_scan.spv"));
@@ -426,6 +428,7 @@ struct Pipelines {
     moe_prefix: Pipe,
     moe_combine: Pipe,
     gemm_mxfp4_g: Pipe,
+    gemm_mxfp4_g_pure: Option<Pipe>,
     gemm_q8_g: Pipe,
     gemm_f32_g: Pipe,
     gemm_bf16_g: Pipe,
@@ -506,10 +509,11 @@ impl VulkanBackend {
         self.pipelines.topk_sort.is_some()
     }
 
-    /// Cooperative-matrix grouped MXFP4 is not dispatched. The earlier mixed-expert
-    /// kernel was slower than the scalar kernel, and this build does not create it.
+    /// True when grouped MXFP4 can dispatch the expert-pure cooperative kernel.
+    /// `REDPYRE_MXFP4_PURE=0` keeps dispatch on the scalar kernel.
     pub fn mxfp4_grouped_coop_enabled(&self) -> bool {
-        false
+        self.pipelines.gemm_mxfp4_g_pure.is_some()
+            && std::env::var("REDPYRE_MXFP4_PURE").ok().as_deref() != Some("0")
     }
 
     /// BF16 GEMM stays on the F32 fallback so the 1e-4 CPU tolerance holds.
@@ -777,6 +781,7 @@ impl VulkanBackend {
             moe_prefix: create_pipe(&device, SHADER_MOE_PREFIX, 2, 4)?,
             moe_combine: create_pipe(&device, SHADER_MOE_COMBINE, 4, 12)?,
             gemm_mxfp4_g: create_pipe(&device, SHADER_GEMM_MXFP4_G, 4, 20)?,
+            gemm_mxfp4_g_pure: None,
             gemm_q8_g: create_pipe(&device, SHADER_GEMM_Q8_G, 4, 20)?,
             gemm_f32_g: create_pipe(&device, SHADER_GEMM_F32_G, 4, 20)?,
             gemm_bf16_g: create_pipe(&device, SHADER_GEMM_BF16_G, 4, 20)?,
@@ -811,14 +816,22 @@ impl VulkanBackend {
                     destroy_pipe(&device, &pipelines.gemm_f32);
                     // BF16 stays on the F32 fallback. The cooperative BF16 kernel
                     // rounds to FP16 and missed the 1e-4 CPU tolerance on RADV.
-                    // Grouped MXFP4 stays on the scalar kernel. The mixed-expert
-                    // cooperative tile lost to that kernel, and the expert-pure
-                    // kernel hung the Strix Halo ring on a 512-token prefill.
+                    // Expert-pure tiles may use cooperative matrices. Mixed tiles
+                    // stay scalar inside that kernel. REDPYRE_MXFP4_PURE=0 selects
+                    // the scalar grouped kernel for the whole dispatch.
                     Pipelines {
                         gemm_f32: coop,
                         gemm_bf16: pipelines.gemm_bf16,
                         gemm_coop: true,
                         gemm_bf16_coop: false,
+                        gemm_mxfp4_g_pure: create_pipe_subgroup(
+                            &device,
+                            SHADER_GEMM_MXFP4_G_PURE,
+                            4,
+                            20,
+                            require_wave32,
+                        )
+                        .ok(),
                         ..pipelines
                     }
                 }
@@ -1274,6 +1287,9 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.moe_prefix);
             destroy_pipe(&self.device, &self.pipelines.moe_combine);
             destroy_pipe(&self.device, &self.pipelines.gemm_mxfp4_g);
+            if let Some(pipe) = &self.pipelines.gemm_mxfp4_g_pure {
+                destroy_pipe(&self.device, pipe);
+            }
             destroy_pipe(&self.device, &self.pipelines.gemm_q8_g);
             destroy_pipe(&self.device, &self.pipelines.gemm_f32_g);
             destroy_pipe(&self.device, &self.pipelines.gemm_bf16_g);
@@ -1739,7 +1755,7 @@ impl ComputeBackend for VulkanBackend {
         if kind == MatvecKind::Q8_0 && std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
             static TRACE_Q8_MATVEC: AtomicBool = AtomicBool::new(false);
             if !TRACE_Q8_MATVEC.swap(true, Ordering::Relaxed) {
-                eprintln!("redpyre decode q8_matvec_path=one_row");
+                eprintln!("redpyre decode q8_matvec_path=one_row_64");
             }
         }
         let mut pc = Vec::new();
@@ -3081,13 +3097,16 @@ impl ComputeBackend for VulkanBackend {
         } else {
             stride
         };
+        let pure = kind == MatvecKind::Mxfp4 && self.mxfp4_grouped_coop_enabled();
         if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
             eprintln!(
-                "redpyre gemm mxfp4_path=scalar bf16_path=f32 f32_path={} mxfp4_coop_used=0 bf16_coop_used=0",
-                if self.pipelines.gemm_coop { "coop" } else { "fallback" }
+                "redpyre gemm mxfp4_path={} bf16_path=f32 f32_path={} mxfp4_coop_used={} bf16_coop_used=0",
+                if pure { "pure_coop" } else { "scalar" },
+                if self.pipelines.gemm_coop { "coop" } else { "fallback" },
+                u8::from(pure)
             );
         }
-        let chunk = 1024usize;
+        let chunk = if pure { 256usize } else { 1024usize };
         let mut tok_base = 0usize;
         while tok_base < n_tokens {
             let n = (n_tokens - tok_base).min(chunk);
@@ -3095,15 +3114,25 @@ impl ComputeBackend for VulkanBackend {
             for v in [n_tokens, rows, cols, stride_units, tok_base] {
                 pc.extend_from_slice(&as_u32(v, "grouped gemm")?.to_le_bytes());
             }
-            let gy = if kind == MatvecKind::F32 || kind == MatvecKind::Bf16 {
+            let gy = if pure {
+                n.div_ceil(16) as u32
+            } else if kind == MatvecKind::F32 || kind == MatvecKind::Bf16 {
                 n as u32
+            } else if kind == MatvecKind::Mxfp4 {
+                n.div_ceil(16) as u32
             } else {
                 n.div_ceil(8) as u32
             };
-            // The cooperative MXFP4 kernel was slower than the scalar kernel on
-            // Nano prefill, including 512- and 2048-token prompts. Keep the
-            // scalar kernel for dispatch.
-            let gx = rows as u32;
+            let gx = if pure {
+                rows.div_ceil(16) as u32
+            } else {
+                rows as u32
+            };
+            let pipe = if pure {
+                self.pipelines.gemm_mxfp4_g_pure.as_ref().unwrap()
+            } else {
+                pipe
+            };
             self.dispatch(
                 pipe,
                 &[
@@ -3640,7 +3669,7 @@ impl VulkanBackend {
         if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
             static TRACE_MATVEC_ID: AtomicBool = AtomicBool::new(false);
             if !TRACE_MATVEC_ID.swap(true, Ordering::Relaxed) {
-                eprintln!("redpyre decode matvec_id_path=one_row");
+                eprintln!("redpyre decode matvec_id_path=one_row_64");
             }
         }
         self.dispatch(

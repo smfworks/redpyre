@@ -15,9 +15,9 @@ layout(push_constant) uniform PC {
     uint tok_base;
 } pc;
 
-const uint TILE = 8u;
+const uint TILE = 16u;
 const uint ROWS = 1u;
-shared float partial[8 * 32];
+shared float partial[16 * 32];
 const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
 
 uint load_u8(uint byte_off) {
@@ -52,7 +52,7 @@ void main() {
     for (uint r = 0u; r < ROWS; ++r) {
         uint row = row0 + r;
         if (row >= pc.rows) break;
-        float acc[8];
+        float acc[16];
         for (uint t = 0u; t < TILE; ++t) acc[t] = 0.0;
         uint row_off = expert0 * pc.stride + row * n_blocks * 17u;
         for (uint b = tid; b < n_blocks; b += 32u) {
