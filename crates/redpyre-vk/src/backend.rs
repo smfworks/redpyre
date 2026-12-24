@@ -519,11 +519,13 @@ impl VulkanBackend {
     /// True when packed grouped MXFP4 can dispatch the single-expert cooperative kernel.
     pub fn mxfp4_grouped_coop_enabled(&self) -> bool {
         self.pipelines.gemm_mxfp4_g_coop.is_some()
+            && std::env::var("REDPYRE_MXFP4_COOP").ok().as_deref() != Some("0")
     }
 
     /// True when dense Q8_0 GEMM can dispatch the cooperative-matrix kernel.
     pub fn q8_gemm_coop_enabled(&self) -> bool {
         self.pipelines.gemm_q8_coop.is_some()
+            && std::env::var("REDPYRE_Q8_COOP").ok().as_deref() != Some("0")
     }
 
     /// True when decode Q8 and MXFP4 matvecs require subgroup size 32.
@@ -833,7 +835,9 @@ impl VulkanBackend {
                     destroy_pipe(&device, &pipelines.gemm_f32);
                     // BF16 stays on the F32 fallback. The cooperative BF16 kernel
                     // rounds to FP16 and missed the 1e-4 CPU tolerance on RADV.
-                    let coop_shared = max_shared_memory >= 4096;
+                    let coop_shared = max_shared_memory >= 15360
+                        && max_workgroup_invocations >= 128
+                        && max_workgroup_x >= 128;
                     Pipelines {
                         gemm_f32: coop,
                         gemm_bf16: pipelines.gemm_bf16,
@@ -1928,8 +1932,8 @@ impl ComputeBackend for VulkanBackend {
                 pc.extend_from_slice(&u32::from(count.is_some()).to_le_bytes());
                 let count_buf = self.gemm_count_buf(count)?;
                 let q8_coop = kind == MatvecKind::Q8_0
-                    && n_tokens >= 16
-                    && self.pipelines.gemm_q8_coop.is_some()
+                    && n_tokens >= 64
+                    && self.q8_gemm_coop_enabled()
                     && count.is_none();
                 if kind == MatvecKind::Q8_0 && std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
                     eprintln!(
@@ -1948,8 +1952,8 @@ impl ComputeBackend for VulkanBackend {
                             count_buf,
                         ],
                         &pc,
-                        as_u32(rows.div_ceil(16), "q8 coop rows")?,
-                        as_u32(n_tokens.div_ceil(16), "q8 coop tokens")?,
+                        as_u32(rows.div_ceil(64), "q8 coop rows")?,
+                        as_u32(n_tokens.div_ceil(64), "q8 coop tokens")?,
                         1,
                     );
                 }
@@ -3222,7 +3226,7 @@ impl ComputeBackend for VulkanBackend {
             0
         };
         let expert_coop = kind == MatvecKind::Mxfp4
-            && self.pipelines.gemm_mxfp4_g_coop.is_some()
+            && self.mxfp4_grouped_coop_enabled()
             && packed_cookie == Some(expert.cookie())
             && packed_tokens == n_tokens
             && packed_experts > 0
@@ -3259,9 +3263,9 @@ impl ComputeBackend for VulkanBackend {
                     self.lookup(offsets.as_ref())?,
                 ],
                 &pc,
-                as_u32(rows.div_ceil(16), "expert coop rows")?,
+                as_u32(rows.div_ceil(64), "expert coop rows")?,
                 as_u32(packed_experts, "expert coop experts")?,
-                1,
+                as_u32(n_tokens.div_ceil(64), "expert coop tokens")?,
             );
         }
         let chunk = 1024usize;

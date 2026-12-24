@@ -1868,10 +1868,10 @@ fn packed_mxfp4_grouped_gemm_matches_cpu() {
     let cpu = CpuBackend::new();
     // Five rows and two MXFP4 blocks make the expert stride 170 bytes, so expert
     // 1 starts mid-word and the scalar kernel has to load an unaligned block.
-    let rows = 5usize;
+    let rows = 19usize;
     let cols = 64usize;
     let experts = 4usize;
-    let n = 256usize;
+    let n = 67usize;
     let used = 8usize;
     let packed_n = n * used;
     let mut vals = vec![0.0f32; experts * rows * cols];
@@ -1942,14 +1942,41 @@ fn packed_mxfp4_grouped_gemm_matches_cpu() {
 }
 
 #[test]
+fn q8_gemm_tail_tokens_match_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let rows = 19usize;
+    let cols = 32usize;
+    let n = 23usize;
+    let mut vals = vec![0.0f32; rows * cols];
+    for (i, v) in vals.iter_mut().enumerate() {
+        *v = ((i % 11) as f32 - 5.0) * 0.04;
+    }
+    let packed = redpyre_formats::quant::quantize_q8_0(&vals).unwrap();
+    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.03).collect();
+    let run = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&packed).unwrap();
+        let xb = be.alloc_f32(x.len()).unwrap();
+        let yb = be.alloc_f32(n * rows).unwrap();
+        xb.write_f32(&x).unwrap();
+        be.gemm(MatvecKind::Q8_0, wh, xb.as_ref(), yb.as_ref(), n, rows, cols)
+            .unwrap();
+        yb.as_f32_slice().unwrap()
+    };
+    assert_vk_matches_cpu(&run(&cpu), &run(&vk));
+}
+
+#[test]
 fn q8_gemm_sixteen_tokens_match_cpu() {
     let Some(vk) = vk() else {
         return;
     };
     let cpu = CpuBackend::new();
-    let rows = 16usize;
-    let cols = 32usize;
-    let n = 16usize;
+    let rows = 19usize;
+    let cols = 64usize;
+    let n = 67usize;
     let mut vals = vec![0.0f32; rows * cols];
     for (i, v) in vals.iter_mut().enumerate() {
         *v = ((i % 11) as f32 - 5.0) * 0.04;
@@ -1987,8 +2014,10 @@ fn decode_wave32_flag_matches_device() {
         return;
     };
     let wave = vk.info().wave_size;
-    if vk.decode_wave32_enabled() {
-        assert_ne!(wave, 0);
+    if wave == 32 {
+        assert!(!vk.decode_wave32_enabled());
+    } else if vk.decode_wave32_enabled() {
+        assert_ne!(wave, 32);
     }
 }
 

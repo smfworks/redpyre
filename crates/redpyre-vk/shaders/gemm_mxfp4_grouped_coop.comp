@@ -4,12 +4,11 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_KHR_shader_subgroup_basic : require
 
-// One workgroup owns 16 rows of one expert. Tokens for that expert are a
-// contiguous packed run, so every 16-token tile is single-expert. MXFP4 blocks
-// are decoded once per K step into shared memory and reused across the tile.
-// Accumulation is FP32.
+// One expert, 64 rows, and one 64-token chunk of that expert's packed run.
+// Four wave32 subgroups share the decoded MXFP4 panel. K advances by one
+// 32-value block. Shared rows are padded to 40 halves. Accumulation is FP32.
 
-layout(local_size_x = 32) in;
+layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
 layout(set = 0, binding = 2) buffer YBuf { float y[]; };
@@ -22,9 +21,11 @@ layout(push_constant) uniform PC {
     uint n_expert;
 } pc;
 
-shared float16_t tile_a[16 * 32];
-shared float16_t tile_b[16 * 32];
-shared float tile_c[16 * 16];
+const uint TILE = 64u;
+const uint KPAD = 40u;
+shared float16_t tile_a[TILE * KPAD];
+shared float16_t tile_b[TILE * KPAD];
+shared float tile_c[4 * 256];
 const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
 
 uint load_u8(uint byte_off) {
@@ -44,64 +45,85 @@ float e8m0_half(uint e) {
     return uintBitsToFloat(bits);
 }
 
+void mma_tile(uint a_row, uint b_row, uint k0,
+              inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc) {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopMatLoad(a, tile_a, a_row * KPAD + k0, KPAD, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, tile_b, b_row * KPAD + k0, KPAD, gl_CooperativeMatrixLayoutColumnMajor);
+    acc = coopMatMulAdd(a, b, acc);
+}
+
 void main() {
-    uint tile_row = gl_WorkGroupID.x * 16u;
+    uint tile_row = gl_WorkGroupID.x * TILE;
     uint expert = gl_WorkGroupID.y;
+    uint tok0 = gl_WorkGroupID.z * TILE;
     if (tile_row >= pc.rows || expert >= pc.n_expert) return;
     uint count = uint(counts[expert]);
-    if (count == 0u) return;
+    if (tok0 >= count) return;
     uint start = uint(offsets[expert]);
     uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
     uint n_blocks = pc.cols / 32u;
+    uint row_base = sg * 16u;
 
-    for (uint tok0 = 0u; tok0 < count; tok0 += 16u) {
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
-            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
-            coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
-        for (uint b = 0u; b < n_blocks; ++b) {
-            for (uint i = tid; i < 16u * 32u; i += 32u) {
-                uint tok = start + tok0 + i / 32u;
-                uint k = i % 32u;
-                float xv = 0.0;
-                if (tok0 + i / 32u < count) xv = x[tok * pc.cols + b * 32u + k];
-                tile_a[i] = float16_t(xv);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc2 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc3 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint b = 0u; b < n_blocks; ++b) {
+        for (uint i = tid; i < TILE * 32u; i += 128u) {
+            uint local = i / 32u;
+            uint k = i % 32u;
+            float xv = 0.0;
+            if (tok0 + local < count) {
+                xv = x[(start + tok0 + local) * pc.cols + b * 32u + k];
             }
-            for (uint r = 0u; r < 16u; ++r) {
-                uint row = tile_row + r;
-                uint base = expert * pc.stride + row * n_blocks * 17u + b * 17u;
-                float d = row < pc.rows ? e8m0_half(load_u8(base)) : 0.0;
-                for (uint g = tid; g < 4u; g += 32u) {
-                    uint packed = row < pc.rows ? load_u32(base + 1u + g * 4u) : 0u;
-                    for (uint j = 0u; j < 4u; ++j) {
-                        uint byte = (packed >> (j * 8u)) & 0xFFu;
-                        uint idx = g * 4u + j;
-                        tile_b[r * 32u + idx] = float16_t(d * float(kvalues[byte & 15u]));
-                        tile_b[r * 32u + idx + 16u] = float16_t(d * float(kvalues[byte >> 4u]));
-                    }
-                }
-            }
-            barrier();
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0;
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a1;
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0;
-            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b1;
-            coopMatLoad(a0, tile_a, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(a1, tile_a, 16, 32, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(b0, tile_b, 0, 32, gl_CooperativeMatrixLayoutColumnMajor);
-            coopMatLoad(b1, tile_b, 16, 32, gl_CooperativeMatrixLayoutColumnMajor);
-            acc0 = coopMatMulAdd(a0, b0, acc0);
-            acc1 = coopMatMulAdd(a1, b1, acc1);
-            barrier();
+            tile_a[local * KPAD + k] = float16_t(xv);
         }
-        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc = acc0 + acc1;
-        coopMatStore(acc, tile_c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint i = tid; i < TILE * 32u; i += 128u) {
+            uint row = tile_row + i / 32u;
+            uint k = i % 32u;
+            float wv = 0.0;
+            if (row < pc.rows) {
+                uint base = expert * pc.stride + row * n_blocks * 17u + b * 17u;
+                float d = e8m0_half(load_u8(base));
+                uint byte = load_u8(base + 1u + (k % 16u));
+                uint nib = k < 16u ? (byte & 15u) : (byte >> 4u);
+                wv = d * float(kvalues[nib]);
+            }
+            tile_b[(i / 32u) * KPAD + k] = float16_t(wv);
+        }
         barrier();
-        for (uint i = tid; i < 256u; i += 32u) {
-            uint local_tok = i / 16u;
-            uint row = tile_row + i % 16u;
-            if (tok0 + local_tok < count && row < pc.rows) {
-                y[(start + tok0 + local_tok) * pc.rows + row] = tile_c[i];
+        mma_tile(0u, row_base, 0u, acc0);
+        mma_tile(0u, row_base, 16u, acc0);
+        mma_tile(16u, row_base, 0u, acc1);
+        mma_tile(16u, row_base, 16u, acc1);
+        mma_tile(32u, row_base, 0u, acc2);
+        mma_tile(32u, row_base, 16u, acc2);
+        mma_tile(48u, row_base, 0u, acc3);
+        mma_tile(48u, row_base, 16u, acc3);
+        barrier();
+    }
+
+    for (uint t = 0u; t < 4u; ++t) {
+        if (t == 0u) coopMatStore(acc0, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        else if (t == 1u) coopMatStore(acc1, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        else if (t == 2u) coopMatStore(acc2, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        else coopMatStore(acc3, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        for (uint i = tid; i < 4u * 256u; i += 128u) {
+            uint s = i / 256u;
+            uint local = i % 256u;
+            uint tok = tok0 + t * 16u + local / 16u;
+            uint row = tile_row + s * 16u + local % 16u;
+            if (tok < count && row < pc.rows) {
+                y[(start + tok) * pc.rows + row] = tile_c[i];
             }
         }
         barrier();
