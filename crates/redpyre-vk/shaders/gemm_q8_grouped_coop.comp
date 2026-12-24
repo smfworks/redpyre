@@ -1,0 +1,146 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+// One expert, 64 rows, and one 64-token chunk of that expert's packed run.
+// Four wave32 subgroups share the decoded Q8_0 panel. K advances by one
+// 32-value block. Shared rows are padded to 40 halves. Accumulation is FP32.
+// Shared memory: tile_a 5120 B + tile_b 5120 B + tile_c 4096 B = 14336 B.
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Cb { float counts[]; };
+layout(set = 0, binding = 4) readonly buffer Ob { float offsets[]; };
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint stride;
+    uint n_expert;
+} pc;
+
+const uint TILE_ROW = 64u;
+const uint TILE_TOK = 64u;
+const uint KPAD = 40u;
+shared float16_t tile_a[TILE_TOK * KPAD];
+shared float16_t tile_b[TILE_ROW * KPAD];
+shared float tile_c[4 * 256];
+
+uint load_u16(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo & 0xFFFFu;
+    if (shift == 16u) return lo >> 16u;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return ((lo >> shift) | (hi << (32u - shift))) & 0xFFFFu;
+}
+uint load_u32(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+
+void mma_tile(uint a_row, uint b_row, uint k0,
+              inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc) {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopMatLoad(a, tile_a, a_row * KPAD + k0, KPAD, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, tile_b, b_row * KPAD + k0, KPAD, gl_CooperativeMatrixLayoutColumnMajor);
+    acc = coopMatMulAdd(a, b, acc);
+}
+
+void main() {
+    uint tile_row = gl_WorkGroupID.x * TILE_ROW;
+    uint expert = gl_WorkGroupID.y;
+    uint tok0 = gl_WorkGroupID.z * TILE_TOK;
+    if (tile_row >= pc.rows || expert >= pc.n_expert) return;
+    uint count = uint(counts[expert]);
+    if (tok0 >= count) return;
+    uint start = uint(offsets[expert]);
+    uint chunk_tokens = min(TILE_TOK, count - tok0);
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint n_blocks = pc.cols / 32u;
+    uint row_base = sg * 16u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc2 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc3 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint b = 0u; b < n_blocks; ++b) {
+        for (uint i = tid; i < TILE_TOK * 32u; i += 128u) {
+            uint local = i / 32u;
+            uint k = i % 32u;
+            float xv = 0.0;
+            if (tok0 + local < count) {
+                xv = x[(start + tok0 + local) * pc.cols + b * 32u + k];
+            }
+            tile_a[local * KPAD + k] = float16_t(xv);
+        }
+        // One thread owns one output row and dequantizes a whole Q8_0 block.
+        if (tid < TILE_ROW) {
+            uint row = tile_row + tid;
+            uint dst = tid * KPAD;
+            if (row < pc.rows) {
+                uint base = expert * pc.stride + row * n_blocks * 34u + b * 34u;
+                float d = unpackHalf2x16(load_u16(base)).x;
+                for (uint k = 0u; k < 32u; k += 4u) {
+                    uint packed = load_u32(base + 2u + k);
+                    tile_b[dst + k] = float16_t(d * float(bitfieldExtract(int(packed), 0, 8)));
+                    tile_b[dst + k + 1u] = float16_t(d * float(bitfieldExtract(int(packed), 8, 8)));
+                    tile_b[dst + k + 2u] = float16_t(d * float(bitfieldExtract(int(packed), 16, 8)));
+                    tile_b[dst + k + 3u] = float16_t(d * float(bitfieldExtract(int(packed), 24, 8)));
+                }
+            } else {
+                for (uint k = 0u; k < 32u; ++k) tile_b[dst + k] = float16_t(0.0);
+            }
+        }
+        barrier();
+        mma_tile(0u, row_base, 0u, acc0);
+        mma_tile(0u, row_base, 16u, acc0);
+        if (chunk_tokens > 16u) {
+            mma_tile(16u, row_base, 0u, acc1);
+            mma_tile(16u, row_base, 16u, acc1);
+        }
+        if (chunk_tokens > 32u) {
+            mma_tile(32u, row_base, 0u, acc2);
+            mma_tile(32u, row_base, 16u, acc2);
+        }
+        if (chunk_tokens > 48u) {
+            mma_tile(48u, row_base, 0u, acc3);
+            mma_tile(48u, row_base, 16u, acc3);
+        }
+        barrier();
+    }
+
+    uint n_tiles = (chunk_tokens + 15u) / 16u;
+    for (uint t = 0u; t < n_tiles; ++t) {
+        if (t == 0u) coopMatStore(acc0, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        else if (t == 1u) coopMatStore(acc1, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        else if (t == 2u) coopMatStore(acc2, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        else coopMatStore(acc3, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        for (uint i = tid; i < 4u * 256u; i += 128u) {
+            uint s = i / 256u;
+            uint local = i % 256u;
+            uint tok = tok0 + t * 16u + local / 16u;
+            uint row = tile_row + s * 16u + local % 16u;
+            if (tok < count && row < pc.rows) {
+                y[(start + tok) * pc.rows + row] = tile_c[i];
+            }
+        }
+        barrier();
+    }
+}

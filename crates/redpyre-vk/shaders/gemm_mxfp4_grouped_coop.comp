@@ -7,6 +7,7 @@
 // One expert, 64 rows, and one 64-token chunk of that expert's packed run.
 // Four wave32 subgroups share the decoded MXFP4 panel. K advances by one
 // 32-value block. Shared rows are padded to 40 halves. Accumulation is FP32.
+// Shared memory: tile_a 5120 B + tile_b 5120 B + tile_c 4096 B = 14336 B.
 
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
@@ -21,24 +22,17 @@ layout(push_constant) uniform PC {
     uint n_expert;
 } pc;
 
-const uint TILE = 64u;
+const uint TILE_ROW = 64u;
+const uint TILE_TOK = 64u;
 const uint KPAD = 40u;
-shared float16_t tile_a[TILE * KPAD];
-shared float16_t tile_b[TILE * KPAD];
+shared float16_t tile_a[TILE_TOK * KPAD];
+shared float16_t tile_b[TILE_ROW * KPAD];
 shared float tile_c[4 * 256];
 const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
 
 uint load_u8(uint byte_off) {
     uint word = w[byte_off >> 2u];
     return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
-}
-uint load_u32(uint byte_off) {
-    uint aligned = byte_off & ~3u;
-    uint shift = (byte_off & 3u) * 8u;
-    uint lo = w[aligned >> 2u];
-    if (shift == 0u) return lo;
-    uint hi = w[(aligned >> 2u) + 1u];
-    return (lo >> shift) | (hi << (32u - shift));
 }
 float e8m0_half(uint e) {
     uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
@@ -55,14 +49,14 @@ void mma_tile(uint a_row, uint b_row, uint k0,
 }
 
 void main() {
-    uint tile_row = gl_WorkGroupID.x * TILE;
+    uint tile_row = gl_WorkGroupID.x * TILE_ROW;
     uint expert = gl_WorkGroupID.y;
-    uint tok0 = gl_WorkGroupID.z * TILE;
+    uint tok0 = gl_WorkGroupID.z * TILE_TOK;
     if (tile_row >= pc.rows || expert >= pc.n_expert) return;
     uint count = uint(counts[expert]);
     if (tok0 >= count) return;
     uint start = uint(offsets[expert]);
-    uint chunk_tokens = min(TILE, count - tok0);
+    uint chunk_tokens = min(TILE_TOK, count - tok0);
     uint tid = gl_LocalInvocationID.x;
     uint sg = gl_SubgroupID;
     uint n_blocks = pc.cols / 32u;
@@ -78,7 +72,7 @@ void main() {
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
     for (uint b = 0u; b < n_blocks; ++b) {
-        for (uint i = tid; i < TILE * 32u; i += 128u) {
+        for (uint i = tid; i < TILE_TOK * 32u; i += 128u) {
             uint local = i / 32u;
             uint k = i % 32u;
             float xv = 0.0;
@@ -87,18 +81,21 @@ void main() {
             }
             tile_a[local * KPAD + k] = float16_t(xv);
         }
-        for (uint i = tid; i < TILE * 32u; i += 128u) {
-            uint row = tile_row + i / 32u;
-            uint k = i % 32u;
-            float wv = 0.0;
+        // One thread owns one output row and dequantizes a whole MXFP4 block.
+        if (tid < TILE_ROW) {
+            uint row = tile_row + tid;
+            uint dst = tid * KPAD;
             if (row < pc.rows) {
                 uint base = expert * pc.stride + row * n_blocks * 17u + b * 17u;
                 float d = e8m0_half(load_u8(base));
-                uint byte = load_u8(base + 1u + (k % 16u));
-                uint nib = k < 16u ? (byte & 15u) : (byte >> 4u);
-                wv = d * float(kvalues[nib]);
+                for (uint k = 0u; k < 32u; ++k) {
+                    uint byte = load_u8(base + 1u + (k % 16u));
+                    uint nib = k < 16u ? (byte & 15u) : (byte >> 4u);
+                    tile_b[dst + k] = float16_t(d * float(kvalues[nib]));
+                }
+            } else {
+                for (uint k = 0u; k < 32u; ++k) tile_b[dst + k] = float16_t(0.0);
             }
-            tile_b[(i / 32u) * KPAD + k] = float16_t(wv);
         }
         barrier();
         mma_tile(0u, row_base, 0u, acc0);

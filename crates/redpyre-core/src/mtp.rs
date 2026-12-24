@@ -62,6 +62,44 @@ pub struct MtpRuntime {
     last_hidden: Vec<f32>,
     shared_embed: bool,
     shared_head: bool,
+    batch: Option<MtpBatch>,
+}
+
+struct MtpBatch {
+    cap: usize,
+    ids: Box<dyn redpyre_hal::Buffer>,
+    e: Box<dyn redpyre_hal::Buffer>,
+    h: Box<dyn redpyre_hal::Buffer>,
+    cat: Box<dyn redpyre_hal::Buffer>,
+    x: Box<dyn redpyre_hal::Buffer>,
+    cur: Box<dyn redpyre_hal::Buffer>,
+    residual: Box<dyn redpyre_hal::Buffer>,
+    routed: Box<dyn redpyre_hal::Buffer>,
+    q: Box<dyn redpyre_hal::Buffer>,
+    k: Box<dyn redpyre_hal::Buffer>,
+    v: Box<dyn redpyre_hal::Buffer>,
+    idx: Box<dyn redpyre_hal::Buffer>,
+    idx_norm: Box<dyn redpyre_hal::Buffer>,
+    iq: Box<dyn redpyre_hal::Buffer>,
+    idx_w: Box<dyn redpyre_hal::Buffer>,
+    attn: Box<dyn redpyre_hal::Buffer>,
+    mixed: Box<dyn redpyre_hal::Buffer>,
+    route_logits: Box<dyn redpyre_hal::Buffer>,
+    latent: Box<dyn redpyre_hal::Buffer>,
+    moe_ids: Box<dyn redpyre_hal::Buffer>,
+    moe_w: Box<dyn redpyre_hal::Buffer>,
+    tok: Box<dyn redpyre_hal::Buffer>,
+    scale: Box<dyn redpyre_hal::Buffer>,
+    expert_id: Box<dyn redpyre_hal::Buffer>,
+    slot_row: Box<dyn redpyre_hal::Buffer>,
+    gathered: Box<dyn redpyre_hal::Buffer>,
+    expert_up: Box<dyn redpyre_hal::Buffer>,
+    expert_down: Box<dyn redpyre_hal::Buffer>,
+    shared_up: Box<dyn redpyre_hal::Buffer>,
+    shared: Box<dyn redpyre_hal::Buffer>,
+    up: Box<dyn redpyre_hal::Buffer>,
+    update: Box<dyn redpyre_hal::Buffer>,
+    hidden: Box<dyn redpyre_hal::Buffer>,
 }
 
 struct MtpBound {
@@ -340,6 +378,7 @@ impl MtpRuntime {
             last_hidden: Vec::new(),
             shared_embed,
             shared_head,
+            batch: None,
         })
     }
 
@@ -405,7 +444,10 @@ impl MtpRuntime {
         if hidden.len() < self.weights.n_embd {
             return Err(error_map("MTP hidden state is shorter than n_embd"));
         }
-        self.cache.scratch.h.write_f32(&hidden[..self.weights.n_embd])?;
+        self.cache
+            .scratch
+            .h
+            .write_f32(&hidden[..self.weights.n_embd])?;
         self.forward_loaded(backend, base, embed_h, lm_head_h, token, read_logits)
     }
 
@@ -862,6 +904,553 @@ impl MtpRuntime {
             self.weights.n_embd,
             1.0,
         )?;
+        Ok(())
+    }
+
+    /// Sequential prompt prime used by tests as the lossless reference.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prime_hidden_tokens_sequential(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        base: &LoadedModel,
+        embed_h: WeightHandle,
+        lm_head_h: WeightHandle,
+        hidden: &dyn redpyre_hal::Buffer,
+        tokens: &[u32],
+    ) -> Result<()> {
+        let n_embd = self.weights.n_embd;
+        for i in 0..tokens.len().saturating_sub(1) {
+            self.forward_hidden_buf(
+                backend,
+                base,
+                embed_h,
+                lm_head_h,
+                hidden,
+                i * n_embd,
+                tokens[i + 1],
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Batched NextN prime over prompt hidden rows `0..tokens.len()-1` and
+    /// next-token ids `tokens[1..]`. Decode stays on the single-token path.
+    pub fn prime_hidden_tokens(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        base: &LoadedModel,
+        embed_h: WeightHandle,
+        hidden: &dyn redpyre_hal::Buffer,
+        tokens: &[u32],
+    ) -> Result<()> {
+        let n = tokens.len().saturating_sub(1);
+        if n == 0 {
+            return Ok(());
+        }
+        if self.cache.len + n > self.cache.max_seq {
+            return Err(HalError::Shape("MTP context overflow".into()));
+        }
+        if tokens
+            .iter()
+            .any(|&t| t as usize >= self.weights.n_vocab.max(base.config.n_vocab).max(1))
+        {
+            return Err(error_map("MTP prime token id is outside the vocabulary"));
+        }
+        const CHUNK: usize = 512;
+        self.ensure_batch(backend, n.min(CHUNK))?;
+        let mut off = 0usize;
+        while off < n {
+            let cn = (n - off).min(CHUNK);
+            self.prime_hidden_chunk(
+                backend,
+                base,
+                embed_h,
+                hidden,
+                off,
+                &tokens[off..off + cn + 1],
+            )?;
+            off += cn;
+        }
+        Ok(())
+    }
+
+    fn prime_hidden_chunk(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        base: &LoadedModel,
+        embed_h: WeightHandle,
+        hidden: &dyn redpyre_hal::Buffer,
+        hidden_row: usize,
+        tokens: &[u32],
+    ) -> Result<()> {
+        let n = tokens.len().saturating_sub(1);
+        let n_embd = self.weights.n_embd;
+        let n_vocab = self.weights.n_vocab.max(base.config.n_vocab);
+        {
+            let batch = self.batch.as_ref().unwrap();
+            let mut id_f = vec![0.0f32; batch.ids.len_bytes() / 4];
+            for (dst, &tok) in id_f.iter_mut().zip(tokens.iter().skip(1)) {
+                *dst = tok as f32;
+            }
+            batch.ids.write_f32(&id_f)?;
+            backend.copy_slice(hidden, hidden_row * n_embd, batch.h.as_ref(), 0, n * n_embd)?;
+        }
+        let embed_kind = if self.shared_embed {
+            base.embed.kind
+        } else {
+            self.weights.embed.kind
+        };
+        let embed_handle = if self.shared_embed {
+            embed_h
+        } else {
+            self.bound.embed.as_ref().unwrap().h()
+        };
+        {
+            let batch = self.batch.as_ref().unwrap();
+            backend.embed_rows(
+                embed_kind,
+                embed_handle,
+                batch.ids.as_ref(),
+                batch.e.as_ref(),
+                n,
+                n_embd,
+                n_vocab,
+            )?;
+            backend.rmsnorm_rows(
+                batch.e.as_ref(),
+                self.bound.enorm.as_ref(),
+                batch.e.as_ref(),
+                n,
+                n_embd,
+                self.weights.cfg.rms_eps,
+            )?;
+            backend.rmsnorm_rows(
+                batch.h.as_ref(),
+                self.bound.hnorm.as_ref(),
+                batch.h.as_ref(),
+                n,
+                n_embd,
+                self.weights.cfg.rms_eps,
+            )?;
+            backend.concat_eh_rows(
+                batch.e.as_ref(),
+                batch.h.as_ref(),
+                batch.cat.as_ref(),
+                n,
+                n_embd,
+            )?;
+            backend.gemm(
+                self.weights.eh_proj.kind,
+                self.bound.eh_proj.h(),
+                batch.cat.as_ref(),
+                batch.x.as_ref(),
+                n,
+                self.weights.eh_proj.rows,
+                self.weights.eh_proj.cols,
+            )?;
+            backend.copy(batch.x.as_ref(), batch.residual.as_ref(), n * n_embd)?;
+            backend.rmsnorm_rows(
+                batch.x.as_ref(),
+                self.bound.attn_norm.as_ref(),
+                batch.cur.as_ref(),
+                n,
+                n_embd,
+                self.weights.cfg.rms_eps,
+            )?;
+        }
+        self.mqa_batch(backend, n, n_embd)?;
+        {
+            let batch = self.batch.as_ref().unwrap();
+            backend.add(
+                batch.residual.as_ref(),
+                batch.mixed.as_ref(),
+                batch.residual.as_ref(),
+                n * n_embd,
+            )?;
+            backend.rmsnorm_rows(
+                batch.residual.as_ref(),
+                self.bound.ffn_norm.as_ref(),
+                batch.cur.as_ref(),
+                n,
+                n_embd,
+                self.weights.cfg.rms_eps,
+            )?;
+            if let Some(pre) = &self.bound.pre_exp_norm {
+                backend.rmsnorm_rows(
+                    batch.x.as_ref(),
+                    pre.as_ref(),
+                    batch.routed.as_ref(),
+                    n,
+                    n_embd,
+                    self.weights.cfg.rms_eps,
+                )?;
+            } else {
+                backend.copy(batch.cur.as_ref(), batch.routed.as_ref(), n * n_embd)?;
+            }
+        }
+        self.moe_batch(backend, n, n_embd)?;
+        {
+            let batch = self.batch.as_ref().unwrap();
+            backend.add(
+                batch.residual.as_ref(),
+                batch.update.as_ref(),
+                batch.residual.as_ref(),
+                n * n_embd,
+            )?;
+            backend.rmsnorm_rows(
+                batch.residual.as_ref(),
+                self.bound.shared_head_norm.as_ref(),
+                batch.hidden.as_ref(),
+                n,
+                n_embd,
+                self.weights.cfg.rms_eps,
+            )?;
+            backend.copy_slice(
+                batch.hidden.as_ref(),
+                (n - 1) * n_embd,
+                self.cache.scratch.hidden.as_ref(),
+                0,
+                n_embd,
+            )?;
+        }
+        self.cache.len += n;
+        Ok(())
+    }
+
+    fn ensure_batch(&mut self, backend: &dyn ComputeBackend, n: usize) -> Result<()> {
+        if self.batch.as_ref().is_some_and(|b| b.cap >= n) {
+            return Ok(());
+        }
+        let cfg = &self.weights.cfg;
+        let n_embd = self.weights.n_embd;
+        let n_expert = cfg.n_expert.max(1);
+        let used = cfg.n_expert_used.max(1);
+        let up_rows = self.weights.up_exps.rows / n_expert;
+        let qn = cfg.attn_heads * cfg.attn_dim;
+        self.batch = Some(MtpBatch {
+            cap: n,
+            ids: backend.alloc_f32(n)?,
+            e: backend.alloc_f32(n * n_embd)?,
+            h: backend.alloc_f32(n * n_embd)?,
+            cat: backend.alloc_f32(n * n_embd * 2)?,
+            x: backend.alloc_f32(n * n_embd)?,
+            cur: backend.alloc_f32(n * n_embd)?,
+            residual: backend.alloc_f32(n * n_embd)?,
+            routed: backend.alloc_f32(n * n_embd)?,
+            q: backend.alloc_f32(n * qn.max(1))?,
+            k: backend.alloc_f32(n * cfg.attn_dim.max(1))?,
+            v: backend.alloc_f32(n * cfg.attn_dim.max(1))?,
+            idx: backend.alloc_f32(n * cfg.indexer_dim.max(1))?,
+            idx_norm: backend.alloc_f32(n * cfg.indexer_dim.max(1))?,
+            iq: backend.alloc_f32(n * cfg.indexer_heads.max(1) * cfg.indexer_dim.max(1))?,
+            idx_w: backend.alloc_f32(n * cfg.indexer_heads.max(1))?,
+            attn: backend.alloc_f32(n * qn.max(1))?,
+            mixed: backend.alloc_f32(n * n_embd)?,
+            route_logits: backend.alloc_f32(n * n_expert)?,
+            latent: backend.alloc_f32(n * cfg.latent.max(1))?,
+            moe_ids: backend.alloc_f32(n * used)?,
+            moe_w: backend.alloc_f32(n * used)?,
+            tok: backend.alloc_f32(n * used)?,
+            scale: backend.alloc_f32(n * used)?,
+            expert_id: backend.alloc_f32(n * used)?,
+            slot_row: backend.alloc_f32(n * used)?,
+            gathered: backend.alloc_f32(n * used * cfg.latent.max(1))?,
+            expert_up: backend.alloc_f32(n * used * up_rows.max(1))?,
+            expert_down: backend.alloc_f32(n * used * cfg.latent.max(1))?,
+            shared_up: backend.alloc_f32(n * self.weights.up_shexp.rows.max(1))?,
+            shared: backend.alloc_f32(n * n_embd)?,
+            up: backend.alloc_f32(n * n_embd)?,
+            update: backend.alloc_f32(n * n_embd)?,
+            hidden: backend.alloc_f32(n * n_embd)?,
+        });
+        Ok(())
+    }
+
+    fn mqa_batch(&mut self, backend: &dyn ComputeBackend, n: usize, n_embd: usize) -> Result<()> {
+        let cfg = self.weights.cfg.clone();
+        let hd = cfg.attn_dim;
+        let start = self.cache.len;
+        {
+            let batch = self.batch.as_ref().unwrap();
+            backend.gemm(
+                self.weights.wq.kind,
+                self.bound.wq.h(),
+                batch.cur.as_ref(),
+                batch.q.as_ref(),
+                n,
+                self.weights.wq.rows,
+                self.weights.wq.cols,
+            )?;
+            backend.gemm(
+                self.weights.wk.kind,
+                self.bound.wk.h(),
+                batch.cur.as_ref(),
+                batch.k.as_ref(),
+                n,
+                self.weights.wk.rows,
+                self.weights.wk.cols,
+            )?;
+            backend.gemm(
+                self.weights.wv.kind,
+                self.bound.wv.h(),
+                batch.cur.as_ref(),
+                batch.v.as_ref(),
+                n,
+                self.weights.wv.rows,
+                self.weights.wv.cols,
+            )?;
+            backend.gemm(
+                self.weights.idx_k.kind,
+                self.bound.idx_k.h(),
+                batch.cur.as_ref(),
+                batch.idx.as_ref(),
+                n,
+                self.weights.idx_k.rows,
+                self.weights.idx_k.cols,
+            )?;
+            backend.layernorm_rows(
+                batch.idx.as_ref(),
+                self.bound.idx_k_norm.as_ref(),
+                self.bound.idx_k_bias.as_ref(),
+                batch.idx_norm.as_ref(),
+                n,
+                cfg.indexer_dim,
+                cfg.norm_eps,
+            )?;
+            backend.write_rows(batch.k.as_ref(), self.cache.k.as_ref(), n, start, hd)?;
+            backend.write_rows(batch.v.as_ref(), self.cache.v.as_ref(), n, start, hd)?;
+            backend.write_rows(
+                batch.idx_norm.as_ref(),
+                self.cache.idx_k.as_ref(),
+                n,
+                start,
+                cfg.indexer_dim,
+            )?;
+            backend.layernorm_rows(
+                batch.cur.as_ref(),
+                self.bound.idx_q_norm.as_ref(),
+                self.bound.idx_q_bias.as_ref(),
+                batch.hidden.as_ref(),
+                n,
+                n_embd,
+                cfg.norm_eps,
+            )?;
+            backend.gemm(
+                self.weights.idx_q_b.kind,
+                self.bound.idx_q_b.h(),
+                batch.hidden.as_ref(),
+                batch.iq.as_ref(),
+                n,
+                self.weights.idx_q_b.rows,
+                self.weights.idx_q_b.cols,
+            )?;
+            backend.gemm(
+                self.weights.idx_proj.kind,
+                self.bound.idx_proj.h(),
+                batch.cur.as_ref(),
+                batch.idx_w.as_ref(),
+                n,
+                self.weights.idx_proj.rows,
+                self.weights.idx_proj.cols,
+            )?;
+            let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
+            if backend.mqa_prefill(
+                batch.q.as_ref(),
+                self.cache.k.as_ref(),
+                self.cache.v.as_ref(),
+                batch.iq.as_ref(),
+                self.cache.idx_k.as_ref(),
+                batch.idx_w.as_ref(),
+                batch.attn.as_ref(),
+                n,
+                start,
+                cfg.attn_heads,
+                hd,
+                cfg.indexer_heads,
+                cfg.indexer_dim,
+                cfg.indexer_top_k,
+                scale,
+            )? {
+                backend.gemm(
+                    self.weights.wo.kind,
+                    self.bound.wo.h(),
+                    batch.attn.as_ref(),
+                    batch.mixed.as_ref(),
+                    n,
+                    self.weights.wo.rows,
+                    self.weights.wo.cols,
+                )?;
+                return Ok(());
+            }
+        }
+        let fallback = (|| -> Result<()> {
+            for t in 0..n {
+                let pos = start + t;
+                backend.copy_slice(
+                    self.batch.as_ref().unwrap().cur.as_ref(),
+                    t * n_embd,
+                    self.cache.scratch.cur.as_ref(),
+                    0,
+                    n_embd,
+                )?;
+                self.cache.len = pos;
+                self.mqa(backend)?;
+                backend.copy_slice(
+                    self.cache.scratch.mixed.as_ref(),
+                    0,
+                    self.batch.as_ref().unwrap().mixed.as_ref(),
+                    t * n_embd,
+                    n_embd,
+                )?;
+            }
+            Ok(())
+        })();
+        self.cache.len = start;
+        fallback
+    }
+
+    fn moe_batch(&mut self, backend: &dyn ComputeBackend, n: usize, n_embd: usize) -> Result<()> {
+        let cfg = self.weights.cfg.clone();
+        let n_expert = cfg.n_expert.max(1);
+        let used = cfg.n_expert_used.max(1);
+        let up_rows = self.weights.up_exps.rows / n_expert;
+        let up_cols = self.weights.up_exps.cols;
+        let down_rows = self.weights.down_exps.rows / n_expert;
+        let down_cols = self.weights.down_exps.cols;
+        let packed = n * used;
+        {
+            let batch = self.batch.as_ref().unwrap();
+            backend.gemm(
+                self.weights.gate_inp.kind,
+                self.bound.gate_inp.h(),
+                batch.routed.as_ref(),
+                batch.route_logits.as_ref(),
+                n,
+                self.weights.gate_inp.rows,
+                self.weights.gate_inp.cols,
+            )?;
+            backend.gemm(
+                self.weights.latent_down.kind,
+                self.bound.latent_down.h(),
+                batch.routed.as_ref(),
+                batch.latent.as_ref(),
+                n,
+                self.weights.latent_down.rows,
+                self.weights.latent_down.cols,
+            )?;
+            backend.moe_route_rows(
+                batch.route_logits.as_ref(),
+                self.bound.exp_probs_b.as_ref(),
+                batch.moe_ids.as_ref(),
+                batch.moe_w.as_ref(),
+                n,
+                cfg.n_expert,
+                cfg.n_expert_used,
+                cfg.router_bias_on_logits,
+                cfg.expert_norm,
+                cfg.expert_scale,
+            )?;
+            // `moe_route_rows` selects distinct experts per token, so the grouped
+            // coop z-grid can be bounded by the prompt length.
+            backend.moe_pack_all_distinct(
+                batch.moe_ids.as_ref(),
+                batch.moe_w.as_ref(),
+                batch.tok.as_ref(),
+                batch.scale.as_ref(),
+                batch.expert_id.as_ref(),
+                batch.slot_row.as_ref(),
+                n,
+                used,
+                n_expert,
+            )?;
+            backend.gather_exact(
+                batch.latent.as_ref(),
+                batch.tok.as_ref(),
+                batch.gathered.as_ref(),
+                packed,
+                cfg.latent,
+            )?;
+            backend.gemm_grouped(
+                self.weights.up_exps.kind,
+                self.bound.up_exps.h(),
+                batch.expert_id.as_ref(),
+                self.bound.up_stride,
+                batch.gathered.as_ref(),
+                batch.expert_up.as_ref(),
+                packed,
+                up_rows,
+                up_cols,
+            )?;
+            backend.relu_sqr_clamp(batch.expert_up.as_ref(), packed * up_rows, RELU_CLAMP)?;
+            backend.gemm_grouped(
+                self.weights.down_exps.kind,
+                self.bound.down_exps.h(),
+                batch.expert_id.as_ref(),
+                self.bound.down_stride,
+                batch.expert_up.as_ref(),
+                batch.expert_down.as_ref(),
+                packed,
+                down_rows,
+                down_cols,
+            )?;
+            backend.moe_combine(
+                batch.expert_down.as_ref(),
+                batch.slot_row.as_ref(),
+                batch.scale.as_ref(),
+                batch.latent.as_ref(),
+                n,
+                used,
+                cfg.latent,
+            )?;
+            backend.rmsnorm_rows(
+                batch.latent.as_ref(),
+                self.bound.routed_norm.as_ref(),
+                batch.latent.as_ref(),
+                n,
+                cfg.latent,
+                cfg.rms_eps,
+            )?;
+            backend.gemm(
+                self.weights.up_shexp.kind,
+                self.bound.up_shexp.h(),
+                batch.cur.as_ref(),
+                batch.shared_up.as_ref(),
+                n,
+                self.weights.up_shexp.rows,
+                self.weights.up_shexp.cols,
+            )?;
+            backend.relu_sqr_clamp(
+                batch.shared_up.as_ref(),
+                n * self.weights.up_shexp.rows,
+                RELU_CLAMP,
+            )?;
+            backend.gemm(
+                self.weights.down_shexp.kind,
+                self.bound.down_shexp.h(),
+                batch.shared_up.as_ref(),
+                batch.shared.as_ref(),
+                n,
+                self.weights.down_shexp.rows,
+                self.weights.down_shexp.cols,
+            )?;
+            backend.gemm(
+                self.weights.latent_up.kind,
+                self.bound.latent_up.h(),
+                batch.latent.as_ref(),
+                batch.up.as_ref(),
+                n,
+                self.weights.latent_up.rows,
+                self.weights.latent_up.cols,
+            )?;
+            backend.add_scaled(
+                batch.shared.as_ref(),
+                batch.up.as_ref(),
+                batch.update.as_ref(),
+                n * n_embd,
+                1.0,
+            )?;
+        }
         Ok(())
     }
 }

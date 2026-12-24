@@ -1,0 +1,20 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Eb { float e[]; };
+layout(set = 0, binding = 1) readonly buffer Hb { float h[]; };
+layout(set = 0, binding = 2) buffer Cb { float cat[]; };
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint n_embd;
+} pc;
+
+void main() {
+    if (pc.n_tokens == 0u || pc.n_embd == 0u) return;
+    uint col = gl_GlobalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (col >= pc.n_embd || tok >= pc.n_tokens) return;
+    uint i = tok * pc.n_embd + col;
+    uint dst = tok * pc.n_embd * 2u;
+    cat[dst + col] = e[i];
+    cat[dst + pc.n_embd + col] = h[i];
+}

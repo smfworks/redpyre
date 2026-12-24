@@ -177,7 +177,8 @@ fn checkpoint_restore_n_tokens_9_matches_serial_prefix() {
     assert_eq!(ckpt.last_hidden(), prefix.last_hidden());
 
     if let Some(vk) = vulkan_or_skip() {
-        let mut serial_vk = Runtime::new(vk.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+        let mut serial_vk =
+            Runtime::new(vk.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
         let mut logits = serial_vk.prefill(&prompt).unwrap();
         let mut verify_vk = Vec::new();
         for _ in 0..9 {
@@ -185,7 +186,8 @@ fn checkpoint_restore_n_tokens_9_matches_serial_prefix() {
             verify_vk.push(tok);
             logits = serial_vk.forward_token(tok).unwrap();
         }
-        let mut prefix_vk = Runtime::new(vk.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+        let mut prefix_vk =
+            Runtime::new(vk.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
         let _ = prefix_vk.prefill(&prompt).unwrap();
         for &tok in verify_vk.iter().take(5) {
             let _ = prefix_vk.forward_token(tok).unwrap();
@@ -194,12 +196,13 @@ fn checkpoint_restore_n_tokens_9_matches_serial_prefix() {
         let _ = ckpt_vk.prefill(&prompt).unwrap();
         ckpt_vk.begin_verify_checkpoints(9).unwrap();
         let trace = ckpt_vk.forward_tokens_trace(&verify_vk).unwrap();
-        ckpt_vk
-            .commit_verify_prefix(4, trace[4].1.clone())
-            .unwrap();
+        ckpt_vk.commit_verify_prefix(4, trace[4].1.clone()).unwrap();
         assert_eq!(ckpt_vk.seq_len(), prefix_vk.seq_len());
         for (a, b) in ckpt_vk.last_hidden().iter().zip(prefix_vk.last_hidden()) {
-            assert!((a - b).abs() < 2e-3, "vk checkpoint hidden mismatch {a} vs {b}");
+            assert!(
+                (a - b).abs() < 2e-3,
+                "vk checkpoint hidden mismatch {a} vs {b}"
+            );
         }
     }
 
@@ -344,7 +347,11 @@ fn mtp_cache_len_stays_aligned_across_acceptance_regimes() {
     let g2 = redpyre_core::sample::argmax(&serial.forward_token(g1).unwrap());
 
     let n = engine
-        .verify_forced_drafts(p0, vec![(g1 + 1) % 128, (g2 + 1) % 128], SampleParams::greedy())
+        .verify_forced_drafts(
+            p0,
+            vec![(g1 + 1) % 128, (g2 + 1) % 128],
+            SampleParams::greedy(),
+        )
         .unwrap();
     assert_eq!(n, 0, "zero-accept draft");
     assert_eq!(
@@ -420,4 +427,106 @@ fn stochastic_mtp_decode_matches_serial_replay_of_accepted_tokens() {
     assert_eq!(engine.runtime.last_hidden(), serial.last_hidden());
     let _ = std::fs::remove_file(base);
     let _ = std::fs::remove_file(mtp);
+}
+
+fn prime_parity(backend: std::sync::Arc<dyn redpyre_hal::ComputeBackend>, tag: &str, prompt: &str) {
+    let (base, mtp) = temps(tag);
+    let mut rt = Runtime::new(backend.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let tokens = rt.model.tokenizer.encode(prompt).unwrap();
+    assert!(!tokens.is_empty(), "prompt produced no tokens");
+    let _ = rt.prefill(&tokens).unwrap();
+    let n = rt.materialize_batch_hiddens().unwrap();
+    assert!(n >= tokens.len());
+    let hidden = rt.batch_hidden_buffer().unwrap();
+    let mut sequential = MtpRuntime::bind(
+        &backend,
+        MtpWeights::load(&mtp).unwrap(),
+        &rt.model,
+        64,
+        rt.embed_handle(),
+        rt.lm_head_handle(),
+    )
+    .unwrap();
+    let mut batched = MtpRuntime::bind(
+        &backend,
+        MtpWeights::load(&mtp).unwrap(),
+        &rt.model,
+        64,
+        rt.embed_handle(),
+        rt.lm_head_handle(),
+    )
+    .unwrap();
+    sequential
+        .prime_hidden_tokens_sequential(
+            backend.as_ref(),
+            &rt.model,
+            rt.embed_handle(),
+            rt.lm_head_handle(),
+            hidden,
+            &tokens,
+        )
+        .unwrap();
+    batched
+        .prime_hidden_tokens(
+            backend.as_ref(),
+            &rt.model,
+            rt.embed_handle(),
+            hidden,
+            &tokens,
+        )
+        .unwrap();
+    assert_eq!(sequential.cache_len(), tokens.len() - 1);
+    assert_eq!(batched.cache_len(), sequential.cache_len());
+    let next = tokens[0];
+    let seq_logits = sequential
+        .forward(
+            backend.as_ref(),
+            &rt.model,
+            rt.embed_handle(),
+            rt.lm_head_handle(),
+            rt.last_hidden(),
+            next,
+            true,
+        )
+        .unwrap();
+    let bat_logits = batched
+        .forward(
+            backend.as_ref(),
+            &rt.model,
+            rt.embed_handle(),
+            rt.lm_head_handle(),
+            rt.last_hidden(),
+            next,
+            true,
+        )
+        .unwrap();
+    let mut max = 0.0f32;
+    for (a, b) in seq_logits.iter().zip(bat_logits.iter()) {
+        max = max.max((a - b).abs());
+    }
+    assert!(
+        max < 2e-3,
+        "{tag} batched MTP prime diverged from sequential: {max}"
+    );
+    let _ = std::fs::remove_file(base);
+    let _ = std::fs::remove_file(mtp);
+}
+
+#[test]
+fn batched_mtp_prime_matches_sequential_cpu() {
+    prime_parity(cpu_backend(), "prime-cpu", "abcdefgh");
+}
+
+#[test]
+fn batched_mtp_prime_matches_sequential_vulkan() {
+    let Some(vk) = vulkan_or_skip() else {
+        return;
+    };
+    prime_parity(vk, "prime-vk", "abcdefgh");
+}
+
+#[test]
+fn batched_mtp_prime_short_prompts_match_sequential() {
+    prime_parity(cpu_backend(), "prime-one", "a");
+    prime_parity(cpu_backend(), "prime-two", "ab");
 }

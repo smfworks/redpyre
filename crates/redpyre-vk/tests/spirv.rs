@@ -62,6 +62,11 @@ const SHADERS: &[&str] = &[
     "matvec_q8_0_batch",
     "gemm_mxfp4_grouped_batch",
     "gemm_q8_grouped_batch",
+    "gemm_mxfp4_coop",
+    "gemm_q8_grouped_coop",
+    "gemm_f16_fallback",
+    "gemm_f16_coop",
+    "concat_eh_rows",
 ];
 
 fn manifest() -> PathBuf {

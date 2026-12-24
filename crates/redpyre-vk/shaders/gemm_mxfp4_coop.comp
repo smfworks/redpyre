@@ -1,0 +1,157 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+// 64-token by 128-row MXFP4 tile. Four wave32 subgroups each own 32 rows.
+// Shared rows are padded to 40 halves. Accumulation is FP32.
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(set = 0, binding = 3) readonly buffer CBuf { float count[]; };
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint rows;
+    uint cols;
+    uint w_off;
+    uint use_count;
+} pc;
+
+const uint TILE_TOK = 64u;
+const uint TILE_ROW = 128u;
+const uint KPAD = 40u;
+shared float16_t tile_a[TILE_TOK * KPAD];
+shared float16_t tile_b[TILE_ROW * KPAD];
+shared float tile_c[8 * 256];
+const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+
+uint load_u8(uint byte_off) {
+    uint word = w[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+float e8m0_half(uint e) {
+    uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
+    return uintBitsToFloat(bits);
+}
+uint live_tokens() {
+    if (pc.use_count == 0u) return pc.n_tokens;
+    return min(pc.n_tokens, uint(count[0]));
+}
+
+void mma_tile(uint a_row, uint b_row, uint k0,
+              inout coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc) {
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+    coopMatLoad(a, tile_a, a_row * KPAD + k0, KPAD, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(b, tile_b, b_row * KPAD + k0, KPAD, gl_CooperativeMatrixLayoutColumnMajor);
+    acc = coopMatMulAdd(a, b, acc);
+}
+
+void main() {
+    uint tile_row = gl_WorkGroupID.x * TILE_ROW;
+    uint tile_tok = gl_WorkGroupID.y * TILE_TOK;
+    uint live = live_tokens();
+    if (tile_row >= pc.rows || tile_tok >= live) return;
+    uint chunk_tokens = min(TILE_TOK, live - tile_tok);
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint n_blocks = pc.cols / 32u;
+    uint row0 = sg * 32u;
+    uint row1 = row0 + 16u;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc00 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc01 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc10 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc11 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc20 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc21 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc30 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc31 =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint b = 0u; b < n_blocks; ++b) {
+        for (uint i = tid; i < TILE_TOK * 32u; i += 128u) {
+            uint tok = tile_tok + i / 32u;
+            uint k = i % 32u;
+            float xv = (tok < live) ? x[tok * pc.cols + b * 32u + k] : 0.0;
+            tile_a[(i / 32u) * KPAD + k] = float16_t(xv);
+        }
+        if (tid < TILE_ROW) {
+            uint row = tile_row + tid;
+            uint dst = tid * KPAD;
+            if (row < pc.rows) {
+                uint base = pc.w_off + row * n_blocks * 17u + b * 17u;
+                float d = e8m0_half(load_u8(base));
+                for (uint k = 0u; k < 32u; ++k) {
+                    uint byte = load_u8(base + 1u + (k % 16u));
+                    uint nib = k < 16u ? (byte & 15u) : (byte >> 4u);
+                    tile_b[dst + k] = float16_t(d * float(kvalues[nib]));
+                }
+            } else {
+                for (uint k = 0u; k < 32u; ++k) tile_b[dst + k] = float16_t(0.0);
+            }
+        }
+        barrier();
+        mma_tile(0u, row0, 0u, acc00);
+        mma_tile(0u, row0, 16u, acc00);
+        mma_tile(0u, row1, 0u, acc01);
+        mma_tile(0u, row1, 16u, acc01);
+        if (chunk_tokens > 16u) {
+            mma_tile(16u, row0, 0u, acc10);
+            mma_tile(16u, row0, 16u, acc10);
+            mma_tile(16u, row1, 0u, acc11);
+            mma_tile(16u, row1, 16u, acc11);
+        }
+        if (chunk_tokens > 32u) {
+            mma_tile(32u, row0, 0u, acc20);
+            mma_tile(32u, row0, 16u, acc20);
+            mma_tile(32u, row1, 0u, acc21);
+            mma_tile(32u, row1, 16u, acc21);
+        }
+        if (chunk_tokens > 48u) {
+            mma_tile(48u, row0, 0u, acc30);
+            mma_tile(48u, row0, 16u, acc30);
+            mma_tile(48u, row1, 0u, acc31);
+            mma_tile(48u, row1, 16u, acc31);
+        }
+        barrier();
+    }
+
+    uint n_tiles = (chunk_tokens + 15u) / 16u;
+    for (uint t = 0u; t < n_tiles; ++t) {
+        if (t == 0u) {
+            coopMatStore(acc00, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc01, tile_c, (4u + sg) * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        } else if (t == 1u) {
+            coopMatStore(acc10, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc11, tile_c, (4u + sg) * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        } else if (t == 2u) {
+            coopMatStore(acc20, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc21, tile_c, (4u + sg) * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        } else {
+            coopMatStore(acc30, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc31, tile_c, (4u + sg) * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        for (uint i = tid; i < 8u * 256u; i += 128u) {
+            uint row_half = i / 1024u;
+            uint local = i % 1024u;
+            uint s = local / 256u;
+            uint cell = local % 256u;
+            uint tok = tile_tok + t * 16u + cell / 16u;
+            uint row = tile_row + s * 32u + row_half * 16u + cell % 16u;
+            if (tok < live && row < pc.rows) y[tok * pc.rows + row] = tile_c[i];
+        }
+        barrier();
+    }
+}

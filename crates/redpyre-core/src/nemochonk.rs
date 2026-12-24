@@ -490,11 +490,7 @@ impl NemoCache {
         Ok(())
     }
 
-    fn ensure_ckpt(
-        &mut self,
-        backend: &dyn ComputeBackend,
-        slots: usize,
-    ) -> Result<()> {
+    fn ensure_ckpt(&mut self, backend: &dyn ComputeBackend, slots: usize) -> Result<()> {
         let slots = slots.max(1);
         if self
             .dev
@@ -1712,13 +1708,7 @@ pub(crate) fn forward_tokens_trace(
             .unwrap()
             .as_f32_slice()?
     } else {
-        cache
-            .dev
-            .as_ref()
-            .unwrap()
-            .scratch
-            .logits
-            .as_f32_slice()?
+        cache.dev.as_ref().unwrap().scratch.logits.as_f32_slice()?
     };
     let vocab = n_vocab.max(1);
     let mut out = Vec::with_capacity(n);
@@ -2175,7 +2165,13 @@ fn gdp_batch(
                 return Err(error_map("verify token exceeds checkpoint slots"));
             }
             if let (Some(conv), Some(ssm)) = (&ckpt.conv[il], &ckpt.ssm[il]) {
-                backend.copy_slice(st.conv.as_ref(), 0, conv.as_ref(), t * ckpt.conv_n, ckpt.conv_n)?;
+                backend.copy_slice(
+                    st.conv.as_ref(),
+                    0,
+                    conv.as_ref(),
+                    t * ckpt.conv_n,
+                    ckpt.conv_n,
+                )?;
                 backend.copy_slice(st.ssm.as_ref(), 0, ssm.as_ref(), t * ckpt.ssm_n, ckpt.ssm_n)?;
             }
         }
@@ -2209,6 +2205,7 @@ fn mqa_batch(
     let side = bound.mqa_side.as_ref().unwrap();
     let hd = cfg.attn_dim;
     let qn = cfg.attn_heads * hd;
+    let qkv_t0 = std::time::Instant::now();
     {
         let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
         gemm_w(
@@ -2292,6 +2289,14 @@ fn mqa_batch(
             n,
         )?;
         let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
+        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            backend.sync()?;
+            eprintln!(
+                "redpyre mqa qkv_ms={:.3}",
+                qkv_t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let score_t0 = std::time::Instant::now();
         if backend.mqa_prefill(
             batch.mqa_q.as_ref(),
             st.k.as_ref(),
@@ -2309,6 +2314,13 @@ fn mqa_batch(
             cfg.indexer_top_k,
             scale,
         )? {
+            if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+                backend.sync()?;
+                eprintln!(
+                    "redpyre mqa score_ms={:.3}",
+                    score_t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             gemm_w(
                 backend,
                 &w.wo,
@@ -2502,7 +2514,9 @@ fn moe_batch(
             cfg.expert_scale,
         )?;
         let packed = n * used;
-        backend.moe_pack_all(
+        // `moe_route_rows` selects distinct experts per token, so the grouped
+        // coop z-grid can be bounded by the prompt length.
+        backend.moe_pack_all_distinct(
             batch.moe_ids.as_ref(),
             batch.moe_w.as_ref(),
             batch.tok.as_ref(),

@@ -700,12 +700,7 @@ impl Runtime {
     /// Commit the verification prefix of length `1 + accepted` without trunk replay.
     pub fn commit_verify_prefix(&mut self, accepted: usize, hidden: Vec<f32>) -> Result<()> {
         if let Some(c) = &mut self.nemo_cache {
-            let hc = self
-                .model
-                .nemochonk
-                .as_ref()
-                .map(|w| w.cfg.hc)
-                .unwrap_or(3);
+            let hc = self.model.nemochonk.as_ref().map(|w| w.cfg.hc).unwrap_or(3);
             c.restore_verify_checkpoint(
                 self.backend.as_ref(),
                 accepted,
