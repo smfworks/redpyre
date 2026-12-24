@@ -1,0 +1,35 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { float w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Eb { float expert[]; };
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint rows;
+    uint cols;
+    uint stride;
+    uint tok_base;
+} pc;
+shared float partial[32];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tok = pc.tok_base + gl_WorkGroupID.y;
+    if (row >= pc.rows || tok >= pc.n_tokens) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint row_off = uint(expert[tok]) * pc.stride + row * pc.cols;
+    uint x_off = tok * pc.cols;
+    float acc = 0.0;
+    for (uint c = tid; c < pc.cols; c += 32u) acc += w[row_off + c] * x[x_off + c];
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = acc;
+    barrier();
+    if (tid == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[s];
+        y[tok * pc.rows + row] = sum;
+    }
+}

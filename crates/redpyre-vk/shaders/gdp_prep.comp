@@ -1,0 +1,65 @@
+#version 460
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer Cb { float conv[]; };
+layout(set = 0, binding = 1) buffer Qb { float q[]; };
+layout(set = 0, binding = 2) buffer Kb { float k[]; };
+layout(set = 0, binding = 3) buffer Vb { float v[]; };
+layout(push_constant) uniform PC {
+    uint n_tokens; uint heads; uint dim; uint vdim; uint ranks; float eps;
+} pc;
+shared float red[128];
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    uint hid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (tok >= pc.n_tokens) return;
+    uint qn = pc.heads * pc.dim;
+    uint kn = pc.ranks * pc.heads * pc.dim;
+    uint vn = pc.ranks * pc.heads * pc.vdim;
+    uint channels = qn + kn + vn;
+    uint q_heads = pc.heads;
+    uint k_heads = pc.ranks * pc.heads;
+    if (hid < q_heads) {
+        uint src = tok * channels + hid * pc.dim;
+        uint dst = tok * qn + hid * pc.dim;
+        float ss = 0.0;
+        for (uint i = tid; i < pc.dim; i += 128u) {
+            float val = conv[src + i];
+            q[dst + i] = val;
+            ss += val * val;
+        }
+        red[tid] = ss;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] += red[tid + s];
+            barrier();
+        }
+        float inv = inversesqrt(red[0] + pc.eps);
+        for (uint i = tid; i < pc.dim; i += 128u) q[dst + i] *= inv;
+    } else if (hid < q_heads + k_heads) {
+        uint kh = hid - q_heads;
+        uint src = tok * channels + qn + kh * pc.dim;
+        uint dst = tok * kn + kh * pc.dim;
+        float ss = 0.0;
+        for (uint i = tid; i < pc.dim; i += 128u) {
+            float val = conv[src + i];
+            k[dst + i] = val;
+            ss += val * val;
+        }
+        red[tid] = ss;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] += red[tid + s];
+            barrier();
+        }
+        float inv = inversesqrt(red[0] + pc.eps);
+        for (uint i = tid; i < pc.dim; i += 128u) k[dst + i] *= inv;
+    } else {
+        uint vh = hid - q_heads - k_heads;
+        uint v_heads = pc.ranks * pc.heads;
+        if (vh >= v_heads) return;
+        uint src = tok * channels + qn + kn + vh * pc.vdim;
+        uint dst = tok * vn + vh * pc.vdim;
+        for (uint i = tid; i < pc.vdim; i += 128u) v[dst + i] = conv[src + i];
+    }
+}

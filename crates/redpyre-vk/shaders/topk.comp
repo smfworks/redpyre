@@ -1,0 +1,44 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Sb { float scores[]; };
+layout(set = 0, binding = 1) buffer Ib { float indices[]; };
+layout(set = 0, binding = 2) buffer Tb { uint taken[]; };
+layout(push_constant) uniform PC { uint seq; uint k; } pc;
+shared float bestv[256];
+shared uint besti[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < pc.seq; i += 256u) taken[i] = 0u;
+    memoryBarrierBuffer();
+    barrier();
+    for (uint slot = 0u; slot < pc.k; ++slot) {
+        float best = -3.402823e38;
+        uint best_i = 0u;
+        for (uint i = tid; i < pc.seq; i += 256u) {
+            if (taken[i] == 0u && scores[i] > best) {
+                best = scores[i];
+                best_i = i;
+            }
+        }
+        bestv[tid] = best;
+        besti[tid] = best_i;
+        barrier();
+        for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                float ov = bestv[tid + stride];
+                uint oi = besti[tid + stride];
+                if (ov > bestv[tid] || (ov == bestv[tid] && oi < besti[tid])) {
+                    bestv[tid] = ov;
+                    besti[tid] = oi;
+                }
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            indices[slot] = float(besti[0]);
+            taken[besti[0]] = 1u;
+        }
+        memoryBarrierBuffer();
+        barrier();
+    }
+}

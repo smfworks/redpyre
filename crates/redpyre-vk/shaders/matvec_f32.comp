@@ -9,6 +9,7 @@ layout(set = 0, binding = 2) buffer YBuf { float y[]; };
 layout(push_constant) uniform PC {
     uint rows;
     uint cols;
+    uint w_off;
 } pc;
 
 shared float partial[32];
@@ -20,7 +21,7 @@ void main() {
     }
     uint tid = gl_LocalInvocationID.x;
     float acc = 0.0;
-    uint row_off = row * pc.cols;
+    uint row_off = (pc.w_off >> 2u) + row * pc.cols;
     for (uint c = tid; c < pc.cols; c += 32u) {
         acc += w[row_off + c] * x[c];
     }

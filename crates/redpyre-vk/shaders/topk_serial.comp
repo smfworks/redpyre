@@ -1,0 +1,21 @@
+#version 460
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) readonly buffer Sb { float scores[]; };
+layout(set = 0, binding = 1) buffer Ib { float indices[]; };
+layout(set = 0, binding = 2) buffer Tb { uint taken[]; };
+layout(push_constant) uniform PC { uint seq; uint k; } pc;
+void main() {
+    for (uint i = 0u; i < pc.seq; ++i) taken[i] = 0u;
+    for (uint slot = 0u; slot < pc.k; ++slot) {
+        float best = -3.402823e38;
+        uint best_i = 0u;
+        for (uint i = 0u; i < pc.seq; ++i) {
+            if (taken[i] == 0u && scores[i] > best) {
+                best = scores[i];
+                best_i = i;
+            }
+        }
+        indices[slot] = float(best_i);
+        taken[best_i] = 1u;
+    }
+}

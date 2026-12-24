@@ -3,7 +3,10 @@
 pub mod backend;
 pub mod probe;
 
-pub use backend::VulkanBackend;
+pub use backend::{
+    coop_env_allows, cooperative_matrix_config_supported, cooperative_pipeline_wave32,
+    VulkanBackend,
+};
 pub use probe::{probe_report, ProbeReport};
 
 use std::sync::Arc;

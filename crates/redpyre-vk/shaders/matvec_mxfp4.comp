@@ -1,0 +1,81 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint rows;
+    uint cols;
+    uint w_off;
+} pc;
+
+shared float partial[32];
+
+const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+
+uint load_u8(uint byte_off) {
+    uint word = w[byte_off >> 2u];
+    uint shift = (byte_off & 3u) * 8u;
+    return (word >> shift) & 0xFFu;
+}
+
+uint load_u32(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) {
+        return lo;
+    }
+    uint hi = w[(aligned >> 2u) + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+
+float e8m0_half(uint e) {
+    uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
+    return uintBitsToFloat(bits);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint n_blocks = pc.cols / 32u;
+    uint row_bytes = n_blocks * 17u;
+    uint row_off = pc.w_off + row * row_bytes;
+    float acc = 0.0;
+    for (uint b = tid; b < n_blocks; b += 32u) {
+        uint base = row_off + b * 17u;
+        float d = e8m0_half(load_u8(base));
+        uint x0 = b * 32u;
+        // 16 packed nibble bytes as four unaligned 32-bit loads.
+        for (uint g = 0u; g < 4u; ++g) {
+            uint packed = load_u32(base + 1u + g * 4u);
+            for (uint j = 0u; j < 4u; ++j) {
+                uint byte = (packed >> (j * 8u)) & 0xFFu;
+                uint idx = g * 4u + j;
+                acc += d * float(kvalues[byte & 15u]) * x[x0 + idx];
+                acc += d * float(kvalues[byte >> 4u]) * x[x0 + idx + 16u];
+            }
+        }
+    }
+    acc = subgroupAdd(acc);
+    // Workgroup reduce so lavapipe (subgroup 8) and RADV wave32 both see every lane.
+    if (gl_SubgroupInvocationID == 0u) {
+        partial[gl_SubgroupID] = acc;
+    }
+    barrier();
+    if (tid == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            sum += partial[s];
+        }
+        y[row] = sum;
+    }
+}

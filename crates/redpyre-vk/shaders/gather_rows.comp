@@ -1,0 +1,17 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Sb { float src[]; };
+layout(set = 0, binding = 1) readonly buffer Ib { float idx[]; };
+layout(set = 0, binding = 2) buffer Db { float dst[]; };
+layout(set = 0, binding = 3) readonly buffer Cb { float count[]; };
+layout(push_constant) uniform PC { uint n; uint dim; uint use_count; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint live = pc.use_count == 0u ? pc.n : min(pc.n, uint(count[0]));
+    uint total = live * pc.dim;
+    if (i >= total) return;
+    uint row = i / pc.dim;
+    uint d = i % pc.dim;
+    uint src_row = uint(idx[row]);
+    dst[i] = src[src_row * pc.dim + d];
+}

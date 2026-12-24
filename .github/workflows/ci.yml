@@ -44,7 +44,14 @@ jobs:
           python3 scripts/write_tiny_fixture.py /tmp/tiny-moe.gguf moe
           ./target/debug/redpyre verify --model /tmp/tiny-dense.gguf --prompt "ab" --backend vk
           ./target/debug/redpyre verify --model /tmp/tiny-moe.gguf --prompt "moe" --backend vk
+          cargo test -p redpyre-core --test nemochonk --locked
       - name: credits present
         run: |
           test -f CREDITS.md
           grep -q "Credits" README.md
+      - name: no private home paths
+        run: |
+          if git grep -nE '/home/|/Users/' -- '*.md' '*.rs' '*.comp' ; then
+            echo "tracked files must not contain private home paths"
+            exit 1
+          fi

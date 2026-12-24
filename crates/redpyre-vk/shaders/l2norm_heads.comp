@@ -1,0 +1,23 @@
+#version 460
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) buffer Xb { float x[]; };
+layout(push_constant) uniform PC { uint heads; uint dim; float eps; } pc;
+shared float red[128];
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.heads) return;
+    float ss = 0.0;
+    for (uint i = tid; i < pc.dim; i += 128u) {
+        float v = x[h * pc.dim + i];
+        ss += v * v;
+    }
+    red[tid] = ss;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (tid < s) red[tid] += red[tid + s];
+        barrier();
+    }
+    float inv = inversesqrt(red[0] + pc.eps);
+    for (uint i = tid; i < pc.dim; i += 128u) x[h * pc.dim + i] *= inv;
+}

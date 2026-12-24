@@ -1,0 +1,50 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Sb { float scores[]; };
+layout(set = 0, binding = 1) buffer Ib { float indices[]; };
+layout(push_constant) uniform PC { uint seq; uint k; } pc;
+const uint N = 4096u;
+shared float sval[4096];
+shared uint sidx[4096];
+
+bool before(uint a, uint b) {
+    if (sval[a] != sval[b]) return sval[a] > sval[b];
+    return sidx[a] < sidx[b];
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < N; i += 256u) {
+        if (i < pc.seq) {
+            sval[i] = scores[i];
+            sidx[i] = i;
+        } else {
+            sval[i] = -3.402823e38;
+            sidx[i] = 0xffffffffu;
+        }
+    }
+    barrier();
+    for (uint k = 2u; k <= N; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            for (uint i = tid; i < N; i += 256u) {
+                uint ixj = i ^ j;
+                if (ixj > i) {
+                    bool up = (i & k) == 0u;
+                    bool swap = up ? before(ixj, i) : before(i, ixj);
+                    if (swap) {
+                        float tv = sval[i];
+                        uint ti = sidx[i];
+                        sval[i] = sval[ixj];
+                        sidx[i] = sidx[ixj];
+                        sval[ixj] = tv;
+                        sidx[ixj] = ti;
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+    for (uint i = tid; i < pc.k; i += 256u) {
+        indices[i] = float(sidx[i]);
+    }
+}

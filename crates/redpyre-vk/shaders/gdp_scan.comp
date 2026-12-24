@@ -1,0 +1,64 @@
+#version 460
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer St { float state[]; };
+layout(set = 0, binding = 1) readonly buffer Qb { float q[]; };
+layout(set = 0, binding = 2) readonly buffer Kb { float k[]; };
+layout(set = 0, binding = 3) readonly buffer Vb { float v[]; };
+layout(set = 0, binding = 4) readonly buffer Db { float decay[]; };
+layout(set = 0, binding = 5) readonly buffer Bb { float beta[]; };
+layout(set = 0, binding = 6) buffer Ob { float outv[]; };
+layout(push_constant) uniform PC {
+    uint n_tokens; uint heads; uint dim; uint vdim; uint steps; uint tok0;
+} pc;
+// Nano state size is 128. Constant loop bounds let the compiler keep the row
+// in registers. One thread still owns one row, so the sum order is unchanged.
+// Four workgroups cover one head, and the key/query vectors are broadcast
+// through shared memory instead of being re-read by every row.
+shared float key[128];
+shared float query[128];
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint j = gl_WorkGroupID.y * 32u + gl_LocalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (head >= pc.heads || pc.dim != 128u) return;
+    uint s_off = head * 128u * 128u + j * 128u;
+    float row[128];
+    if (j < 128u) {
+        for (uint i = 0u; i < 128u; ++i) row[i] = state[s_off + i];
+    }
+    uint qn = pc.heads * 128u;
+    uint kn = pc.steps * pc.heads * 128u;
+    uint vn = pc.steps * pc.heads * pc.vdim;
+    uint end = min(pc.n_tokens, pc.tok0 + 32u);
+    for (uint tok = pc.tok0; tok < end; ++tok) {
+        float dec = exp(decay[tok * pc.heads + head]);
+        if (j < 128u) {
+            for (uint i = 0u; i < 128u; ++i) row[i] *= dec;
+        }
+        for (uint step = 0u; step < pc.steps; ++step) {
+            uint k_off = tok * kn + step * pc.heads * 128u + head * 128u;
+            uint v_off = tok * vn + step * pc.heads * pc.vdim + head * pc.vdim;
+            for (uint i = tid; i < 128u; i += 32u) key[i] = k[k_off + i];
+            barrier();
+            if (j < 128u) {
+                float sum = 0.0;
+                for (uint i = 0u; i < 128u; ++i) sum += row[i] * key[i];
+                float vj = j < pc.vdim ? v[v_off + j] : 0.0;
+                float delta = (vj - sum) * beta[tok * pc.steps * pc.heads + step * pc.heads + head];
+                for (uint i = 0u; i < 128u; ++i) row[i] += delta * key[i];
+            }
+            barrier();
+        }
+        for (uint i = tid; i < 128u; i += 32u) query[i] = q[tok * qn + head * 128u + i];
+        barrier();
+        if (j < 128u) {
+            float acc = 0.0;
+            for (uint i = 0u; i < 128u; ++i) acc += row[i] * query[i];
+            outv[tok * qn + head * 128u + j] = acc * inversesqrt(128.0);
+        }
+        barrier();
+    }
+    if (j < 128u) {
+        for (uint i = 0u; i < 128u; ++i) state[s_off + i] = row[i];
+    }
+}

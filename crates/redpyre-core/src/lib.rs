@@ -6,6 +6,7 @@ pub mod fixture;
 pub mod generate;
 pub mod kv;
 pub mod model;
+pub mod nemochonk;
 pub mod sample;
 pub mod tokenizer;
 pub mod verify;

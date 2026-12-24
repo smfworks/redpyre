@@ -1,0 +1,21 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Sb { float streams[]; };
+layout(set = 0, binding = 1) readonly buffer Mb { float mixv[]; };
+layout(set = 0, binding = 2) readonly buffer Wb { float wr[]; };
+layout(set = 0, binding = 3) readonly buffer Ub { float update[]; };
+layout(set = 0, binding = 4) readonly buffer Pb { float prev[]; };
+layout(push_constant) uniform PC { uint n_embd; uint hc; uint n_tokens; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint dst = gl_GlobalInvocationID.y;
+    uint tok = gl_GlobalInvocationID.z;
+    uint nt = max(pc.n_tokens, 1u);
+    if (i >= pc.n_embd || dst >= pc.hc || tok >= nt) return;
+    uint base = tok * pc.hc * pc.n_embd;
+    float acc = wr[dst] * update[tok * pc.n_embd + i];
+    for (uint src = 0u; src < pc.hc; ++src) {
+        acc += mixv[dst * pc.hc + src] * prev[base + src * pc.n_embd + i];
+    }
+    streams[base + dst * pc.n_embd + i] = acc;
+}

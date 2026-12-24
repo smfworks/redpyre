@@ -1,0 +1,64 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer Qb { float q[]; };
+layout(set = 0, binding = 1) readonly buffer Kb { float kcache[]; };
+layout(set = 0, binding = 2) readonly buffer Vb { float vcache[]; };
+layout(set = 0, binding = 3) readonly buffer Ib { float indices[]; };
+layout(set = 0, binding = 4) buffer Ob { float outv[]; };
+layout(push_constant) uniform PC {
+    uint n_tokens; uint start; uint heads; uint dim; uint top_k; uint tok0; uint use_sel;
+} pc;
+shared float s_partial[32];
+shared float s_dot;
+void main() {
+    uint tok = pc.tok0 + gl_WorkGroupID.y;
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (tok >= pc.n_tokens || h >= pc.heads) return;
+    uint n_kv = pc.start + tok + 1u;
+    uint ksel = n_kv < pc.top_k ? n_kv : pc.top_k;
+    float attn_scale = inversesqrt(float(pc.dim));
+    float m = -3.402823e38;
+    float l = 0.0;
+    float accv[8];
+    for (uint i = 0u; i < 8u; ++i) accv[i] = 0.0;
+    for (uint s = 0u; s < ksel; ++s) {
+        uint t = (pc.use_sel == 0u || n_kv <= pc.top_k) ? s : uint(indices[tok * pc.top_k + s]);
+        float partial = 0.0;
+        for (uint d = tid; d < pc.dim; d += 32u) partial += q[(tok * pc.heads + h) * pc.dim + d] * kcache[t * pc.dim + d];
+        float sub = subgroupAdd(partial);
+        float score;
+        if (gl_NumSubgroups == 1u) {
+            score = sub * attn_scale;
+        } else {
+            if (gl_SubgroupInvocationID == 0u) s_partial[gl_SubgroupID] = sub;
+            barrier();
+            if (tid == 0u) {
+                float sum = 0.0;
+                for (uint g = 0u; g < gl_NumSubgroups; ++g) sum += s_partial[g];
+                s_dot = sum;
+            }
+            barrier();
+            score = s_dot * attn_scale;
+        }
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float e = exp(score - m_new);
+        l = l * alpha + e;
+        uint slot = 0u;
+        for (uint d = tid; d < pc.dim; d += 32u) {
+            accv[slot] = accv[slot] * alpha + e * vcache[t * pc.dim + d];
+            slot += 1u;
+        }
+        m = m_new;
+    }
+    float inv = l > 0.0 ? 1.0 / l : 0.0;
+    uint slot = 0u;
+    for (uint d = tid; d < pc.dim; d += 32u) {
+        outv[(tok * pc.heads + h) * pc.dim + d] = accv[slot] * inv;
+        slot += 1u;
+    }
+}

@@ -1,0 +1,114 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Eb { float expert[]; };
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint rows;
+    uint cols;
+    uint stride;
+    uint tok_base;
+} pc;
+
+const uint TILE = 8u;
+shared float partial[8 * 32];
+
+uint load_u8(uint byte_off) {
+    uint word = w[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+uint load_u16(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo & 0xFFFFu;
+    if (shift == 16u) return lo >> 16u;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return ((lo >> shift) | (hi << (32u - shift))) & 0xFFFFu;
+}
+uint load_u32(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tok0 = pc.tok_base + gl_WorkGroupID.y * TILE;
+    if (row >= pc.rows || tok0 >= pc.n_tokens) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint n_blocks = pc.cols / 32u;
+    float acc[8];
+    for (uint t = 0u; t < TILE; ++t) acc[t] = 0.0;
+    uint expert0 = uint(expert[tok0]);
+    bool same = true;
+    for (uint t = 1u; t < TILE; ++t) {
+        uint tok = tok0 + t;
+        if (tok < pc.n_tokens && uint(expert[tok]) != expert0) same = false;
+    }
+    for (uint b = tid; b < n_blocks; b += 32u) {
+        uint base = expert0 * pc.stride + row * n_blocks * 34u + b * 34u;
+        float d = unpackHalf2x16(load_u16(base)).x;
+        float wloc[32];
+        for (uint i = 0u; i < 32u; ++i) {
+            uint q = load_u8(base + 2u + i);
+            int sv = int(q);
+            if (sv >= 128) sv -= 256;
+            wloc[i] = d * float(sv);
+        }
+        for (uint t = 0u; t < TILE; ++t) {
+            uint tok = tok0 + t;
+            if (tok >= pc.n_tokens) continue;
+            if (!same && uint(expert[tok]) != expert0) {
+                uint other = uint(expert[tok]) * pc.stride + row * n_blocks * 34u + b * 34u;
+                float od = unpackHalf2x16(load_u16(other)).x;
+                for (uint i = 0u; i < 32u; ++i) {
+                    uint q = load_u8(other + 2u + i);
+                    int sv = int(q);
+                    if (sv >= 128) sv -= 256;
+                    wloc[i] = od * float(sv);
+                }
+            } else if (!same) {
+                for (uint i = 0u; i < 32u; ++i) {
+                    uint q = load_u8(base + 2u + i);
+                    int sv = int(q);
+                    if (sv >= 128) sv -= 256;
+                    wloc[i] = d * float(sv);
+                }
+            }
+            uint x0 = tok * pc.cols + b * 32u;
+            for (uint i = 0u; i < 32u; ++i) acc[t] += wloc[i] * x[x0 + i];
+        }
+    }
+    if (gl_NumSubgroups == 1u) {
+        for (uint t = 0u; t < TILE; ++t) {
+            float sum = subgroupAdd(acc[t]);
+            uint tok = tok0 + t;
+            if (tid == 0u && tok < pc.n_tokens) y[tok * pc.rows + row] = sum;
+        }
+        return;
+    }
+    for (uint t = 0u; t < TILE; ++t) {
+        float sum = subgroupAdd(acc[t]);
+        if (gl_SubgroupInvocationID == 0u) partial[t * 32u + gl_SubgroupID] = sum;
+    }
+    barrier();
+    if (tid == 0u) {
+        for (uint t = 0u; t < TILE; ++t) {
+            uint tok = tok0 + t;
+            if (tok < pc.n_tokens) {
+                float sum = 0.0;
+                for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[t * 32u + s];
+                y[tok * pc.rows + row] = sum;
+            }
+        }
+    }
+}

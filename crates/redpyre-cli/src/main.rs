@@ -43,6 +43,26 @@ enum Command {
         top_k: usize,
         #[arg(long, default_value_t = 1.0)]
         top_p: f32,
+        /// Wrap the prompt in the NemoChonk / Mistral chat template.
+        #[arg(long, default_value_t = false)]
+        chat: bool,
+        /// NemoChonk reasoning effort: low, high, or max.
+        #[arg(long, default_value = "high")]
+        reasoning_effort: String,
+        /// Print input and greedy/sampled output token ids for reference comparison.
+        #[arg(long, default_value_t = false)]
+        dump_tokens: bool,
+    },
+    /// Tokenize a prompt and print token ids.
+    Tokenize {
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long)]
+        prompt: String,
+        #[arg(long, default_value_t = false)]
+        chat: bool,
+        #[arg(long, default_value = "high")]
+        reasoning_effort: String,
     },
     /// Prefill / decode roofline microbenchmark.
     Bench {
@@ -78,6 +98,9 @@ fn main() -> Result<()> {
             temperature,
             top_k,
             top_p,
+            chat,
+            reasoning_effort,
+            dump_tokens,
         } => cmd_run(
             model,
             prompt,
@@ -86,7 +109,16 @@ fn main() -> Result<()> {
             temperature,
             top_k,
             top_p,
+            chat,
+            reasoning_effort,
+            dump_tokens,
         ),
+        Command::Tokenize {
+            model,
+            prompt,
+            chat,
+            reasoning_effort,
+        } => cmd_tokenize(model, prompt, chat, reasoning_effort),
         Command::Bench {
             model,
             pp,
@@ -194,6 +226,7 @@ fn cmd_probe() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_run(
     model: PathBuf,
     prompt: String,
@@ -202,10 +235,18 @@ fn cmd_run(
     temperature: f32,
     top_k: usize,
     top_p: f32,
+    chat: bool,
+    reasoning_effort: String,
+    dump_tokens: bool,
 ) -> Result<()> {
     let be = backend_from_name(&backend).with_context(|| format!("backend {backend}"))?;
     let loaded = LoadedModel::load(&model)?;
     let active = loaded.active_bytes_per_token();
+    let prompt = if chat {
+        redpyre_core::nemochonk::apply_chat_template(&prompt, &reasoning_effort)
+    } else {
+        prompt
+    };
     let result = generate(
         be,
         loaded,
@@ -220,7 +261,13 @@ fn cmd_run(
             },
         },
     )?;
+    // `generate` decodes only the new tokens and keeps control pieces such as [THINK].
     println!("{}", result.text);
+    if dump_tokens {
+        println!();
+        println!("input_token_ids  {:?}", result.input_ids());
+        println!("output_token_ids {:?}", result.output_ids());
+    }
     println!();
     println!(
         "prefill  {:>8.2} tok/s   ({:.3}s, {} tokens)",
@@ -247,11 +294,10 @@ fn cmd_bench(model: PathBuf, pp: usize, tg: usize, backend: String) -> Result<()
     let max_seq = pp + tg + 8;
     let mut rt = Runtime::new(be, loaded, max_seq)?;
 
+    let prompt: Vec<u32> = (0..pp).map(|i| (i % vocab) as u32).collect();
     let t0 = Instant::now();
-    let mut logits = Vec::new();
-    for i in 0..pp {
-        logits = rt.forward_token((i % vocab) as u32)?;
-    }
+    // Use the same batched prefill path as generation, not token-by-token decode.
+    let mut logits = rt.prefill(&prompt)?;
     let pp_s = t0.elapsed().as_secs_f64().max(1e-9);
 
     let t1 = Instant::now();
@@ -275,6 +321,25 @@ fn cmd_bench(model: PathBuf, pp: usize, tg: usize, backend: String) -> Result<()
         "  effective decode  {gbs:.2} GB/s   ({:.1}% of {STRIX_HALO_GBS:.0} GB/s)",
         100.0 * gbs / STRIX_HALO_GBS
     );
+    Ok(())
+}
+
+fn cmd_tokenize(
+    model: PathBuf,
+    prompt: String,
+    chat: bool,
+    reasoning_effort: String,
+) -> Result<()> {
+    let loaded = LoadedModel::load(&model)?;
+    let prompt = if chat {
+        redpyre_core::nemochonk::apply_chat_template(&prompt, &reasoning_effort)
+    } else {
+        prompt
+    };
+    let ids = loaded.tokenizer.encode(&prompt)?;
+    println!("prompt  {prompt}");
+    println!("n       {}", ids.len());
+    println!("ids     {ids:?}");
     Ok(())
 }
 

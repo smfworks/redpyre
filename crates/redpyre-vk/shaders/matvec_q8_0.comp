@@ -1,4 +1,6 @@
 #version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -9,6 +11,7 @@ layout(set = 0, binding = 2) buffer YBuf { float y[]; };
 layout(push_constant) uniform PC {
     uint rows;
     uint cols;
+    uint w_off;
 } pc;
 
 shared float partial[32];
@@ -20,7 +23,29 @@ uint load_u8(uint byte_off) {
 }
 
 uint load_u16(uint byte_off) {
-    return load_u8(byte_off) | (load_u8(byte_off + 1u) << 8u);
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) {
+        return lo & 0xFFFFu;
+    }
+    if (shift == 16u) {
+        return lo >> 16u;
+    }
+    uint hi = w[(aligned >> 2u) + 1u];
+    uint combined = (lo >> shift) | (hi << (32u - shift));
+    return combined & 0xFFFFu;
+}
+
+uint load_u32(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) {
+        return lo;
+    }
+    uint hi = w[(aligned >> 2u) + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
 }
 
 void main() {
@@ -31,34 +56,30 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint n_blocks = pc.cols / 32u;
     uint row_bytes = n_blocks * 34u;
-    uint row_off = row * row_bytes;
+    uint row_off = pc.w_off + row * row_bytes;
     float acc = 0.0;
-    // Each thread owns a subset of Q8_0 blocks; 32-wide coalesced walk.
     for (uint b = tid; b < n_blocks; b += 32u) {
         uint base = row_off + b * 34u;
         float d = unpackHalf2x16(load_u16(base)).x;
         uint x0 = b * 32u;
-        // 128-bit friendly inner: 32 i8 values, thread walks them serially after the block is owned.
         for (uint i = 0u; i < 32u; i += 4u) {
-            uint packed = load_u8(base + 2u + i)
-                | (load_u8(base + 3u + i) << 8u)
-                | (load_u8(base + 4u + i) << 16u)
-                | (load_u8(base + 5u + i) << 24u);
-            for (uint k = 0u; k < 4u; ++k) {
-                int q = int(bitfieldExtract(int(packed), int(k * 8u), 8));
-                acc += d * float(q) * x[x0 + i + k];
-            }
+            uint packed = load_u32(base + 2u + i);
+            acc += d * float(bitfieldExtract(int(packed), 0, 8)) * x[x0 + i];
+            acc += d * float(bitfieldExtract(int(packed), 8, 8)) * x[x0 + i + 1u];
+            acc += d * float(bitfieldExtract(int(packed), 16, 8)) * x[x0 + i + 2u];
+            acc += d * float(bitfieldExtract(int(packed), 24, 8)) * x[x0 + i + 3u];
         }
     }
-    partial[tid] = acc;
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) {
+        partial[gl_SubgroupID] = acc;
+    }
     barrier();
-    for (uint s = 16u; s > 0u; s >>= 1u) {
-        if (tid < s) {
-            partial[tid] += partial[tid + s];
-        }
-        barrier();
-    }
     if (tid == 0u) {
-        y[row] = partial[0];
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            sum += partial[s];
+        }
+        y[row] = sum;
     }
 }

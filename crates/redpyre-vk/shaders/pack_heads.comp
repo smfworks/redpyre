@@ -1,0 +1,13 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer Sb { float src[]; };
+layout(set = 0, binding = 1) buffer Db { float dst[]; };
+layout(push_constant) uniform PC { uint heads; uint src_dim; uint dst_dim; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint n = pc.heads * pc.dst_dim;
+    if (i >= n) return;
+    uint head = i / pc.dst_dim;
+    uint d = i % pc.dst_dim;
+    dst[i] = src[head * pc.src_dim + d];
+}

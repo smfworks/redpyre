@@ -1,0 +1,52 @@
+#version 460
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) buffer St { float state[]; };
+layout(set = 0, binding = 1) readonly buffer Qb { float q[]; };
+layout(set = 0, binding = 2) readonly buffer Kb { float k[]; };
+layout(set = 0, binding = 3) readonly buffer Vb { float v[]; };
+layout(set = 0, binding = 4) readonly buffer Db { float decay[]; };
+layout(set = 0, binding = 5) readonly buffer Bb { float beta[]; };
+layout(set = 0, binding = 6) buffer Ob { float outv[]; };
+layout(push_constant) uniform PC {
+    uint heads; uint dim; uint vdim; uint steps;
+} pc;
+shared float delta[128];
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint j = gl_LocalInvocationID.x;
+    bool live = head < pc.heads && j < pc.dim;
+    uint s_off = head * pc.dim * pc.dim;
+    if (live) {
+        float dec = exp(decay[head]);
+        for (uint i = 0u; i < pc.dim; ++i) {
+            state[s_off + j * pc.dim + i] *= dec;
+        }
+    }
+    barrier();
+    for (uint step = 0u; step < pc.steps; ++step) {
+        uint k_off = step * pc.heads * pc.dim + head * pc.dim;
+        uint v_off = step * pc.heads * pc.vdim + head * pc.vdim;
+        if (live) {
+            float sum = 0.0;
+            for (uint i = 0u; i < pc.dim; ++i) {
+                sum += state[s_off + j * pc.dim + i] * k[k_off + i];
+            }
+            float vj = j < pc.vdim ? v[v_off + j] : 0.0;
+            delta[j] = (vj - sum) * beta[step * pc.heads + head];
+        }
+        barrier();
+        if (live) {
+            for (uint i = 0u; i < pc.dim; ++i) {
+                state[s_off + j * pc.dim + i] += delta[j] * k[k_off + i];
+            }
+        }
+        barrier();
+    }
+    if (live) {
+        float acc = 0.0;
+        for (uint i = 0u; i < pc.dim; ++i) {
+            acc += state[s_off + j * pc.dim + i] * q[head * pc.dim + i];
+        }
+        outv[head * pc.dim + j] = acc * inversesqrt(float(pc.dim));
+    }
+}

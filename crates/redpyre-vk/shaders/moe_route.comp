@@ -1,0 +1,69 @@
+#version 460
+layout(local_size_x = 512) in;
+layout(set = 0, binding = 0) readonly buffer Lb { float logits[]; };
+layout(set = 0, binding = 1) readonly buffer Bb { float bias[]; };
+layout(set = 0, binding = 2) buffer Ib { float ids[]; };
+layout(set = 0, binding = 3) buffer Wb { float weights[]; };
+layout(push_constant) uniform PC {
+    uint n_expert;
+    uint n_used;
+    uint bias_on_logits;
+    uint normalize;
+    float scale;
+    uint n_tokens;
+} pc;
+shared float probs[512];
+shared float sel[512];
+shared float best_val[512];
+shared uint best_idx[512];
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= max(pc.n_tokens, 1u)) return;
+    uint n = pc.n_expert;
+    uint logit0 = tok * n;
+    uint out0 = tok * pc.n_used;
+    if (i < n) {
+        probs[i] = 1.0 / (1.0 + exp(-logits[logit0 + i]));
+        sel[i] = (pc.bias_on_logits != 0u ? logits[logit0 + i] : probs[i]) + bias[i];
+    }
+    barrier();
+    for (uint slot = 0u; slot < pc.n_used; ++slot) {
+        float mine = -3.402823e38;
+        uint mine_i = 0u;
+        if (i < n) {
+            bool taken = false;
+            for (uint p = 0u; p < slot; ++p) if (uint(ids[out0 + p]) == i) taken = true;
+            if (!taken) { mine = sel[i]; mine_i = i; }
+        }
+        best_val[i] = mine;
+        best_idx[i] = mine_i;
+        barrier();
+        for (uint s = 256u; s > 0u; s >>= 1u) {
+            if (i < s) {
+                float ov = best_val[i + s];
+                uint oi = best_idx[i + s];
+                if (ov > best_val[i] || (ov == best_val[i] && oi < best_idx[i])) {
+                    best_val[i] = ov;
+                    best_idx[i] = oi;
+                }
+            }
+            barrier();
+        }
+        if (i == 0u) {
+            ids[out0 + slot] = float(best_idx[0]);
+            weights[out0 + slot] = probs[best_idx[0]];
+        }
+        barrier();
+    }
+    float sum = 0.0;
+    if (pc.normalize != 0u) {
+        for (uint slot = 0u; slot < pc.n_used; ++slot) sum += weights[out0 + slot];
+        sum = max(sum, 6.1035156e-5);
+    }
+    barrier();
+    if (i < pc.n_used) {
+        if (pc.normalize != 0u) weights[out0 + i] /= sum;
+        if (pc.scale != 0.0 && pc.scale != 1.0) weights[out0 + i] *= pc.scale;
+    }
+}

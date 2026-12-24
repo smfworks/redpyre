@@ -24,6 +24,16 @@ pub struct GenerateResult {
     pub decode_s: f64,
 }
 
+impl GenerateResult {
+    pub fn input_ids(&self) -> &[u32] {
+        &self.tokens[..self.prompt_tokens.min(self.tokens.len())]
+    }
+
+    pub fn output_ids(&self) -> &[u32] {
+        &self.tokens[self.prompt_tokens.min(self.tokens.len())..]
+    }
+}
+
 pub fn generate(
     backend: Arc<dyn ComputeBackend>,
     model: LoadedModel,
@@ -47,10 +57,9 @@ pub fn generate(
     let mut rt = Runtime::new(backend, model, max_seq)?;
     let prompt_tokens = tokens.len();
     let t0 = Instant::now();
-    let mut logits = Vec::new();
-    for &tok in &tokens {
-        logits = rt.forward_token(tok)?;
-    }
+    // One device sequence for the prompt. GDP recurrence keeps token order,
+    // and logits are read only after the last prompt token.
+    let mut logits = rt.prefill(&tokens)?;
     let prefill_s = t0.elapsed().as_secs_f64().max(1e-9);
     let mut sampler = Sampler::new(req.sample.clone());
     let t1 = Instant::now();
@@ -65,7 +74,8 @@ pub fn generate(
         logits = rt.forward_token(next)?;
     }
     let decode_s = t1.elapsed().as_secs_f64().max(1e-9);
-    let text = rt.model.tokenizer.decode(&tokens);
+    let generated_ids = &tokens[prompt_tokens.min(tokens.len())..];
+    let text = rt.model.tokenizer.decode_generation(generated_ids);
     Ok(GenerateResult {
         text,
         tokens,

@@ -19,6 +19,7 @@ pub enum GgmlType {
     Q6K = 14,
     Q8K = 15,
     Bf16 = 30,
+    Mxfp4 = 39,
 }
 
 impl GgmlType {
@@ -39,6 +40,7 @@ impl GgmlType {
             14 => Ok(Self::Q6K),
             15 => Ok(Self::Q8K),
             30 => Ok(Self::Bf16),
+            39 => Ok(Self::Mxfp4),
             other => Err(FormatError::UnsupportedDtype(format!("ggml type {other}"))),
         }
     }
@@ -60,13 +62,20 @@ impl GgmlType {
             Self::Q6K => "Q6_K",
             Self::Q8K => "Q8_K",
             Self::Bf16 => "BF16",
+            Self::Mxfp4 => "MXFP4",
         }
     }
 
     /// Elements per quantization block (1 for dense types).
     pub fn block_size(self) -> usize {
         match self {
-            Self::Q8_0 | Self::Q8_1 | Self::Q4_0 | Self::Q4_1 | Self::Q5_0 | Self::Q5_1 => 32,
+            Self::Q8_0
+            | Self::Q8_1
+            | Self::Q4_0
+            | Self::Q4_1
+            | Self::Q5_0
+            | Self::Q5_1
+            | Self::Mxfp4 => 32,
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K => 256,
             Self::F32 | Self::F16 | Self::Bf16 => 1,
         }
@@ -89,6 +98,7 @@ impl GgmlType {
             Self::Q5K => 176,
             Self::Q6K => 210,
             Self::Q8K => 292,
+            Self::Mxfp4 => 17,
         }
     }
 
@@ -108,7 +118,14 @@ impl GgmlType {
     pub fn is_phase1(self) -> bool {
         matches!(
             self,
-            Self::F32 | Self::F16 | Self::Bf16 | Self::Q8_0 | Self::Q4K | Self::Q5K | Self::Q6K
+            Self::F32
+                | Self::F16
+                | Self::Bf16
+                | Self::Q8_0
+                | Self::Q4K
+                | Self::Q5K
+                | Self::Q6K
+                | Self::Mxfp4
         )
     }
 }

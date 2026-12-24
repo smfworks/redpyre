@@ -1,0 +1,32 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer St { float state[]; };
+layout(set = 0, binding = 1) readonly buffer Qb { float q[]; };
+layout(set = 0, binding = 2) readonly buffer Kb { float k[]; };
+layout(set = 0, binding = 3) readonly buffer Vb { float v[]; };
+layout(set = 0, binding = 4) readonly buffer Wb { float w[]; };
+layout(set = 0, binding = 5) buffer Yb { float y[]; };
+layout(push_constant) uniform PC {
+    uint n_tokens; uint qn; uint kn; uint vn; uint ksz; uint tok0;
+} pc;
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    uint channels = pc.qn + pc.kn + pc.vn;
+    if (c >= channels) return;
+    uint hist = pc.ksz - 1u;
+    uint end = min(pc.n_tokens, pc.tok0 + 32u);
+    for (uint tok = pc.tok0; tok < end; ++tok) {
+        float x;
+        if (c < pc.qn) x = q[tok * pc.qn + c];
+        else if (c < pc.qn + pc.kn) x = k[tok * pc.kn + (c - pc.qn)];
+        else x = v[tok * pc.vn + (c - pc.qn - pc.kn)];
+        float sum = 0.0;
+        for (uint t = 0u; t < hist; ++t) sum += state[t * channels + c] * w[c * pc.ksz + t];
+        sum += x * w[c * pc.ksz + hist];
+        y[tok * channels + c] = sum / (1.0 + exp(-sum));
+        if (hist > 0u) {
+            for (uint t = 0u; t + 1u < hist; ++t) state[t * channels + c] = state[(t + 1u) * channels + c];
+            state[(hist - 1u) * channels + c] = x;
+        }
+    }
+}

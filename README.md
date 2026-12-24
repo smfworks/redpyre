@@ -63,11 +63,32 @@ cargo clippy --workspace --all-targets
 ./target/release/redpyre verify --model model.gguf --backend vk
 ```
 
-Supported weights: GGUF `F32` / `F16` / `BF16` / `Q8_0` / `Q4_K` / `Q5_K` / `Q6_K`, Safetensors `F32` / `F16` / `BF16` (including sharded `model.safetensors.index.json` directories). Qwen3 / Qwen3-MoE per-head Q/K RMSNorm is applied before RoPE.
+Supported weights: GGUF `F32` / `F16` / `BF16` / `Q8_0` / `Q4_K` / `Q5_K` / `Q6_K` / `MXFP4`, Safetensors `F32` / `F16` / `BF16` (including sharded `model.safetensors.index.json` directories). Qwen3 / Qwen3-MoE per-head Q/K RMSNorm is applied before RoPE.
 
-Phase 1 attention is limited to 2048 tokens so the GQA shader stays within the
-Vulkan guaranteed 16 KiB of workgroup shared memory. Contexts past that limit
-return an error.
+NemoChonk Nano (`general.architecture = nemochonk`) loads from the ggml-org MXFP4 GGUF, including Tekken `tekken-num3` tokenization (BOS 1, EOS 2).
+
+```bash
+# Real checkpoint on Strix Halo
+./target/release/redpyre tokenize \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --prompt "What is the capital of France?" --chat --reasoning-effort high
+
+./target/release/redpyre run \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --prompt "What is the capital of France?" --max-tokens 64 --backend vk --chat --reasoning-effort high --dump-tokens
+
+./target/release/redpyre bench \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --pp 512 --tg 128 --backend vk
+
+./target/release/redpyre verify \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --prompt "Hello" --backend vk
+```
+
+Compare `--dump-tokens` output with the llama.cpp b13517 non-MTP greedy references. The factual chat prompt must start with input ids `[1, 36, 3745, 69242, ...]` and the first generated token is `[THINK]` (id 34). llama.cpp Vulkan on that machine measured about 569 tok/s prefill at 512 tokens and 32.3 tok/s decode.
+
+Vulkan decode records successive dispatches into one command buffer and submits when the host reads a buffer or a recorded buffer is dropped. Attention uses online softmax and is not capped at 2048 tokens.
 
 Mapped GGUF/Safetensors files must not be truncated or rewritten while loaded.
 

@@ -1,0 +1,14 @@
+#version 460
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Sb { float streams[]; };
+layout(set = 0, binding = 1) readonly buffer Xb { float x[]; };
+layout(push_constant) uniform PC { uint n_embd; uint hc; uint n_tokens; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint tok = gl_GlobalInvocationID.y;
+    uint nt = max(pc.n_tokens, 1u);
+    if (i >= pc.n_embd || tok >= nt) return;
+    float v = x[tok * pc.n_embd + i];
+    uint base = tok * pc.hc * pc.n_embd;
+    for (uint h = 0u; h < pc.hc; ++h) streams[base + h * pc.n_embd + i] = v;
+}
