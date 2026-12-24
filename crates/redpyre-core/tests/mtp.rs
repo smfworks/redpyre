@@ -133,6 +133,76 @@ fn gdp_and_kv_rollback_matches_serial_decode_for_partial_accept() {
     assert_eq!(spec.seq_len(), serial0.seq_len());
     assert_eq!(spec.last_hidden(), serial0.last_hidden());
 
+    // Checkpoint restore after a 3-token verify must match serial decode of the prefix.
+    let mut ckpt = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = ckpt.prefill(&prompt).unwrap();
+    ckpt.begin_verify_checkpoints(3).unwrap();
+    let trace = ckpt.forward_tokens_trace(&[t0, t1, reject]).unwrap();
+    ckpt.commit_verify_prefix(1, trace[1].1.clone()).unwrap();
+    assert_eq!(ckpt.seq_len(), serial_len);
+    assert_eq!(ckpt.last_hidden(), serial_hidden.as_slice());
+
+    let _ = std::fs::remove_file(base);
+}
+
+#[test]
+fn checkpoint_restore_n_tokens_9_matches_serial_prefix() {
+    let (base, _mtp) = temps("ckpt9");
+    let prompt = LoadedModel::load(&base)
+        .unwrap()
+        .tokenizer
+        .encode("ab")
+        .unwrap();
+    let mut serial = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let mut logits = serial.prefill(&prompt).unwrap();
+    let mut verify = Vec::new();
+    for _ in 0..9 {
+        let tok = redpyre_core::sample::argmax(&logits);
+        verify.push(tok);
+        logits = serial.forward_token(tok).unwrap();
+    }
+    // Keep the first 5 of 9 tokens (slot 4), matching draft_tokens = 8.
+    let mut prefix = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = prefix.prefill(&prompt).unwrap();
+    for &tok in verify.iter().take(5) {
+        let _ = prefix.forward_token(tok).unwrap();
+    }
+
+    let mut ckpt = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = ckpt.prefill(&prompt).unwrap();
+    ckpt.begin_verify_checkpoints(9).unwrap();
+    let trace = ckpt.forward_tokens_trace(&verify).unwrap();
+    ckpt.commit_verify_prefix(4, trace[4].1.clone()).unwrap();
+    assert_eq!(ckpt.seq_len(), prefix.seq_len());
+    assert_eq!(ckpt.last_hidden(), prefix.last_hidden());
+
+    if let Some(vk) = vulkan_or_skip() {
+        let mut serial_vk = Runtime::new(vk.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+        let mut logits = serial_vk.prefill(&prompt).unwrap();
+        let mut verify_vk = Vec::new();
+        for _ in 0..9 {
+            let tok = redpyre_core::sample::argmax(&logits);
+            verify_vk.push(tok);
+            logits = serial_vk.forward_token(tok).unwrap();
+        }
+        let mut prefix_vk = Runtime::new(vk.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+        let _ = prefix_vk.prefill(&prompt).unwrap();
+        for &tok in verify_vk.iter().take(5) {
+            let _ = prefix_vk.forward_token(tok).unwrap();
+        }
+        let mut ckpt_vk = Runtime::new(vk, LoadedModel::load(&base).unwrap(), 64).unwrap();
+        let _ = ckpt_vk.prefill(&prompt).unwrap();
+        ckpt_vk.begin_verify_checkpoints(9).unwrap();
+        let trace = ckpt_vk.forward_tokens_trace(&verify_vk).unwrap();
+        ckpt_vk
+            .commit_verify_prefix(4, trace[4].1.clone())
+            .unwrap();
+        assert_eq!(ckpt_vk.seq_len(), prefix_vk.seq_len());
+        for (a, b) in ckpt_vk.last_hidden().iter().zip(prefix_vk.last_hidden()) {
+            assert!((a - b).abs() < 2e-3, "vk checkpoint hidden mismatch {a} vs {b}");
+        }
+    }
+
     let _ = std::fs::remove_file(base);
 }
 
@@ -155,6 +225,17 @@ fn greedy_mtp_matches_non_mtp_tokens() {
     .unwrap();
     assert_eq!(plain.output_ids(), spec.output_ids());
     assert!(spec.mtp.is_some());
+    for draft in [1usize, 2, 3] {
+        let spec_k = generate_mtp(
+            cpu_backend(),
+            LoadedModel::load(&base).unwrap(),
+            &req,
+            Some(&mtp),
+            draft,
+        )
+        .unwrap();
+        assert_eq!(plain.output_ids(), spec_k.output_ids(), "draft {draft}");
+    }
     let _ = std::fs::remove_file(base);
     let _ = std::fs::remove_file(mtp);
 }
@@ -255,15 +336,48 @@ fn mtp_cache_len_stays_aligned_across_acceptance_regimes() {
     let logits = engine.prefill(&tokens).unwrap();
     assert_eq!(engine.mtp_cache_len(), Some(tokens.len() - 1));
     assert_eq!(engine.runtime.seq_len(), tokens.len());
-    let out = engine
-        .decode(logits, 6, SampleParams::greedy(), |_, _| Ok(true))
+
+    let p0 = redpyre_core::sample::argmax(&logits);
+    let mut serial = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = serial.prefill(&tokens).unwrap();
+    let g1 = redpyre_core::sample::argmax(&serial.forward_token(p0).unwrap());
+    let g2 = redpyre_core::sample::argmax(&serial.forward_token(g1).unwrap());
+
+    let n = engine
+        .verify_forced_drafts(p0, vec![(g1 + 1) % 128, (g2 + 1) % 128], SampleParams::greedy())
         .unwrap();
-    assert!(!out.is_empty());
-    // Last emitted token is not forwarded; MTP stays one behind the trunk.
+    assert_eq!(n, 0, "zero-accept draft");
     assert_eq!(
         engine.mtp_cache_len().unwrap() + 1,
         engine.runtime.seq_len()
     );
+
+    engine.reset().unwrap();
+    let logits = engine.prefill(&tokens).unwrap();
+    let p0 = redpyre_core::sample::argmax(&logits);
+    let n = engine
+        .verify_forced_drafts(p0, vec![g1, (g2 + 1) % 128], SampleParams::greedy())
+        .unwrap();
+    assert_eq!(n, 1, "partial-accept draft");
+    assert_eq!(
+        engine.mtp_cache_len().unwrap() + 1,
+        engine.runtime.seq_len()
+    );
+
+    engine.reset().unwrap();
+    let logits = engine.prefill(&tokens).unwrap();
+    let p0 = redpyre_core::sample::argmax(&logits);
+    let n = engine
+        .verify_forced_drafts(p0, vec![g1, g2], SampleParams::greedy())
+        .unwrap();
+    assert_eq!(n, 2, "full-accept draft");
+    assert_eq!(
+        engine.mtp_cache_len().unwrap() + 1,
+        engine.runtime.seq_len()
+    );
+    // reset() clears stats between regimes; the accepted counts above are the
+    // evidence that zero, partial, and full acceptance each occurred.
+    assert_eq!(engine.stats.full_accepts, 1);
     let _ = std::fs::remove_file(base);
     let _ = std::fs::remove_file(mtp);
 }

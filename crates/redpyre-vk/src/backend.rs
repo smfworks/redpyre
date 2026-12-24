@@ -100,6 +100,13 @@ const SHADER_TOPK_SERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk
 const SHADER_TOPK_SORT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_sort.spv"));
 const SHADER_GDP_DECODE_FRONT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gdp_decode_front.spv"));
+const SHADER_MV_MXFP4_BATCH: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/matvec_mxfp4_batch.spv"));
+const SHADER_MV_Q8_BATCH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q8_0_batch.spv"));
+const SHADER_GEMM_MXFP4_G_BATCH: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped_batch.spv"));
+const SHADER_GEMM_Q8_G_BATCH: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_grouped_batch.spv"));
 const SHADER_WRITE_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/write_rows.spv"));
 const SHADER_LN_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows.spv"));
 
@@ -184,7 +191,7 @@ impl AllocState {
             .record
             .lock()
             .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
-        if rec.recording && rec.dispatches >= 128 {
+        if rec.recording && rec.dispatches >= 512 {
             unsafe { self.submit_async(&mut rec) }?;
         }
         Ok(())
@@ -467,6 +474,10 @@ struct Pipelines {
     mqa_prefill: Pipe,
     write_rows: Pipe,
     ln_rows: Pipe,
+    mv_mxfp4_batch: Pipe,
+    mv_q8_batch: Pipe,
+    gemm_mxfp4_g_batch: Pipe,
+    gemm_q8_g_batch: Pipe,
 }
 
 struct Pipe {
@@ -840,6 +851,10 @@ impl VulkanBackend {
             mqa_prefill: create_pipe(&device, SHADER_MQA_PREFILL, 5, 28)?,
             write_rows: create_pipe(&device, SHADER_WRITE_ROWS, 2, 12)?,
             ln_rows: create_pipe(&device, SHADER_LN_ROWS, 4, 12)?,
+            mv_mxfp4_batch: create_pipe(&device, SHADER_MV_MXFP4_BATCH, 3, 16)?,
+            mv_q8_batch: create_pipe(&device, SHADER_MV_Q8_BATCH, 3, 16)?,
+            gemm_mxfp4_g_batch: create_pipe(&device, SHADER_GEMM_MXFP4_G_BATCH, 4, 16)?,
+            gemm_q8_g_batch: create_pipe(&device, SHADER_GEMM_Q8_G_BATCH, 4, 16)?,
         };
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
@@ -1149,7 +1164,7 @@ impl VulkanBackend {
             let bindings = buffers.len() as u32;
             let sets_live = self.alloc.sets_allocated.load(Ordering::SeqCst);
             let desc_live = self.alloc.descriptors_allocated.load(Ordering::SeqCst);
-            if rec.dispatches >= 128
+            if rec.dispatches >= 512
                 || sets_live + 1 >= self.alloc.pool_max_sets
                 || desc_live + bindings >= self.alloc.pool_descriptors
             {
@@ -1326,6 +1341,126 @@ impl VulkanBackend {
             .copied()
             .ok_or_else(|| HalError::Message("unknown Vulkan buffer".into()))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_small_batch(
+        &self,
+        kind: MatvecKind,
+        weights: WeightHandle,
+        byte_offset: usize,
+        x: &dyn Buffer,
+        y: &dyn Buffer,
+        n_tokens: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        let pipe = if kind == MatvecKind::Q8_0 {
+            &self.pipelines.mv_q8_batch
+        } else {
+            &self.pipelines.mv_mxfp4_batch
+        };
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&as_u32(rows, "small gemm rows")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(cols, "small gemm cols")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(byte_offset, "small gemm offset")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(n_tokens, "small gemm tokens")?.to_le_bytes());
+        self.dispatch(
+            pipe,
+            &[self.weight_buf(weights)?, self.lookup(x)?, self.lookup(y)?],
+            &[self.lookup(y)?],
+            &pc,
+            as_u32(rows, "small gemm rows")?,
+            1,
+            1,
+        )
+    }
+
+    fn copy_transfer(
+        &self,
+        src: &dyn Buffer,
+        src_off: usize,
+        dst: &dyn Buffer,
+        dst_off: usize,
+        n: usize,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let src_buf = self.lookup(src)?;
+        let dst_buf = self.lookup(dst)?;
+        unsafe {
+            let mut rec = self
+                .alloc
+                .record
+                .lock()
+                .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
+            if rec.dispatches >= 512 {
+                drop(rec);
+                self.alloc.submit_budget()?;
+                rec = self
+                    .alloc
+                    .record
+                    .lock()
+                    .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
+            }
+            if !rec.recording {
+                self.device
+                    .reset_command_buffer(rec.cmd(), vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| HalError::Message(format!("reset cmd: {e}")))?;
+                let begin = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                self.device
+                    .begin_command_buffer(rec.cmd(), &begin)
+                    .map_err(|e| HalError::Message(format!("begin cmd: {e}")))?;
+                rec.recording = true;
+            }
+            if src_buf == dst_buf {
+                let src_end = src_off.saturating_add(n);
+                let dst_end = dst_off.saturating_add(n);
+                if src_off < dst_end && dst_off < src_end {
+                    return Err(HalError::Shape(
+                        "overlapping copy_slice on the same buffer".into(),
+                    ));
+                }
+            }
+            let barrier_to_xfer = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(
+                    vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                );
+            self.device.cmd_pipeline_barrier(
+                rec.cmd(),
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[barrier_to_xfer],
+                &[],
+                &[],
+            );
+            let region = vk::BufferCopy::default()
+                .src_offset((src_off * 4) as u64)
+                .dst_offset((dst_off * 4) as u64)
+                .size((n * 4) as u64);
+            self.device
+                .cmd_copy_buffer(rec.cmd(), src_buf, dst_buf, &[region]);
+            let barrier_to_compute = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            self.device.cmd_pipeline_barrier(
+                rec.cmd(),
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[barrier_to_compute],
+                &[],
+                &[],
+            );
+            rec.pending_reads.clear();
+            rec.pending_writes.clear();
+            rec.dispatches = rec.dispatches.saturating_add(1);
+            Ok(())
+        }
+    }
 }
 
 impl Drop for VulkanBackend {
@@ -1424,6 +1559,10 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.mqa_prefill);
             destroy_pipe(&self.device, &self.pipelines.write_rows);
             destroy_pipe(&self.device, &self.pipelines.ln_rows);
+            destroy_pipe(&self.device, &self.pipelines.mv_mxfp4_batch);
+            destroy_pipe(&self.device, &self.pipelines.mv_q8_batch);
+            destroy_pipe(&self.device, &self.pipelines.gemm_mxfp4_g_batch);
+            destroy_pipe(&self.device, &self.pipelines.gemm_q8_g_batch);
         }
     }
 }
@@ -1982,6 +2121,12 @@ impl ComputeBackend for VulkanBackend {
     ) -> Result<()> {
         if n_tokens <= 1 && count.is_none() {
             return self.matvec_at(kind, weights, byte_offset, x, y, rows, cols);
+        }
+        if (2..=8).contains(&n_tokens)
+            && count.is_none()
+            && matches!(kind, MatvecKind::Q8_0 | MatvecKind::Mxfp4)
+        {
+            return self.gemm_small_batch(kind, weights, byte_offset, x, y, n_tokens, rows, cols);
         }
         match kind {
             MatvecKind::Q8_0 | MatvecKind::Mxfp4 => {
@@ -3076,19 +3221,7 @@ impl ComputeBackend for VulkanBackend {
         dst_off: usize,
         n: usize,
     ) -> Result<()> {
-        let mut pc = Vec::new();
-        pc.extend_from_slice(&(src_off as u32).to_le_bytes());
-        pc.extend_from_slice(&(dst_off as u32).to_le_bytes());
-        pc.extend_from_slice(&(n as u32).to_le_bytes());
-        self.dispatch(
-            &self.pipelines.copy_slice,
-            &[self.lookup(src)?, self.lookup(dst)?],
-            &[],
-            &pc,
-            n.div_ceil(64) as u32,
-            1,
-            1,
-        )
+        self.copy_transfer(src, src_off, dst, dst_off, n)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3362,6 +3495,31 @@ impl ComputeBackend for VulkanBackend {
                 if expert_coop { "expert_coop" } else { "scalar" },
                 if self.pipelines.gemm_coop { "coop" } else { "fallback" },
                 u8::from(expert_coop)
+            );
+        }
+        if n_tokens <= 64 && matches!(kind, MatvecKind::Mxfp4 | MatvecKind::Q8_0) {
+            let pipe = if kind == MatvecKind::Mxfp4 {
+                &self.pipelines.gemm_mxfp4_g_batch
+            } else {
+                &self.pipelines.gemm_q8_g_batch
+            };
+            let mut pc: Vec<u8> = Vec::new();
+            for v in [n_tokens, rows, cols, stride_units] {
+                pc.extend_from_slice(&as_u32(v, "grouped batch gemm")?.to_le_bytes());
+            }
+            return self.dispatch(
+                pipe,
+                &[
+                    self.weight_buf(weights)?,
+                    self.lookup(x)?,
+                    self.lookup(y)?,
+                    self.lookup(expert)?,
+                ],
+                &[self.lookup(y)?],
+                &pc,
+                as_u32(rows, "grouped batch rows")?,
+                1,
+                1,
             );
         }
         if expert_coop {
@@ -3734,6 +3892,149 @@ impl ComputeBackend for VulkanBackend {
                 mark.elapsed().as_secs_f64() * 1000.0
             );
         }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdp_prefill_record(
+        &self,
+        conv: &dyn Buffer,
+        ssm: &dyn Buffer,
+        q: &dyn Buffer,
+        k: &dyn Buffer,
+        v: &dyn Buffer,
+        alpha: &dyn Buffer,
+        beta: &dyn Buffer,
+        gate: &dyn Buffer,
+        conv_w: &dyn Buffer,
+        dt: &dyn Buffer,
+        a: &dyn Buffer,
+        norm: &dyn Buffer,
+        conv_tmp: &dyn Buffer,
+        gated: &dyn Buffer,
+        n_tokens: usize,
+        heads: usize,
+        dim: usize,
+        vdim: usize,
+        ranks: usize,
+        conv_k: usize,
+        decay_min: f32,
+        eps: f32,
+        rms_eps: f32,
+        conv_ckpt: Option<&dyn Buffer>,
+        ssm_ckpt: Option<&dyn Buffer>,
+        conv_n: usize,
+        ssm_n: usize,
+    ) -> Result<bool> {
+        if conv_ckpt.is_none() || ssm_ckpt.is_none() || n_tokens == 0 {
+            return self.gdp_prefill(
+                conv, ssm, q, k, v, alpha, beta, gate, conv_w, dt, a, norm, conv_tmp, gated,
+                n_tokens, heads, dim, vdim, ranks, conv_k, decay_min, eps, rms_eps,
+            );
+        }
+        // Checkpoints were requested: never fall back to an unrecorded prefill.
+        // Record every token slot, including n_tokens > 8 (draft_tokens >= 8).
+        if dim > 128 || vdim > 128 {
+            return Ok(false);
+        }
+        let conv_ckpt = conv_ckpt.unwrap();
+        let ssm_ckpt = ssm_ckpt.unwrap();
+        let qn = heads * dim;
+        let kn = ranks * heads * dim;
+        let vn = ranks * heads * vdim;
+        let channels = qn + kn + vn;
+        for t in 0..n_tokens {
+            let mut pc = Vec::new();
+            for v in [t + 1, qn, kn, vn, conv_k, t] {
+                pc.extend_from_slice(&as_u32(v, "gdp conv ckpt")?.to_le_bytes());
+            }
+            self.dispatch(
+                &self.pipelines.gdp_conv,
+                &[
+                    self.lookup(conv)?,
+                    self.lookup(q)?,
+                    self.lookup(k)?,
+                    self.lookup(v)?,
+                    self.lookup(conv_w)?,
+                    self.lookup(conv_tmp)?,
+                ],
+                &[],
+                &pc,
+                channels.div_ceil(64) as u32,
+                1,
+                1,
+            )?;
+            self.copy_slice(conv, 0, conv_ckpt, t * conv_n, conv_n)?;
+        }
+        let mut pc = Vec::new();
+        for val in [n_tokens, heads, dim, vdim, ranks] {
+            pc.extend_from_slice(&as_u32(val, "gdp prep")?.to_le_bytes());
+        }
+        pc.extend_from_slice(&eps.to_le_bytes());
+        let gx = heads + ranks * heads + ranks * heads;
+        self.dispatch(
+            &self.pipelines.gdp_prep,
+            &[
+                self.lookup(conv_tmp)?,
+                self.lookup(q)?,
+                self.lookup(k)?,
+                self.lookup(v)?,
+            ],
+            &[],
+            &pc,
+            gx as u32,
+            n_tokens as u32,
+            1,
+        )?;
+        self.softplus_decay(alpha, dt, a, n_tokens * heads, decay_min)?;
+        let (pipe, gy) = if dim == 128 {
+            (&self.pipelines.gdp_scan, 4u32)
+        } else {
+            (&self.pipelines.gdp_scan_generic, 1u32)
+        };
+        for t in 0..n_tokens {
+            let mut pc = Vec::new();
+            for val in [t + 1, heads, dim, vdim, ranks, t] {
+                pc.extend_from_slice(&as_u32(val, "gdp scan ckpt")?.to_le_bytes());
+            }
+            self.dispatch(
+                pipe,
+                &[
+                    self.lookup(ssm)?,
+                    self.lookup(q)?,
+                    self.lookup(k)?,
+                    self.lookup(v)?,
+                    self.lookup(alpha)?,
+                    self.lookup(beta)?,
+                    self.lookup(conv_tmp)?,
+                ],
+                &[],
+                &pc,
+                heads as u32,
+                gy,
+                1,
+            )?;
+            self.copy_slice(ssm, 0, ssm_ckpt, t * ssm_n, ssm_n)?;
+        }
+        pc.clear();
+        for val in [n_tokens, heads, dim, vdim] {
+            pc.extend_from_slice(&as_u32(val, "gdp post")?.to_le_bytes());
+        }
+        pc.extend_from_slice(&rms_eps.to_le_bytes());
+        self.dispatch(
+            &self.pipelines.gdp_post,
+            &[
+                self.lookup(conv_tmp)?,
+                self.lookup(gate)?,
+                self.lookup(norm)?,
+                self.lookup(gated)?,
+            ],
+            &[],
+            &pc,
+            heads as u32,
+            n_tokens as u32,
+            1,
+        )?;
         Ok(true)
     }
 

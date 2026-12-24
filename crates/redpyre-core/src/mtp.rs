@@ -405,6 +405,46 @@ impl MtpRuntime {
         if hidden.len() < self.weights.n_embd {
             return Err(error_map("MTP hidden state is shorter than n_embd"));
         }
+        self.cache.scratch.h.write_f32(&hidden[..self.weights.n_embd])?;
+        self.forward_loaded(backend, base, embed_h, lm_head_h, token, read_logits)
+    }
+
+    /// MTP step that copies NextN `h` from a device buffer instead of the host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_hidden_buf(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        base: &LoadedModel,
+        embed_h: WeightHandle,
+        lm_head_h: WeightHandle,
+        hidden: &dyn redpyre_hal::Buffer,
+        hidden_off: usize,
+        token: u32,
+        read_logits: bool,
+    ) -> Result<Vec<f32>> {
+        backend.copy_slice(
+            hidden,
+            hidden_off,
+            self.cache.scratch.h.as_ref(),
+            0,
+            self.weights.n_embd,
+        )?;
+        self.forward_loaded(backend, base, embed_h, lm_head_h, token, read_logits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_loaded(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        base: &LoadedModel,
+        embed_h: WeightHandle,
+        lm_head_h: WeightHandle,
+        token: u32,
+        read_logits: bool,
+    ) -> Result<Vec<f32>> {
+        if self.cache.len >= self.cache.max_seq {
+            return Err(HalError::Shape("MTP context overflow".into()));
+        }
         let n_embd = self.weights.n_embd;
         let n_vocab = self.weights.n_vocab.max(base.config.n_vocab);
         let embed_kind = if self.shared_embed {
@@ -425,7 +465,6 @@ impl MtpRuntime {
             n_embd,
             n_vocab,
         )?;
-        self.cache.scratch.h.write_f32(&hidden[..n_embd])?;
         backend.rmsnorm_buf(
             self.cache.scratch.e.as_ref(),
             self.bound.enorm.as_ref(),
@@ -440,12 +479,20 @@ impl MtpRuntime {
             n_embd,
             self.weights.cfg.rms_eps,
         )?;
-        let mut cat = vec![0.0f32; n_embd * 2];
-        let e = self.cache.scratch.e.as_f32_slice()?;
-        let h = self.cache.scratch.h.as_f32_slice()?;
-        cat[..n_embd].copy_from_slice(&e[..n_embd]);
-        cat[n_embd..].copy_from_slice(&h[..n_embd]);
-        self.cache.scratch.cat.write_f32(&cat)?;
+        backend.copy_slice(
+            self.cache.scratch.e.as_ref(),
+            0,
+            self.cache.scratch.cat.as_ref(),
+            0,
+            n_embd,
+        )?;
+        backend.copy_slice(
+            self.cache.scratch.h.as_ref(),
+            0,
+            self.cache.scratch.cat.as_ref(),
+            n_embd,
+            n_embd,
+        )?;
         backend.matvec_at(
             self.weights.eh_proj.kind,
             self.bound.eh_proj.h(),
@@ -510,6 +557,10 @@ impl MtpRuntime {
             n_embd,
             self.weights.cfg.rms_eps,
         )?;
+        self.cache.len += 1;
+        if !read_logits {
+            return Ok(Vec::new());
+        }
         self.last_hidden = self
             .cache
             .scratch
@@ -518,10 +569,6 @@ impl MtpRuntime {
             .into_iter()
             .take(n_embd)
             .collect();
-        self.cache.len += 1;
-        if !read_logits {
-            return Ok(Vec::new());
-        }
         let head_kind = if self.shared_head {
             base.lm_head.kind
         } else {

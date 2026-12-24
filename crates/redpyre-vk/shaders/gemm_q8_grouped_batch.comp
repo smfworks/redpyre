@@ -1,0 +1,80 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_basic : require
+
+// Small packed-token Q8_0 expert GEMM. Packed rows are expert-sorted, so each
+// thread dequantizes a weight block once per expert run.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Eb { float expert[]; };
+layout(push_constant) uniform PC {
+    uint n_tokens;
+    uint rows;
+    uint cols;
+    uint stride;
+} pc;
+
+shared float partial[32];
+
+uint load_u16(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo & 0xFFFFu;
+    if (shift == 16u) return lo >> 16u;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return ((lo >> shift) | (hi << (32u - shift))) & 0xFFFFu;
+}
+uint load_u32(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    if (row >= pc.rows) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint n_tok = min(pc.n_tokens, 64u);
+    uint n_blocks = pc.cols / 32u;
+    float acc[64];
+    for (uint t = 0u; t < 64u; ++t) acc[t] = 0.0;
+    for (uint b = tid; b < n_blocks; b += 32u) {
+        uint loaded = 0xFFFFFFFFu;
+        float wv[32];
+        for (uint tok = 0u; tok < n_tok; ++tok) {
+            uint expert_id = uint(expert[tok]);
+            if (expert_id != loaded) {
+                uint row_off = expert_id * pc.stride + row * n_blocks * 34u;
+                uint base = row_off + b * 34u;
+                float d = unpackHalf2x16(load_u16(base)).x;
+                for (uint i = 0u; i < 32u; i += 4u) {
+                    uint packed = load_u32(base + 2u + i);
+                    wv[i] = d * float(bitfieldExtract(int(packed), 0, 8));
+                    wv[i + 1u] = d * float(bitfieldExtract(int(packed), 8, 8));
+                    wv[i + 2u] = d * float(bitfieldExtract(int(packed), 16, 8));
+                    wv[i + 3u] = d * float(bitfieldExtract(int(packed), 24, 8));
+                }
+                loaded = expert_id;
+            }
+            uint x0 = tok * pc.cols + b * 32u;
+            for (uint i = 0u; i < 32u; ++i) acc[tok] += wv[i] * x[x0 + i];
+        }
+    }
+    for (uint tok = 0u; tok < n_tok; ++tok) {
+        float sum = subgroupAdd(acc[tok]);
+        if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = sum;
+        barrier();
+        if (tid == 0u) {
+            float total = 0.0;
+            for (uint s = 0u; s < gl_NumSubgroups; ++s) total += partial[s];
+            y[tok * pc.rows + row] = total;
+        }
+        barrier();
+    }
+}

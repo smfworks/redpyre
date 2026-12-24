@@ -1,5 +1,6 @@
 use redpyre_core::chat::{
-    flatten_content, parse_messages, render_nemochonk_chat, ChatTemplateKwargs,
+    encode_nemochonk_chat, flatten_content, parse_messages, render_nemochonk_chat,
+    ChatTemplateKwargs,
 };
 use redpyre_core::fixture::write_tiny_nemochonk_http_gguf;
 use redpyre_core::sample::SampleParams;
@@ -142,13 +143,87 @@ async fn oversized_body_is_413() {
     let (addr, handle) = bind_ephemeral(c).await.unwrap();
     let base = format!("http://{addr}");
     let big = "x".repeat(256);
-    let (status, _) = client()
+    let (status, body) = client()
         .post_raw(
             &format!("{base}/v1/completions"),
             &format!("{{\"prompt\":\"{big}\"}}"),
         )
         .await;
     assert_eq!(status, 413);
+    let err: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    assert!(err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("max-request-bytes"));
+
+    let (status, body) = client()
+        .post_chunked(
+            &format!("{base}/v1/completions"),
+            &format!("{{\"prompt\":\"{big}\"}}"),
+        )
+        .await;
+    assert_eq!(status, 413);
+    let err: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(err["error"]["type"], "invalid_request_error");
+    handle.abort();
+    let _ = std::fs::remove_file(model);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_ok_during_generation() {
+    let (model, base, handle) = start("health-gen").await;
+    let base2 = base.clone();
+    let gen = std::thread::spawn(move || {
+        let body = json!({"prompt": "ab", "max_tokens": 24, "temperature": 0.0});
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async { client().post_json(&format!("{base2}/v1/completions"), &body).await })
+    });
+    let mut saw_ok = false;
+    while !gen.is_finished() {
+        let health: Value = client().get(&format!("{base}/health")).await;
+        if health["status"] == "ok" {
+            saw_ok = true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    if !saw_ok {
+        let health: Value = client().get(&format!("{base}/health")).await;
+        saw_ok = health["status"] == "ok";
+    }
+    let generated = gen.join().unwrap();
+    assert!(saw_ok, "/health never returned ok during generation");
+    assert_eq!(generated["object"], "text_completion");
+    handle.abort();
+    let _ = std::fs::remove_file(model);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_stop_holdback() {
+    let (model, base, handle) = start("stop-hold").await;
+    let plain: Value = client()
+        .post_json(
+            &format!("{base}/v1/completions"),
+            &json!({"prompt": "ab", "max_tokens": 6, "temperature": 0.0}),
+        )
+        .await;
+    let text = plain["choices"][0]["text"].as_str().unwrap().to_string();
+    assert!(text.len() >= 2, "{text}");
+    let stop = text.chars().rev().take(2).collect::<String>().chars().rev().collect::<String>();
+    let stream = client()
+        .post_text(
+            &format!("{base}/v1/completions"),
+            &json!({"prompt": "ab", "max_tokens": 6, "temperature": 0.0, "stream": true, "stop": stop}),
+        )
+        .await;
+    assert!(stream.contains("data: [DONE]"));
+    assert!(
+        !stream.contains(&stop),
+        "stop sequence leaked into SSE stream: {stream}"
+    );
     handle.abort();
     let _ = std::fs::remove_file(model);
 }
@@ -204,6 +279,100 @@ fn chat_template_multiturn_and_parts() {
     .unwrap();
     assert_eq!(parts, "Hello\n\nworld");
 
+    let think_ids = encode_nemochonk_chat(
+        &{
+            let mut tok = redpyre_core::tokenizer::Tokenizer::from_tokens(vec![
+                "<unk>".into(),
+                "<s>".into(),
+                "</s>".into(),
+                "[THINK]".into(),
+                "[/THINK]".into(),
+                "[INST]".into(),
+                "[/INST]".into(),
+                "[MODEL_SETTINGS]".into(),
+                "[/MODEL_SETTINGS]".into(),
+                "a".into(),
+                "b".into(),
+            ]);
+            tok.add_bos = false;
+            tok
+        },
+        &parse_messages(&json!([{
+            "role": "assistant",
+            "content": [{"type": "thinking", "thinking": "ab", "closed": true}]
+        }]))
+        .unwrap(),
+        &ChatTemplateKwargs::default(),
+    )
+    .unwrap();
+    assert!(think_ids.contains(&3), "thinking parts must emit [THINK] id");
+    assert!(think_ids.contains(&4), "thinking parts must emit [/THINK] id");
+
+    let role_tok = {
+        let mut tok = redpyre_core::tokenizer::Tokenizer::from_tokens(vec![
+            "<unk>".into(),
+            "<s>".into(),
+            "</s>".into(),
+            "[THINK]".into(),
+            "[/THINK]".into(),
+            "[INST]".into(),
+            "[/INST]".into(),
+            "[MODEL_SETTINGS]".into(),
+            "[/MODEL_SETTINGS]".into(),
+            "[SYSTEM_PROMPT]".into(),
+            "[/SYSTEM_PROMPT]".into(),
+            "a".into(),
+            "b".into(),
+            "{".into(),
+            "}".into(),
+            "\"".into(),
+            ":".into(),
+            " ".into(),
+            "r".into(),
+            "e".into(),
+            "s".into(),
+            "o".into(),
+            "n".into(),
+            "i".into(),
+            "g".into(),
+            "_".into(),
+            "f".into(),
+            "t".into(),
+            "h".into(),
+            "l".into(),
+            "w".into(),
+            "x".into(),
+            "m".into(),
+        ]);
+        tok.add_bos = false;
+        tok
+    };
+    let user_ids = encode_nemochonk_chat(
+        &role_tok,
+        &parse_messages(&json!([{
+            "role": "user",
+            "content": [{"type": "thinking", "thinking": "ab", "closed": true}]
+        }]))
+        .unwrap(),
+        &ChatTemplateKwargs::default(),
+    )
+    .unwrap();
+    assert!(
+        !user_ids.contains(&3) && !user_ids.contains(&4),
+        "user thinking parts must not emit THINK control ids: {user_ids:?}"
+    );
+    let assistant_ids = encode_nemochonk_chat(
+        &role_tok,
+        &parse_messages(&json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "ab", "closed": true}]}
+        ]))
+        .unwrap(),
+        &ChatTemplateKwargs::default(),
+    )
+    .unwrap();
+    assert!(assistant_ids.contains(&3) && assistant_ids.contains(&4));
+
     let think = render_nemochonk_chat(
         &parse_messages(&json!([{"role":"user","content":"ab"}])).unwrap(),
         &ChatTemplateKwargs {
@@ -252,6 +421,10 @@ mod reqwest_lite {
         pub async fn post_raw(&self, url: &str, body: &str) -> (u16, String) {
             request("POST", url, Some(body))
         }
+
+        pub async fn post_chunked(&self, url: &str, body: &str) -> (u16, String) {
+            request_chunked(url, body)
+        }
     }
 
     fn request(method: &str, url: &str, body: Option<&str>) -> (u16, String) {
@@ -280,6 +453,31 @@ mod reqwest_lite {
         // Chunked transfer: strip chunk sizes if present.
         let body = decode_chunked(&body);
         (status, body)
+    }
+
+    fn request_chunked(url: &str, body: &str) -> (u16, String) {
+        let url = url.strip_prefix("http://").unwrap();
+        let (host, path) = url.split_once('/').unwrap();
+        let path = format!("/{path}");
+        let mut stream = TcpStream::connect(host).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        (status, decode_chunked(&body))
     }
 
     fn decode_chunked(body: &str) -> String {

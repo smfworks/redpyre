@@ -12,6 +12,9 @@ pub struct MtpStats {
     pub drafted: u64,
     pub accepted: u64,
     pub steps: u64,
+    pub zero_accepts: u64,
+    pub partial_accepts: u64,
+    pub full_accepts: u64,
 }
 
 impl MtpStats {
@@ -70,19 +73,32 @@ impl SpeculativeEngine {
         if self.mtp.is_none() {
             return self.runtime.prefill(tokens);
         }
-        let (logits, hiddens) = self.runtime.forward_tokens_hiddens(tokens)?;
-        if let Some(mtp) = &mut self.mtp {
-            mtp.reset()?;
-            for i in 0..tokens.len().saturating_sub(1) {
-                mtp.forward(
-                    self.runtime.backend.as_ref(),
-                    &self.runtime.model,
-                    self.runtime.embed_handle(),
-                    self.runtime.lm_head_handle(),
-                    &hiddens[i],
-                    tokens[i + 1],
-                    false,
-                )?;
+        // Materialize prompt hiddens on device once, then prime MTP without
+        // per-token host readbacks.
+        let logits = self.runtime.prefill(tokens)?;
+        if self.mtp.is_some() {
+            let n = self.runtime.materialize_batch_hiddens()?;
+            let n_embd = self.runtime.model.config.n_embd;
+            let embed_h = self.runtime.embed_handle();
+            let lm_head_h = self.runtime.lm_head_handle();
+            if let Some(mtp) = self.mtp.as_mut() {
+                mtp.reset()?;
+                for i in 0..tokens.len().saturating_sub(1) {
+                    if i >= n {
+                        return Err(error_map("MTP prime index exceeds prompt batch"));
+                    }
+                    let hidden = self.runtime.batch_hidden_buffer()?;
+                    mtp.forward_hidden_buf(
+                        self.runtime.backend.as_ref(),
+                        &self.runtime.model,
+                        embed_h,
+                        lm_head_h,
+                        hidden,
+                        i * n_embd,
+                        tokens[i + 1],
+                        false,
+                    )?;
+                }
             }
         }
         Ok(logits)
@@ -142,20 +158,23 @@ impl SpeculativeEngine {
             let mut verify = Vec::with_capacity(1 + drafts.tokens.len());
             verify.push(pending);
             verify.extend_from_slice(&drafts.tokens);
-            self.runtime.snapshot_state()?;
+            self.runtime.begin_verify_checkpoints(verify.len())?;
             let trace = self.runtime.forward_tokens_trace(&verify)?;
             let accepted = verify_drafts(&trace, &drafts, &sample, &mut sampler)?;
             self.stats.accepted += accepted.n_accepted as u64;
-
-            let commit = 1 + accepted.n_accepted;
-            let hiddens = if accepted.n_accepted == drafts.tokens.len() {
-                // Full acceptance: the verify batch already committed every token.
-                trace.iter().map(|t| t.1.clone()).collect::<Vec<_>>()
+            if accepted.n_accepted == 0 {
+                self.stats.zero_accepts += 1;
+            } else if accepted.n_accepted == drafts.tokens.len() {
+                self.stats.full_accepts += 1;
             } else {
-                self.runtime.rollback_state()?;
-                let (_last, hs) = self.runtime.forward_tokens_hiddens(&verify[..commit])?;
-                hs
-            };
+                self.stats.partial_accepts += 1;
+            }
+
+            // Restore the recurrent checkpoint for the accepted prefix. Full,
+            // partial, and zero acceptance all skip the second trunk pass.
+            let hiddens: Vec<Vec<f32>> = trace.iter().map(|t| t.1.clone()).collect();
+            self.runtime
+                .commit_verify_prefix(accepted.n_accepted, hiddens[accepted.n_accepted].clone())?;
             self.sync_mtp(&hidden, pending, &verify, &hiddens, accepted.n_accepted)?;
 
             for tok in drafts.tokens.iter().take(accepted.n_accepted) {
@@ -172,6 +191,50 @@ impl SpeculativeEngine {
             pending = accepted.next_token;
         }
         Ok(generated)
+    }
+
+    /// Run one verification step with caller-supplied draft tokens. Used by tests
+    /// to force zero, partial, and full acceptance.
+    pub fn verify_forced_drafts(
+        &mut self,
+        pending: u32,
+        draft_tokens: Vec<u32>,
+        sample: SampleParams,
+    ) -> Result<usize> {
+        let mut sampler = Sampler::new(sample.clone());
+        if let Some(mtp) = &mut self.mtp {
+            mtp.snapshot()?;
+        }
+        let hidden = self.runtime.last_hidden().to_vec();
+        let mut dists = Vec::with_capacity(draft_tokens.len());
+        for _ in &draft_tokens {
+            dists.push(Vec::new());
+        }
+        let drafts = Draft {
+            tokens: draft_tokens,
+            dists,
+        };
+        self.stats.drafted += drafts.tokens.len() as u64;
+        self.stats.steps += 1;
+        let mut verify = Vec::with_capacity(1 + drafts.tokens.len());
+        verify.push(pending);
+        verify.extend_from_slice(&drafts.tokens);
+        self.runtime.begin_verify_checkpoints(verify.len())?;
+        let trace = self.runtime.forward_tokens_trace(&verify)?;
+        let accepted = verify_drafts(&trace, &drafts, &sample, &mut sampler)?;
+        self.stats.accepted += accepted.n_accepted as u64;
+        if accepted.n_accepted == 0 {
+            self.stats.zero_accepts += 1;
+        } else if accepted.n_accepted == drafts.tokens.len() {
+            self.stats.full_accepts += 1;
+        } else {
+            self.stats.partial_accepts += 1;
+        }
+        let hiddens: Vec<Vec<f32>> = trace.iter().map(|t| t.1.clone()).collect();
+        self.runtime
+            .commit_verify_prefix(accepted.n_accepted, hiddens[accepted.n_accepted].clone())?;
+        self.sync_mtp(&hidden, pending, &verify, &hiddens, accepted.n_accepted)?;
+        Ok(accepted.n_accepted)
     }
 
     fn sync_mtp(
