@@ -4,9 +4,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_KHR_shader_subgroup_basic : require
 
-// One expert, 64 rows, and one 32-token chunk of that expert's packed run.
+// One expert, 64 rows, and one 64-token chunk of that expert's packed run.
 // Four wave32 subgroups share the decoded Q8_0 panel. K advances by one
 // 32-value block. Shared rows are padded to 40 halves. Accumulation is FP32.
+// Shared memory: tile_a 5120 B + tile_b 5120 B + tile_c 4096 B = 14336 B.
 
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
@@ -22,7 +23,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint TILE_ROW = 64u;
-const uint TILE_TOK = 32u;
+const uint TILE_TOK = 64u;
 const uint KPAD = 40u;
 shared float16_t tile_a[TILE_TOK * KPAD];
 shared float16_t tile_b[TILE_ROW * KPAD];
@@ -88,18 +89,23 @@ void main() {
             }
             tile_a[local * KPAD + k] = float16_t(xv);
         }
-        for (uint i = tid; i < TILE_ROW * 32u; i += 128u) {
-            uint row = tile_row + i / 32u;
-            uint k = i % 32u;
-            float wv = 0.0;
+        // One thread owns one output row and dequantizes a whole Q8_0 block.
+        if (tid < TILE_ROW) {
+            uint row = tile_row + tid;
+            uint dst = tid * KPAD;
             if (row < pc.rows) {
                 uint base = expert * pc.stride + row * n_blocks * 34u + b * 34u;
                 float d = unpackHalf2x16(load_u16(base)).x;
-                uint packed = load_u32(base + 2u + (k & ~3u));
-                int q = bitfieldExtract(int(packed), int((k & 3u) * 8u), 8);
-                wv = d * float(q);
+                for (uint k = 0u; k < 32u; k += 4u) {
+                    uint packed = load_u32(base + 2u + k);
+                    tile_b[dst + k] = float16_t(d * float(bitfieldExtract(int(packed), 0, 8)));
+                    tile_b[dst + k + 1u] = float16_t(d * float(bitfieldExtract(int(packed), 8, 8)));
+                    tile_b[dst + k + 2u] = float16_t(d * float(bitfieldExtract(int(packed), 16, 8)));
+                    tile_b[dst + k + 3u] = float16_t(d * float(bitfieldExtract(int(packed), 24, 8)));
+                }
+            } else {
+                for (uint k = 0u; k < 32u; ++k) tile_b[dst + k] = float16_t(0.0);
             }
-            tile_b[(i / 32u) * KPAD + k] = float16_t(wv);
         }
         barrier();
         mma_tile(0u, row_base, 0u, acc0);

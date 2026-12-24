@@ -538,6 +538,7 @@ pub struct VulkanBackend {
     moe_pack_cookie: Mutex<Option<usize>>,
     moe_pack_tokens: Mutex<usize>,
     moe_pack_experts: Mutex<usize>,
+    moe_pack_prompt: Mutex<usize>,
     mqa_scores: Mutex<Option<Box<dyn Buffer>>>,
     mqa_indices: Mutex<Option<Box<dyn Buffer>>>,
     topk_taken: Mutex<Option<Box<dyn Buffer>>>,
@@ -1095,6 +1096,7 @@ impl VulkanBackend {
             moe_pack_cookie: Mutex::new(None),
             moe_pack_tokens: Mutex::new(0),
             moe_pack_experts: Mutex::new(0),
+            moe_pack_prompt: Mutex::new(0),
             mqa_scores: Mutex::new(None),
             mqa_indices: Mutex::new(None),
             topk_taken: Mutex::new(None),
@@ -3612,6 +3614,12 @@ impl ComputeBackend for VulkanBackend {
             .moe_pack_experts
             .lock()
             .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? = n_expert;
+        // Each prompt token selects an expert at most once, so the packed run
+        // for any expert is at most `n_tokens` long.
+        *self
+            .moe_pack_prompt
+            .lock()
+            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? = n_tokens;
         Ok(())
     }
 
@@ -3656,6 +3664,10 @@ impl ComputeBackend for VulkanBackend {
             .moe_pack_experts
             .lock()
             .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))?;
+        let packed_prompt = *self
+            .moe_pack_prompt
+            .lock()
+            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))?;
         let weight_bytes = if matches!(kind, MatvecKind::Mxfp4 | MatvecKind::Q8_0) {
             self.weight_nbytes(weights)?
         } else {
@@ -3667,10 +3679,14 @@ impl ComputeBackend for VulkanBackend {
                 && weight_bytes.is_multiple_of(stride)
                 && packed_experts > 0
                 && weight_bytes / stride == packed_experts);
+        // `n_tokens` here is packed rows (`prompt * n_expert_used`). Gate on
+        // average tokens per expert so a 22-token prompt with 128 experts stays
+        // off the cooperative path. Trace and dispatch share this boolean.
         let packed_ready = packed_cookie == Some(expert.cookie())
             && packed_tokens == n_tokens
             && packed_experts > 0
             && n_tokens > 64
+            && n_tokens >= packed_experts.saturating_mul(8)
             && cols > 0
             && cols.is_multiple_of(32)
             && stride > 0
@@ -3743,6 +3759,14 @@ impl ComputeBackend for VulkanBackend {
             } else {
                 self.pipelines.gemm_q8_g_coop.as_ref().unwrap()
             };
+            // Bound z by prompt tokens when the pack recorded them. A packed
+            // expert run cannot exceed the prompt length. Fall back to the
+            // packed row count when that bound is missing.
+            let z_tokens = if packed_prompt > 0 {
+                packed_prompt.min(n_tokens)
+            } else {
+                n_tokens
+            };
             return self.dispatch(
                 pipe,
                 &[
@@ -3756,7 +3780,7 @@ impl ComputeBackend for VulkanBackend {
                 &pc,
                 as_u32(rows.div_ceil(64), "expert coop rows")?,
                 as_u32(packed_experts, "expert coop experts")?,
-                as_u32(n_tokens.div_ceil(32), "expert coop tokens")?,
+                as_u32(z_tokens.div_ceil(64), "expert coop tokens")?,
             );
         }
         let chunk = 1024usize;

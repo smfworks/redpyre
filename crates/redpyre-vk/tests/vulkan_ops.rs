@@ -2928,41 +2928,44 @@ fn f16_gemm_non_multiple_of_16_cols_match_cpu() {
     };
     let cpu = CpuBackend::new();
     for cols in [17usize, 33] {
-        let rows = 19usize;
-        let n = 9usize;
-        let mut vals = vec![0.0f32; rows * cols];
-        for (i, v) in vals.iter_mut().enumerate() {
-            *v = ((i % 11) as f32 - 5.0) * 0.03;
+        for n in [9usize, 64] {
+            let rows = 19usize;
+            let mut vals = vec![0.0f32; rows * cols];
+            for (i, v) in vals.iter_mut().enumerate() {
+                *v = ((i % 11) as f32 - 5.0) * 0.03;
+            }
+            let f16: Vec<u8> = vals
+                .iter()
+                .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+                .collect();
+            let x: Vec<f32> = (0..n * cols)
+                .map(|i| ((i % 7) as f32 - 3.0) * 0.04)
+                .collect();
+            let run = |be: &dyn ComputeBackend| {
+                let wh = be.upload_weight(&f16).unwrap();
+                let xb = be.alloc_f32(x.len()).unwrap();
+                let yb = be.alloc_f32(n * rows).unwrap();
+                xb.write_f32(&x).unwrap();
+                be.gemm(MatvecKind::F16, wh, xb.as_ref(), yb.as_ref(), n, rows, cols)
+                    .unwrap();
+                yb.as_f32_slice().unwrap()
+            };
+            assert_close(
+                &run(&cpu),
+                &run(&vk),
+                n >= 64 && vk.f16_gemm_coop_enabled(),
+                &format!("F16 gemm cols={cols} n={n}"),
+            );
         }
-        let f16: Vec<u8> = vals
-            .iter()
-            .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
-            .collect();
-        let x: Vec<f32> = (0..n * cols)
-            .map(|i| ((i % 7) as f32 - 3.0) * 0.04)
-            .collect();
-        let run = |be: &dyn ComputeBackend| {
-            let wh = be.upload_weight(&f16).unwrap();
-            let xb = be.alloc_f32(x.len()).unwrap();
-            let yb = be.alloc_f32(n * rows).unwrap();
-            xb.write_f32(&x).unwrap();
-            be.gemm(MatvecKind::F16, wh, xb.as_ref(), yb.as_ref(), n, rows, cols)
-                .unwrap();
-            yb.as_f32_slice().unwrap()
-        };
-        assert_close(
-            &run(&cpu),
-            &run(&vk),
-            false,
-            &format!("F16 gemm cols={cols}"),
-        );
     }
 }
 
 #[test]
 fn no_coopmat_env_disables_cooperative_paths() {
-    assert!(redpyre_vk::coopmat_disabled() || !redpyre_vk::coopmat_disabled());
-    if redpyre_vk::coopmat_disabled() {
+    let disabled = redpyre_vk::coopmat_disabled();
+    let env_off = std::env::var("REDPYRE_NO_COOPMAT").ok().as_deref() == Some("1");
+    assert_eq!(disabled, env_off);
+    if disabled {
         assert!(!redpyre_vk::coop_env_allows(None));
         let Some(vk) = vk() else {
             return;
@@ -2971,5 +2974,6 @@ fn no_coopmat_env_disables_cooperative_paths() {
         assert!(!vk.mxfp4_gemm_coop_enabled());
         assert!(!vk.f16_gemm_coop_enabled());
         assert!(!vk.mxfp4_grouped_coop_enabled());
+        assert!(!vk.q8_grouped_coop_enabled());
     }
 }
