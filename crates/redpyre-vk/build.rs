@@ -79,7 +79,7 @@ const SHADERS: &[&str] = &[
     "indexer_rows",
     "topk_rows",
     "topk_sort",
-    "hc_read_rms",
+    "gdp_decode_front",
 ];
 
 fn main() {

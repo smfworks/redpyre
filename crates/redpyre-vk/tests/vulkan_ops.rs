@@ -2264,12 +2264,193 @@ fn gdp_prefill_24_heads_matches_cpu_reference() {
 }
 
 #[test]
+fn gdp_decode_front_matches_unfused_reference() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let heads = 4usize;
+    let dim = 128usize;
+    let vdim = 128usize;
+    let ranks = 3usize;
+    let conv_k = 4usize;
+    let qn = heads * dim;
+    let kn = ranks * heads * dim;
+    let vn = ranks * heads * vdim;
+    let channels = qn + kn + vn;
+    let q: Vec<f32> = (0..qn).map(|i| ((i % 17) as f32 - 8.0) * 0.02).collect();
+    let k: Vec<f32> = (0..kn).map(|i| ((i % 19) as f32 - 9.0) * 0.015).collect();
+    let v: Vec<f32> = (0..vn).map(|i| ((i % 23) as f32 - 11.0) * 0.01).collect();
+    let alpha = vec![-0.2f32; heads];
+    let beta = vec![0.4f32; ranks * heads];
+    let gate = vec![0.1f32; heads * vdim];
+    let conv_w: Vec<f32> = (0..channels * conv_k)
+        .map(|i| 0.05 + (i % 5) as f32 * 0.01)
+        .collect();
+    let dt = vec![0.1f32; heads];
+    let a = vec![-0.5f32; heads];
+    let norm = vec![1.0f32; heads * vdim];
+    let hist = conv_k - 1;
+    let conv_state = vec![0.0f32; hist * channels];
+    let mut conv_y = vec![0.0f32; channels];
+    for c in 0..channels {
+        let x = if c < qn {
+            q[c]
+        } else if c < qn + kn {
+            k[c - qn]
+        } else {
+            v[c - qn - kn]
+        };
+        let mut sum = 0.0f32;
+        for t in 0..hist {
+            sum += conv_state[t * channels + c] * conv_w[c * conv_k + t];
+        }
+        sum += x * conv_w[c * conv_k + hist];
+        conv_y[c] = sum / (1.0 + (-sum).exp());
+    }
+    let mut q_ref = q.clone();
+    let mut k_ref = k.clone();
+    let mut v_ref = v.clone();
+    for h in 0..heads {
+        let mut ss = 0.0f32;
+        for i in 0..dim {
+            q_ref[h * dim + i] = conv_y[h * dim + i];
+            ss += q_ref[h * dim + i] * q_ref[h * dim + i];
+        }
+        let inv = 1.0 / (ss + 1e-6).sqrt();
+        for i in 0..dim {
+            q_ref[h * dim + i] *= inv;
+        }
+    }
+    for kh in 0..ranks * heads {
+        let mut ss = 0.0f32;
+        for i in 0..dim {
+            k_ref[kh * dim + i] = conv_y[qn + kh * dim + i];
+            ss += k_ref[kh * dim + i] * k_ref[kh * dim + i];
+        }
+        let inv = 1.0 / (ss + 1e-6).sqrt();
+        for i in 0..dim {
+            k_ref[kh * dim + i] *= inv;
+        }
+    }
+    for vh in 0..ranks * heads {
+        for i in 0..vdim {
+            v_ref[vh * vdim + i] = conv_y[qn + kn + vh * vdim + i];
+        }
+    }
+    let mut alpha_ref = alpha.clone();
+    for h in 0..heads {
+        let x = alpha_ref[h] + dt[h];
+        let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+        alpha_ref[h] = (sp * a[h]).clamp(-20.0, 0.0);
+    }
+    let mut state = vec![0.0f32; heads * dim * dim];
+    let mut scan = vec![0.0f32; qn];
+    for h in 0..heads {
+        let dec = alpha_ref[h].exp();
+        let s_off = h * dim * dim;
+        for j in 0..dim {
+            for i in 0..dim {
+                state[s_off + j * dim + i] *= dec;
+            }
+        }
+        for step in 0..ranks {
+            for j in 0..dim {
+                let mut sum = 0.0f32;
+                for i in 0..dim {
+                    sum += state[s_off + j * dim + i] * k_ref[(step * heads + h) * dim + i];
+                }
+                let delta = (v_ref[(step * heads + h) * vdim + j] - sum) * beta[step * heads + h];
+                for i in 0..dim {
+                    state[s_off + j * dim + i] += delta * k_ref[(step * heads + h) * dim + i];
+                }
+            }
+        }
+        for j in 0..dim {
+            let mut acc = 0.0f32;
+            for i in 0..dim {
+                acc += state[s_off + j * dim + i] * q_ref[h * dim + i];
+            }
+            scan[h * dim + j] = acc / (dim as f32).sqrt();
+        }
+    }
+    let mut expect = vec![0.0f32; heads * vdim];
+    for h in 0..heads {
+        let mut ss = 0.0f32;
+        let mut gated = vec![0.0f32; vdim];
+        for i in 0..vdim {
+            let g = gate[h * vdim + i];
+            gated[i] = scan[h * dim + i] * (g / (1.0 + (-g).exp()));
+            ss += gated[i] * gated[i];
+        }
+        let inv = 1.0 / (ss / vdim as f32 + 1e-5).sqrt();
+        for i in 0..vdim {
+            expect[h * vdim + i] = gated[i] * inv * norm[h * vdim + i];
+        }
+    }
+
+    let conv = vk.alloc_f32(hist * channels).unwrap();
+    let ssm = vk.alloc_f32(state.len()).unwrap();
+    let qb = vk.alloc_f32(q.len()).unwrap();
+    let kb = vk.alloc_f32(k.len()).unwrap();
+    let vb = vk.alloc_f32(v.len()).unwrap();
+    let ab = vk.alloc_f32(alpha.len()).unwrap();
+    let bb = vk.alloc_f32(beta.len()).unwrap();
+    let gb = vk.alloc_f32(gate.len()).unwrap();
+    let wb = vk.alloc_f32(conv_w.len()).unwrap();
+    let dtb = vk.alloc_f32(dt.len()).unwrap();
+    let arb = vk.alloc_f32(a.len()).unwrap();
+    let nb = vk.alloc_f32(norm.len()).unwrap();
+    let tmp = vk.alloc_f32(channels).unwrap();
+    let out = vk.alloc_f32(expect.len()).unwrap();
+    conv.write_f32(&conv_state).unwrap();
+    ssm.write_f32(&vec![0.0; state.len()]).unwrap();
+    qb.write_f32(&q).unwrap();
+    kb.write_f32(&k).unwrap();
+    vb.write_f32(&v).unwrap();
+    ab.write_f32(&alpha).unwrap();
+    bb.write_f32(&beta).unwrap();
+    gb.write_f32(&gate).unwrap();
+    wb.write_f32(&conv_w).unwrap();
+    dtb.write_f32(&dt).unwrap();
+    arb.write_f32(&a).unwrap();
+    nb.write_f32(&norm).unwrap();
+    assert!(vk
+        .gdp_prefill(
+            conv.as_ref(),
+            ssm.as_ref(),
+            qb.as_ref(),
+            kb.as_ref(),
+            vb.as_ref(),
+            ab.as_ref(),
+            bb.as_ref(),
+            gb.as_ref(),
+            wb.as_ref(),
+            dtb.as_ref(),
+            arb.as_ref(),
+            nb.as_ref(),
+            tmp.as_ref(),
+            out.as_ref(),
+            1,
+            heads,
+            dim,
+            vdim,
+            ranks,
+            conv_k,
+            -20.0,
+            1e-6,
+            1e-5,
+        )
+        .unwrap());
+    assert_vk_matches_cpu(&expect, &out.as_f32_slice().unwrap());
+}
+
+#[test]
 fn barrier_elision_preserves_raw_war_and_waw_matvecs() {
     let Some(vk) = vk() else {
         return;
     };
     let cpu = CpuBackend::new();
-    let rows = 8usize;
+    let rows = 32usize;
     let cols = 32usize;
     let mut vals = vec![0.0f32; rows * cols];
     for (i, v) in vals.iter_mut().enumerate() {
@@ -2290,6 +2471,10 @@ fn barrier_elision_preserves_raw_war_and_waw_matvecs() {
             .unwrap();
         be.matvec(MatvecKind::Q8_0, wh, xb.as_ref(), y1.as_ref(), rows, cols)
             .unwrap();
+        // RAW: the next matvec reads the buffer the previous matvec wrote.
+        be.matvec(MatvecKind::Q8_0, wh, y0.as_ref(), y2.as_ref(), rows, cols)
+            .unwrap();
+        let raw = y2.as_f32_slice().unwrap();
         be.rmsnorm_buf(y0.as_ref(), y1.as_ref(), y2.as_ref(), rows, 1e-5)
             .unwrap();
         be.matvec(MatvecKind::Q8_0, wh, xb.as_ref(), y0.as_ref(), rows, cols)
@@ -2298,6 +2483,7 @@ fn barrier_elision_preserves_raw_war_and_waw_matvecs() {
             y0.as_f32_slice().unwrap(),
             y1.as_f32_slice().unwrap(),
             y2.as_f32_slice().unwrap(),
+            raw,
         )
     };
     let cpu_y = run(&cpu);
@@ -2305,6 +2491,7 @@ fn barrier_elision_preserves_raw_war_and_waw_matvecs() {
     assert_vk_matches_cpu(&cpu_y.0, &vk_y.0);
     assert_vk_matches_cpu(&cpu_y.1, &vk_y.1);
     assert_vk_matches_cpu(&cpu_y.2, &vk_y.2);
+    assert_vk_matches_cpu(&cpu_y.3, &vk_y.3);
 }
 
 #[test]

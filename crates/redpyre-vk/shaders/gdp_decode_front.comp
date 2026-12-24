@@ -1,0 +1,91 @@
+#version 460
+// Decode-only fusion of causal conv+SiLU, Q/K L2 norm, V copy, and softplus.
+// One workgroup per Q, K, or V head keeps the same per-head reduction order as
+// gdp_prep. Conv math matches gdp_conv_scan.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) buffer St { float state[]; };
+layout(set = 0, binding = 1) readonly buffer Qb { float qin[]; };
+layout(set = 0, binding = 2) readonly buffer Kb { float kin[]; };
+layout(set = 0, binding = 3) readonly buffer Vb { float vin[]; };
+layout(set = 0, binding = 4) readonly buffer Wb { float w[]; };
+layout(set = 0, binding = 5) buffer Qo { float q[]; };
+layout(set = 0, binding = 6) buffer Ko { float k[]; };
+layout(set = 0, binding = 7) buffer Vo { float v[]; };
+layout(set = 0, binding = 8) buffer Ab { float alpha[]; };
+layout(set = 0, binding = 9) readonly buffer Db { float dt[]; };
+layout(set = 0, binding = 10) readonly buffer Bb { float decay_a[]; };
+layout(push_constant) uniform PC {
+    uint heads; uint dim; uint vdim; uint ranks; uint ksz; float eps; float decay_min;
+} pc;
+shared float red[128];
+
+float conv_silu(uint c, float x) {
+    uint channels = pc.heads * pc.dim + pc.ranks * pc.heads * pc.dim + pc.ranks * pc.heads * pc.vdim;
+    uint hist = pc.ksz - 1u;
+    float sum = 0.0;
+    for (uint t = 0u; t < hist; ++t) sum += state[t * channels + c] * w[c * pc.ksz + t];
+    sum += x * w[c * pc.ksz + hist];
+    if (hist > 0u) {
+        for (uint t = 0u; t + 1u < hist; ++t) state[t * channels + c] = state[(t + 1u) * channels + c];
+        state[(hist - 1u) * channels + c] = x;
+    }
+    return sum / (1.0 + exp(-sum));
+}
+
+void main() {
+    uint hid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint q_heads = pc.heads;
+    uint k_heads = pc.ranks * pc.heads;
+    uint v_heads = pc.ranks * pc.heads;
+    uint qn = pc.heads * pc.dim;
+    uint kn = pc.ranks * pc.heads * pc.dim;
+    if (hid < q_heads) {
+        float ss = 0.0;
+        for (uint i = tid; i < pc.dim; i += 128u) {
+            uint c = hid * pc.dim + i;
+            float val = conv_silu(c, qin[c]);
+            q[c] = val;
+            ss += val * val;
+        }
+        red[tid] = ss;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] += red[tid + s];
+            barrier();
+        }
+        float inv = inversesqrt(red[0] + pc.eps);
+        for (uint i = tid; i < pc.dim; i += 128u) q[hid * pc.dim + i] *= inv;
+        if (tid == 0u) {
+            float x = alpha[hid] + dt[hid];
+            float sp = x > 20.0 ? x : log(1.0 + exp(x));
+            float g = sp * decay_a[hid];
+            if (pc.decay_min < 0.0) g = clamp(g, pc.decay_min, 0.0);
+            alpha[hid] = g;
+        }
+    } else if (hid < q_heads + k_heads) {
+        uint kh = hid - q_heads;
+        float ss = 0.0;
+        for (uint i = tid; i < pc.dim; i += 128u) {
+            uint c = qn + kh * pc.dim + i;
+            float val = conv_silu(c, kin[kh * pc.dim + i]);
+            k[kh * pc.dim + i] = val;
+            ss += val * val;
+        }
+        red[tid] = ss;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (tid < s) red[tid] += red[tid + s];
+            barrier();
+        }
+        float inv = inversesqrt(red[0] + pc.eps);
+        for (uint i = tid; i < pc.dim; i += 128u) k[kh * pc.dim + i] *= inv;
+    } else {
+        uint vh = hid - q_heads - k_heads;
+        if (vh >= v_heads) return;
+        for (uint i = tid; i < pc.vdim; i += 128u) {
+            uint c = qn + kn + vh * pc.vdim + i;
+            v[vh * pc.vdim + i] = conv_silu(c, vin[vh * pc.vdim + i]);
+        }
+    }
+}
