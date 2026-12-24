@@ -1,20 +1,29 @@
 #version 460
-layout(local_size_x = 64) in;
+layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer Qb { float iq[]; };
 layout(set = 0, binding = 1) readonly buffer Kb { float ik[]; };
 layout(set = 0, binding = 2) readonly buffer Wb { float w[]; };
 layout(set = 0, binding = 3) buffer Sb { float scores[]; };
 layout(push_constant) uniform PC { uint heads; uint dim; uint seq; float scale; } pc;
+shared float red[128];
 void main() {
-    uint t = gl_GlobalInvocationID.x;
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
     if (t >= pc.seq) return;
-    float acc = 0.0;
-    for (uint h = 0u; h < pc.heads; ++h) {
+    red[tid] = 0.0;
+    barrier();
+    for (uint h = tid; h < pc.heads && h < 128u; h += 128u) {
         float dot = 0.0;
         for (uint d = 0u; d < pc.dim; ++d) {
             dot += iq[h * pc.dim + d] * ik[t * pc.dim + d];
         }
-        acc += (w[h] * pc.scale) * max(dot, 0.0);
+        red[h] = (w[h] * pc.scale) * max(dot, 0.0);
     }
-    scores[t] = acc;
+    barrier();
+    if (tid == 0u) {
+        float sum = 0.0;
+        uint n = min(pc.heads, 128u);
+        for (uint h = 0u; h < n; ++h) sum += red[h];
+        scores[t] = sum;
+    }
 }

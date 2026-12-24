@@ -19,6 +19,14 @@ void main() {
     uint chunk = (pc.k + pc.splits - 1u) / pc.splits;
     uint begin = split * chunk;
     uint end = min(pc.k, begin + chunk);
+    if (begin >= end) {
+        uint empty = ((h * pc.splits + split) * (pc.dim + 2u));
+        if (tid == 0u) {
+            partial[empty] = -3.402823e38;
+            partial[empty + 1u] = -1.0;
+        }
+        return;
+    }
     float scale = inversesqrt(float(pc.dim));
     float m = -3.402823e38;
     float l = 0.0;

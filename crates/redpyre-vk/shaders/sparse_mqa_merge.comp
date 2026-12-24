@@ -15,6 +15,7 @@ void main() {
         uint base = (h * pc.splits + split) * (pc.dim + 2u);
         float ms = partial[base];
         float ls = partial[base + 1u];
+        if (ls < 0.0) continue;
         float m_new = max(m, ms);
         float a = exp(m - m_new);
         float b = exp(ms - m_new);

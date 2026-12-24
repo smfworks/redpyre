@@ -79,6 +79,9 @@ const SHADERS: &[&str] = &[
     "indexer_rows",
     "topk_rows",
     "topk_sort",
+    "x_norm",
+    "matvec_q8_0_screened",
+    "matvec_bf16_screened",
 ];
 
 fn main() {

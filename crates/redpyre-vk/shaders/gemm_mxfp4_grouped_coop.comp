@@ -62,6 +62,7 @@ void main() {
     uint count = uint(counts[expert]);
     if (tok0 >= count) return;
     uint start = uint(offsets[expert]);
+    uint chunk_tokens = min(TILE, count - tok0);
     uint tid = gl_LocalInvocationID.x;
     uint sg = gl_SubgroupID;
     uint n_blocks = pc.cols / 32u;
@@ -102,16 +103,23 @@ void main() {
         barrier();
         mma_tile(0u, row_base, 0u, acc0);
         mma_tile(0u, row_base, 16u, acc0);
-        mma_tile(16u, row_base, 0u, acc1);
-        mma_tile(16u, row_base, 16u, acc1);
-        mma_tile(32u, row_base, 0u, acc2);
-        mma_tile(32u, row_base, 16u, acc2);
-        mma_tile(48u, row_base, 0u, acc3);
-        mma_tile(48u, row_base, 16u, acc3);
+        if (chunk_tokens > 16u) {
+            mma_tile(16u, row_base, 0u, acc1);
+            mma_tile(16u, row_base, 16u, acc1);
+        }
+        if (chunk_tokens > 32u) {
+            mma_tile(32u, row_base, 0u, acc2);
+            mma_tile(32u, row_base, 16u, acc2);
+        }
+        if (chunk_tokens > 48u) {
+            mma_tile(48u, row_base, 0u, acc3);
+            mma_tile(48u, row_base, 16u, acc3);
+        }
         barrier();
     }
 
-    for (uint t = 0u; t < 4u; ++t) {
+    uint n_tiles = (chunk_tokens + 15u) / 16u;
+    for (uint t = 0u; t < n_tiles; ++t) {
         if (t == 0u) coopMatStore(acc0, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
         else if (t == 1u) coopMatStore(acc1, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
         else if (t == 2u) coopMatStore(acc2, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
