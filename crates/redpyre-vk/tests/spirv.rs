@@ -57,9 +57,6 @@ const SHADERS: &[&str] = &[
     "indexer_rows",
     "topk_rows",
     "topk_sort",
-    "x_norm",
-    "matvec_q8_0_screened",
-    "matvec_bf16_screened",
 ];
 
 fn manifest() -> PathBuf {
@@ -136,6 +133,36 @@ fn which(bin: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+#[test]
+fn every_shader_has_committed_spirv() {
+    let shader_dir = manifest().join("shaders");
+    let spirv_dir = manifest().join("spirv");
+    let mut names: Vec<String> = std::fs::read_dir(&shader_dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("comp") {
+                path.file_stem()?.to_str().map(str::to_string)
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    assert!(!names.is_empty());
+    for name in names {
+        let spv = spirv_dir.join(format!("{name}.spv"));
+        let bytes = std::fs::read(&spv).unwrap_or_else(|_| panic!("missing {}", spv.display()));
+        assert!(bytes.len() >= 20, "{name} committed SPIR-V too small");
+        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        assert_eq!(magic, 0x0723_0203, "{name} committed SPIR-V bad magic");
+        if which("spirv-val") {
+            let status = Command::new("spirv-val").arg(&spv).status().unwrap();
+            assert!(status.success(), "spirv-val failed for committed {name}");
+        }
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 use redpyre_hal::cpu::CpuBackend;
 use redpyre_hal::ops::{AttentionGqa, ComputeBackend, MatvecKind, RopeKind, RopeParams};
-use redpyre_vk::{cooperative_matrix_config_supported, VulkanBackend};
+use redpyre_vk::{coop_env_allows, cooperative_matrix_config_supported, VulkanBackend};
 
 fn assert_vk_matches_cpu(cpu: &[f32], vk: &[f32]) {
     assert_eq!(cpu.len(), vk.len());
@@ -2263,72 +2263,11 @@ fn gdp_prefill_24_heads_matches_cpu_reference() {
     assert_vk_matches_cpu(&expect, &out.as_f32_slice().unwrap());
 }
 
-fn argmax_index(vals: &[f32]) -> usize {
-    let mut best = 0usize;
-    let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in vals.iter().enumerate() {
-        if v > best_v {
-            best_v = v;
-            best = i;
-        }
-    }
-    best
-}
-
-#[test]
-fn screened_lm_head_argmax_matches_full_matvec() {
-    let Some(vk) = vk() else {
-        return;
-    };
-    if !vk.screened_head_enabled_flag() {
-        return;
-    }
-    let rows = 65536usize;
-    let cols = 32usize;
-    let mut vals = vec![0.0f32; rows * cols];
-    for (i, v) in vals.iter_mut().enumerate() {
-        *v = ((i % 17) as f32 - 8.0) * 0.01;
-    }
-    // Make one late row the clear winner so screening has to keep it.
-    for c in 0..cols {
-        vals[(rows - 3) * cols + c] = 0.4;
-    }
-    let packed = redpyre_formats::quant::quantize_q8_0(&vals).unwrap();
-    let x: Vec<f32> = (0..cols).map(|i| 0.05 + (i as f32) * 0.01).collect();
-    let wh = vk.upload_weight(&packed).unwrap();
-    let xb = vk.alloc_f32(cols).unwrap();
-    let full = vk.alloc_f32(rows).unwrap();
-    let screened = vk.alloc_f32(rows).unwrap();
-    xb.write_f32(&x).unwrap();
-    std::env::set_var("REDPYRE_SCREENED_HEAD", "0");
-    vk.matvec(MatvecKind::Q8_0, wh, xb.as_ref(), full.as_ref(), rows, cols)
-        .unwrap();
-    std::env::remove_var("REDPYRE_SCREENED_HEAD");
-    vk.matvec(MatvecKind::Q8_0, wh, xb.as_ref(), screened.as_ref(), rows, cols)
-        .unwrap();
-    let full_y = full.as_f32_slice().unwrap();
-    let screened_y = screened.as_f32_slice().unwrap();
-    let full_i = argmax_index(&full_y);
-    let screened_i = argmax_index(&screened_y);
-    assert_eq!(full_i, screened_i);
-    assert!((full_y[full_i] - screened_y[screened_i]).abs() < 1e-4);
-}
-
 #[test]
 fn coop_env_overrides_disable_cooperative_paths() {
-    let Some(vk) = vk() else {
-        return;
-    };
-    let q8_before = vk.q8_gemm_coop_enabled();
-    let mx_before = vk.mxfp4_grouped_coop_enabled();
-    std::env::set_var("REDPYRE_Q8_COOP", "0");
-    std::env::set_var("REDPYRE_MXFP4_COOP", "0");
-    assert!(!vk.q8_gemm_coop_enabled());
-    assert!(!vk.mxfp4_grouped_coop_enabled());
-    std::env::remove_var("REDPYRE_Q8_COOP");
-    std::env::remove_var("REDPYRE_MXFP4_COOP");
-    assert_eq!(vk.q8_gemm_coop_enabled(), q8_before);
-    assert_eq!(vk.mxfp4_grouped_coop_enabled(), mx_before);
+    assert!(coop_env_allows(None));
+    assert!(coop_env_allows(Some("1")));
+    assert!(!coop_env_allows(Some("0")));
 }
 
 #[test]

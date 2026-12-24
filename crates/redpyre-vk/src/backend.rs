@@ -98,11 +98,6 @@ const SHADER_INDEXER_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ind
 const SHADER_TOPK_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_rows.spv"));
 const SHADER_TOPK_SERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_serial.spv"));
 const SHADER_TOPK_SORT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_sort.spv"));
-const SHADER_X_NORM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/x_norm.spv"));
-const SHADER_MV_Q8_SCREEN: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q8_0_screened.spv"));
-const SHADER_MV_BF16_SCREEN: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/matvec_bf16_screened.spv"));
 const SHADER_WRITE_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/write_rows.spv"));
 const SHADER_LN_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows.spv"));
 
@@ -438,9 +433,6 @@ struct Pipelines {
     gemm_mxfp4_g_coop: Option<Pipe>,
     gemm_q8_coop: Option<Pipe>,
     decode_wave32: bool,
-    x_norm: Pipe,
-    mv_q8_screen: Pipe,
-    mv_bf16_screen: Pipe,
     gemm_q8_g: Pipe,
     gemm_f32_g: Pipe,
     gemm_bf16_g: Pipe,
@@ -491,6 +483,8 @@ pub struct VulkanBackend {
     max_shared_memory: u32,
     max_workgroup_invocations: u32,
     max_workgroup_x: u32,
+    max_workgroup_count_x: u32,
+    max_workgroup_count_y: u32,
     gemm_x: Mutex<Option<Box<dyn Buffer>>>,
     gemm_y: Mutex<Option<Box<dyn Buffer>>>,
     gemm_count: Mutex<Option<Box<dyn Buffer>>>,
@@ -503,9 +497,6 @@ pub struct VulkanBackend {
     mqa_indices: Mutex<Option<Box<dyn Buffer>>>,
     topk_taken: Mutex<Option<Box<dyn Buffer>>>,
     mqa_partial: Mutex<Option<Box<dyn Buffer>>>,
-    row_norms: Mutex<HashMap<u64, Box<dyn Buffer>>>,
-    screen_xnorm: Mutex<Option<Box<dyn Buffer>>>,
-    screen_best: Mutex<Option<Box<dyn Buffer>>>,
 }
 
 unsafe impl Send for VulkanBackend {}
@@ -530,18 +521,13 @@ impl VulkanBackend {
     /// True when packed grouped MXFP4 can dispatch the single-expert cooperative kernel.
     pub fn mxfp4_grouped_coop_enabled(&self) -> bool {
         self.pipelines.gemm_mxfp4_g_coop.is_some()
-            && std::env::var("REDPYRE_MXFP4_COOP").ok().as_deref() != Some("0")
+            && coop_env_allows(std::env::var("REDPYRE_MXFP4_COOP").ok().as_deref())
     }
 
     /// True when dense Q8_0 GEMM can dispatch the cooperative-matrix kernel.
     pub fn q8_gemm_coop_enabled(&self) -> bool {
         self.pipelines.gemm_q8_coop.is_some()
-            && std::env::var("REDPYRE_Q8_COOP").ok().as_deref() != Some("0")
-    }
-
-    /// True when a wide Q8_0 or BF16 matvec may use Cauchy-Schwarz screening.
-    pub fn screened_head_enabled_flag(&self) -> bool {
-        self.screened_head_enabled()
+            && coop_env_allows(std::env::var("REDPYRE_Q8_COOP").ok().as_deref())
     }
 
     /// True when decode Q8 and MXFP4 matvecs require subgroup size 32.
@@ -737,6 +723,8 @@ impl VulkanBackend {
         let max_shared_memory = props.limits.max_compute_shared_memory_size;
         let max_workgroup_invocations = props.limits.max_compute_work_group_invocations;
         let max_workgroup_x = props.limits.max_compute_work_group_size[0];
+        let max_workgroup_count_x = props.limits.max_compute_work_group_count[0];
+        let max_workgroup_count_y = props.limits.max_compute_work_group_count[1];
         if max_shared_memory < 1024 {
             return Err(HalError::Message(format!(
                 "device maxComputeSharedMemorySize {max_shared_memory} is below the Vulkan minimum"
@@ -781,7 +769,7 @@ impl VulkanBackend {
             layernorm: create_pipe(&device, SHADER_LAYERNORM, 4, 8)?,
             l2: create_pipe(&device, SHADER_L2, 1, 12)?,
             gated_rms: create_pipe(&device, SHADER_GATED_RMS, 4, 16)?,
-            indexer: create_pipe(&device, SHADER_INDEXER, 4, 16)?,
+            indexer: create_pipe(&device, SHADER_INDEXER, 4, 20)?,
             topk: create_pipe(&device, SHADER_TOPK, 3, 8)?,
             topk_serial: create_pipe(&device, SHADER_TOPK_SERIAL, 3, 8)?,
             topk_sort: None,
@@ -817,9 +805,6 @@ impl VulkanBackend {
             gemm_mxfp4_g_coop: None,
             gemm_q8_coop: None,
             decode_wave32: false,
-            x_norm: create_pipe(&device, SHADER_X_NORM, 3, 4)?,
-            mv_q8_screen: create_pipe(&device, SHADER_MV_Q8_SCREEN, 6, 12)?,
-            mv_bf16_screen: create_pipe(&device, SHADER_MV_BF16_SCREEN, 6, 12)?,
             gemm_q8_g: create_pipe(&device, SHADER_GEMM_Q8_G, 4, 20)?,
             gemm_f32_g: create_pipe(&device, SHADER_GEMM_F32_G, 4, 20)?,
             gemm_bf16_g: create_pipe(&device, SHADER_GEMM_BF16_G, 4, 20)?,
@@ -902,15 +887,6 @@ impl VulkanBackend {
                     pipelines.mv_q8 = q8;
                     pipelines.matvec_id = id;
                     pipelines.decode_wave32 = true;
-                    if let (Ok(q8s), Ok(bf16s)) = (
-                        create_pipe_subgroup(&device, SHADER_MV_Q8_SCREEN, 6, 12, true),
-                        create_pipe_subgroup(&device, SHADER_MV_BF16_SCREEN, 6, 12, true),
-                    ) {
-                        destroy_pipe(&device, &pipelines.mv_q8_screen);
-                        destroy_pipe(&device, &pipelines.mv_bf16_screen);
-                        pipelines.mv_q8_screen = q8s;
-                        pipelines.mv_bf16_screen = bf16s;
-                    }
                 }
                 (q8, id) => {
                     if let Ok(pipe) = q8 {
@@ -994,6 +970,8 @@ impl VulkanBackend {
             max_shared_memory,
             max_workgroup_invocations,
             max_workgroup_x,
+            max_workgroup_count_x,
+            max_workgroup_count_y,
             gemm_x: Mutex::new(None),
             gemm_y: Mutex::new(None),
             gemm_count: Mutex::new(None),
@@ -1006,9 +984,6 @@ impl VulkanBackend {
             mqa_indices: Mutex::new(None),
             topk_taken: Mutex::new(None),
             mqa_partial: Mutex::new(None),
-            row_norms: Mutex::new(HashMap::new()),
-            screen_xnorm: Mutex::new(None),
-            screen_best: Mutex::new(None),
         })
     }
 
@@ -1113,166 +1088,6 @@ impl VulkanBackend {
             std::ptr::write_bytes(ptr, 0, nbytes.max(4));
             Ok((buffer, memory, ptr))
         }
-    }
-
-    fn screened_head_enabled(&self) -> bool {
-        std::env::var("REDPYRE_SCREENED_HEAD").ok().as_deref() != Some("0")
-    }
-
-    fn ensure_screen_bufs(&self) -> Result<()> {
-        let mut xnorm = self
-            .screen_xnorm
-            .lock()
-            .map_err(|_| HalError::Message("screen mutex poisoned".into()))?;
-        if xnorm.is_none() {
-            *xnorm = Some(self.alloc_f32(1)?);
-        }
-        drop(xnorm);
-        let mut best = self
-            .screen_best
-            .lock()
-            .map_err(|_| HalError::Message("screen mutex poisoned".into()))?;
-        if best.is_none() {
-            *best = Some(self.alloc_f32(1)?);
-        }
-        Ok(())
-    }
-
-    fn ensure_row_norms(
-        &self,
-        kind: MatvecKind,
-        weights: WeightHandle,
-        rows: usize,
-        cols: usize,
-    ) -> Result<()> {
-        {
-            let norms = self
-                .row_norms
-                .lock()
-                .map_err(|_| HalError::Message("norm mutex poisoned".into()))?;
-            if norms.contains_key(&weights.0) {
-                return Ok(());
-            }
-        }
-        let bytes = self.weight_bytes(weights)?;
-        let mut norms = vec![0.0f32; rows];
-        match kind {
-            MatvecKind::Q8_0 => {
-                if cols == 0 || !cols.is_multiple_of(32) {
-                    return Err(HalError::Shape("screened Q8_0 cols must be a multiple of 32".into()));
-                }
-                let row_bytes = (cols / 32) * 34;
-                if bytes.len() < rows.saturating_mul(row_bytes) {
-                    return Err(HalError::Shape("screened Q8_0 weight is truncated".into()));
-                }
-                for (row, slot) in norms.iter_mut().enumerate() {
-                    let mut ss = 0.0f32;
-                    let base = row * row_bytes;
-                    for b in 0..(cols / 32) {
-                        let off = base + b * 34;
-                        let d = half::f16::from_le_bytes([bytes[off], bytes[off + 1]]).to_f32();
-                        for i in 0..32 {
-                            let q = bytes[off + 2 + i] as i8 as f32;
-                            let v = d * q;
-                            ss += v * v;
-                        }
-                    }
-                    *slot = ss.sqrt();
-                }
-            }
-            MatvecKind::Bf16 => {
-                let row_bytes = cols.saturating_mul(2);
-                if bytes.len() < rows.saturating_mul(row_bytes) {
-                    return Err(HalError::Shape("screened BF16 weight is truncated".into()));
-                }
-                for (row, slot) in norms.iter_mut().enumerate() {
-                    let mut ss = 0.0f32;
-                    let base = row * row_bytes;
-                    for c in 0..cols {
-                        let off = base + c * 2;
-                        let bits = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
-                        let v = half::bf16::from_bits(bits).to_f32();
-                        ss += v * v;
-                    }
-                    *slot = ss.sqrt();
-                }
-            }
-            _ => return Ok(()),
-        }
-        let buf = self.alloc_f32(rows)?;
-        buf.write_f32(&norms)?;
-        self.row_norms
-            .lock()
-            .map_err(|_| HalError::Message("norm mutex poisoned".into()))?
-            .insert(weights.0, buf);
-        Ok(())
-    }
-
-    fn screened_matvec(
-        &self,
-        kind: MatvecKind,
-        weights: WeightHandle,
-        x: &dyn Buffer,
-        y: &dyn Buffer,
-        rows: usize,
-        cols: usize,
-    ) -> Result<bool> {
-        if !matches!(kind, MatvecKind::Q8_0 | MatvecKind::Bf16) {
-            return Ok(false);
-        }
-        self.ensure_row_norms(kind, weights, rows, cols)?;
-        self.ensure_screen_bufs()?;
-        let xnorm = self.screen_xnorm.lock().unwrap();
-        let best = self.screen_best.lock().unwrap();
-        let norms = self.row_norms.lock().unwrap();
-        let Some(norm_buf) = norms.get(&weights.0) else {
-            return Ok(false);
-        };
-        let mut pc = Vec::new();
-        pc.extend_from_slice(&(cols as u32).to_le_bytes());
-        self.dispatch(
-            &self.pipelines.x_norm,
-            &[
-                self.lookup(x)?,
-                self.lookup(xnorm.as_ref().unwrap().as_ref())?,
-                self.lookup(best.as_ref().unwrap().as_ref())?,
-            ],
-            &pc,
-            1,
-            1,
-            1,
-        )?;
-        pc.clear();
-        pc.extend_from_slice(&(rows as u32).to_le_bytes());
-        pc.extend_from_slice(&(cols as u32).to_le_bytes());
-        pc.extend_from_slice(&0u32.to_le_bytes());
-        let pipe = if kind == MatvecKind::Q8_0 {
-            &self.pipelines.mv_q8_screen
-        } else {
-            &self.pipelines.mv_bf16_screen
-        };
-        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
-            static TRACE_HEAD: AtomicBool = AtomicBool::new(false);
-            if !TRACE_HEAD.swap(true, Ordering::Relaxed) {
-                eprintln!("redpyre decode lm_head_path=screened");
-            }
-        }
-        self.dispatch(
-            pipe,
-            &[
-                self.weight_buf(weights)?,
-                self.lookup(x)?,
-                self.lookup(y)?,
-                self.lookup(norm_buf.as_ref())?,
-                self.lookup(xnorm.as_ref().unwrap().as_ref())?,
-                self.lookup(best.as_ref().unwrap().as_ref())?,
-            ],
-            &pc,
-            rows as u32,
-            1,
-            1,
-        )?;
-        Ok(true)
     }
 
     fn weight_host(&self, handle: WeightHandle) -> Result<Vec<u8>> {
@@ -1562,11 +1377,13 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.mqa_prefill);
             destroy_pipe(&self.device, &self.pipelines.write_rows);
             destroy_pipe(&self.device, &self.pipelines.ln_rows);
-            destroy_pipe(&self.device, &self.pipelines.x_norm);
-            destroy_pipe(&self.device, &self.pipelines.mv_q8_screen);
-            destroy_pipe(&self.device, &self.pipelines.mv_bf16_screen);
         }
     }
+}
+
+/// A cooperative path stays enabled unless the matching env var is exactly `0`.
+pub fn coop_env_allows(value: Option<&str>) -> bool {
+    value != Some("0")
 }
 
 /// True when a cooperative-matrix pipeline can run at subgroup size 32.
@@ -1817,9 +1634,6 @@ impl ComputeBackend for VulkanBackend {
             }
             self.alloc.live.fetch_sub(1, Ordering::SeqCst);
         }
-        if let Ok(mut norms) = self.row_norms.lock() {
-            norms.remove(&handle.0);
-        }
         self.alloc.invalidate_sets();
         Ok(())
     }
@@ -2015,14 +1829,6 @@ impl ComputeBackend for VulkanBackend {
                 ));
             }
             _ => {}
-        }
-        if byte_offset == 0
-            && rows >= 65536
-            && matches!(kind, MatvecKind::Q8_0 | MatvecKind::Bf16)
-            && std::env::var("REDPYRE_SCREENED_HEAD").ok().as_deref() != Some("0")
-            && self.screened_matvec(kind, weights, x, y, rows, cols)?
-        {
-            return Ok(());
         }
         let wb = self.weight_buf(weights)?;
         if kind == MatvecKind::Q8_0 && std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
@@ -2718,6 +2524,16 @@ impl ComputeBackend for VulkanBackend {
             pc.extend_from_slice(&val.to_le_bytes());
         }
         pc.extend_from_slice(&scale.to_le_bytes());
+        let limit_x = self.max_workgroup_count_x.max(1);
+        let limit_y = self.max_workgroup_count_y.max(1);
+        let gx = (seq as u32).min(limit_x).max(1);
+        let gy = (seq as u32).div_ceil(gx);
+        if gy > limit_y {
+            return Err(HalError::Shape(format!(
+                "indexer sequence {seq} exceeds workgroup grid {limit_x}x{limit_y}"
+            )));
+        }
+        pc.extend_from_slice(&gx.to_le_bytes());
         self.dispatch(
             &self.pipelines.indexer,
             &[
@@ -2727,8 +2543,8 @@ impl ComputeBackend for VulkanBackend {
                 self.lookup(scores)?,
             ],
             &pc,
-            seq as u32,
-            1,
+            gx,
+            gy,
             1,
         )
     }

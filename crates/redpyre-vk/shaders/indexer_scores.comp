@@ -4,10 +4,10 @@ layout(set = 0, binding = 0) readonly buffer Qb { float iq[]; };
 layout(set = 0, binding = 1) readonly buffer Kb { float ik[]; };
 layout(set = 0, binding = 2) readonly buffer Wb { float w[]; };
 layout(set = 0, binding = 3) buffer Sb { float scores[]; };
-layout(push_constant) uniform PC { uint heads; uint dim; uint seq; float scale; } pc;
+layout(push_constant) uniform PC { uint heads; uint dim; uint seq; float scale; uint gx; } pc;
 shared float red[128];
 void main() {
-    uint t = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y * pc.gx + gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
     if (t >= pc.seq) return;
     red[tid] = 0.0;
