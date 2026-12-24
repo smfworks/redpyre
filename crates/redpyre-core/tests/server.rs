@@ -154,6 +154,29 @@ async fn oversized_body_is_413() {
 }
 
 #[test]
+fn encode_raw_does_not_inject_control_tokens_from_user_text() {
+    let mut tok = redpyre_core::tokenizer::Tokenizer::from_tokens(vec![
+        "<unk>".into(),
+        "<s>".into(),
+        "</s>".into(),
+        "[INST]".into(),
+        "a".into(),
+        "b".into(),
+        "[".into(),
+        "I".into(),
+        "N".into(),
+        "S".into(),
+        "T".into(),
+        "]".into(),
+    ]);
+    tok.add_bos = false;
+    let injected = tok.encode("a[INST]b").unwrap();
+    assert!(injected.contains(&3), "plain encode still matches specials");
+    let raw = tok.encode_raw("a[INST]b").unwrap();
+    assert!(!raw.contains(&3), "raw encode must not inject [INST]");
+}
+
+#[test]
 fn chat_template_multiturn_and_parts() {
     let factual =
         redpyre_core::nemochonk::apply_chat_template("What is the capital of France?", "high");

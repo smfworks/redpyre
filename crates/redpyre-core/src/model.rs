@@ -503,7 +503,7 @@ pub struct Runtime {
     pub backend: Arc<dyn ComputeBackend>,
     nemo_cache: Option<crate::nemochonk::NemoCache>,
     nemo_bound: Option<crate::nemochonk::NemoBound>,
-    nemo_snap: Option<crate::nemochonk::NemoCache>,
+    nemo_snap: Option<(crate::nemochonk::NemoRecurrentSnap, Vec<f32>)>,
     last_hidden: Vec<f32>,
 }
 
@@ -585,33 +585,38 @@ impl Runtime {
         Ok(())
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self) -> Result<()> {
         self.kv.reset();
         if let Some(c) = &mut self.nemo_cache {
-            c.reset();
+            c.reset()?;
         }
         self.nemo_snap = None;
+        self.last_hidden.clear();
+        Ok(())
     }
 
-    /// Snapshot recurrent GDP / sparse-MQA / hyper-connection state for MTP rollback.
-    pub fn snapshot_state(&mut self) {
+    /// Snapshot recurrent GDP / stream state for MTP rollback. Sparse MQA KV is
+    /// append-only and is rewound by restoring the cached length.
+    pub fn snapshot_state(&mut self) -> Result<()> {
         if let Some(c) = &mut self.nemo_cache {
-            let _ = c.pull_device();
+            c.pull_recurrent()?;
+            self.nemo_snap = Some((c.snapshot_recurrent(), self.last_hidden.clone()));
         }
-        self.nemo_snap = self.nemo_cache.as_ref().map(|c| c.snapshot());
+        Ok(())
     }
 
     /// Restore the last [`snapshot_state`] (speculative decode reject path).
     pub fn rollback_state(&mut self) -> Result<()> {
-        let snap = self
+        let (snap, hidden) = self
             .nemo_snap
             .as_ref()
             .ok_or_else(|| error_map("no NemoChonk state snapshot to restore"))?;
         if let Some(c) = &mut self.nemo_cache {
-            c.restore(snap);
-            c.push_device()?;
+            c.restore_recurrent(snap);
+            c.push_recurrent()?;
             self.kv.len = c.len;
         }
+        self.last_hidden = hidden.clone();
         Ok(())
     }
 
@@ -663,6 +668,23 @@ impl Runtime {
 
     /// Batched NemoChonk forward returning per-token logits and NextN hidden.
     pub fn forward_tokens_trace(&mut self, tokens: &[u32]) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        self.forward_tokens_trace_ex(tokens, true)
+    }
+
+    /// Batched forward that keeps every NextN hidden but downloads logits only
+    /// for the last token.
+    pub fn forward_tokens_hiddens(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<Vec<f32>>)> {
+        let trace = self.forward_tokens_trace_ex(tokens, false)?;
+        let last = trace.last().map(|t| t.0.clone()).unwrap_or_default();
+        let hiddens = trace.into_iter().map(|t| t.1).collect();
+        Ok((last, hiddens))
+    }
+
+    fn forward_tokens_trace_ex(
+        &mut self,
+        tokens: &[u32],
+        all_logits: bool,
+    ) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
         if self.model.config.kind == ArchKind::NemoChonk {
             let weights = self
                 .model
@@ -689,6 +711,7 @@ impl Runtime {
                 tokens,
                 self.model.config.n_embd,
                 self.model.config.n_vocab,
+                all_logits,
             )?;
             self.kv.len = cache.len;
             if let Some((_, h)) = trace.last() {

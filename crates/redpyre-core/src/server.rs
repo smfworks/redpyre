@@ -2,10 +2,11 @@
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::Body;
+use axum::body::{to_bytes, Body};
 use axum::extract::DefaultBodyLimit;
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -14,9 +15,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::{Mutex, Semaphore};
 use tokio_stream::StreamExt;
 
-use crate::chat::{parse_messages, render_nemochonk_chat, render_plain_chat, ChatTemplateKwargs};
+use crate::chat::{encode_nemochonk_chat, parse_messages, render_plain_chat, ChatTemplateKwargs};
 use crate::config::ArchKind;
 use crate::model::{LoadedModel, Runtime};
 use crate::mtp::{MtpRuntime, MtpWeights};
@@ -56,20 +58,28 @@ pub(crate) struct Engine {
 #[derive(Clone)]
 struct AppState {
     engine: Arc<Mutex<Engine>>,
+    infer: Arc<Semaphore>,
+    served_model_name: String,
+    defaults: SampleParams,
     max_request_bytes: usize,
+    next_id: Arc<AtomicU64>,
 }
 
 pub(crate) fn router(state_engine: Engine, max_request_bytes: usize) -> Router {
     let state = AppState {
+        served_model_name: state_engine.served_model_name.clone(),
+        defaults: state_engine.defaults.clone(),
         engine: Arc::new(Mutex::new(state_engine)),
+        infer: Arc::new(Semaphore::new(1)),
         max_request_bytes,
+        next_id: Arc::new(AtomicU64::new(1)),
     };
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
-        .layer(DefaultBodyLimit::max(max_request_bytes.saturating_add(1)))
+        .layer(DefaultBodyLimit::disable())
         .with_state(state)
 }
 
@@ -78,7 +88,7 @@ pub(crate) fn load_engine(cfg: &ServeConfig) -> redpyre_hal::Result<Engine> {
     let model = LoadedModel::load(&cfg.model)?;
     let ctx = cfg
         .context
-        .min(model.config.n_ctx.max(cfg.context))
+        .min(model.config.n_ctx)
         .clamp(1, redpyre_hal::MAX_ATTN_CTX);
     let runtime = Runtime::new(backend.clone(), model, ctx)?;
     let mtp = if let Some(path) = &cfg.mtp_model {
@@ -137,24 +147,33 @@ async fn shutdown_signal() {
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let engine = state.engine.lock().unwrap();
     Json(json!({
         "status": "ok",
-        "model": engine.served_model_name,
+        "model": state.served_model_name,
     }))
 }
 
 async fn models(State(state): State<AppState>) -> impl IntoResponse {
-    let engine = state.engine.lock().unwrap();
     Json(json!({
         "object": "list",
         "data": [{
-            "id": engine.served_model_name,
+            "id": state.served_model_name,
             "object": "model",
             "owned_by": "redpyre",
             "created": now_ts(),
         }]
     }))
+}
+
+async fn read_json_body(state: &AppState, body: Body) -> Result<axum::body::Bytes, Response> {
+    match to_bytes(body, state.max_request_bytes).await {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => Err(openai_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request body exceeds max-request-bytes",
+            "invalid_request_error",
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,14 +211,11 @@ struct StreamOptions {
     include_usage: Option<bool>,
 }
 
-async fn chat_completions(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
-    if body.len() > state.max_request_bytes {
-        return openai_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body exceeds max-request-bytes",
-            "invalid_request_error",
-        );
-    }
+async fn chat_completions(State(state): State<AppState>, body: Body) -> Response {
+    let body = match read_json_body(&state, body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let req: ChatRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
@@ -210,10 +226,7 @@ async fn chat_completions(State(state): State<AppState>, body: axum::body::Bytes
             )
         }
     };
-    let defaults = {
-        let engine = state.engine.lock().unwrap();
-        engine.defaults.clone()
-    };
+    let defaults = state.defaults.clone();
     let Some(messages) = req.messages.as_ref() else {
         return openai_error(
             StatusCode::BAD_REQUEST,
@@ -241,29 +254,16 @@ async fn chat_completions(State(state): State<AppState>, body: axum::body::Bytes
     run_completion(
         state,
         move |engine| {
-            let eos = engine
-                .spec
-                .runtime
-                .model
-                .tokenizer
-                .eos
-                .and_then(|id| {
-                    engine
-                        .spec
-                        .runtime
-                        .model
-                        .tokenizer
-                        .tokens
-                        .get(id as usize)
-                        .cloned()
-                })
-                .unwrap_or_else(|| "</s>".into());
-            let prompt = if engine.spec.runtime.model.config.kind == ArchKind::NemoChonk {
-                render_nemochonk_chat(&parsed, &kwargs, &eos)?
+            if engine.spec.runtime.model.config.kind == ArchKind::NemoChonk {
+                encode_nemochonk_chat(&engine.spec.runtime.model.tokenizer, &parsed, &kwargs)
             } else {
-                render_plain_chat(&parsed)
-            };
-            Ok(prompt)
+                engine
+                    .spec
+                    .runtime
+                    .model
+                    .tokenizer
+                    .encode(&render_plain_chat(&parsed))
+            }
         },
         sample_from_chat(&req, &defaults),
         req.max_completion_tokens.or(req.max_tokens),
@@ -275,14 +275,11 @@ async fn chat_completions(State(state): State<AppState>, body: axum::body::Bytes
     .await
 }
 
-async fn completions(State(state): State<AppState>, body: axum::body::Bytes) -> Response {
-    if body.len() > state.max_request_bytes {
-        return openai_error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body exceeds max-request-bytes",
-            "invalid_request_error",
-        );
-    }
+async fn completions(State(state): State<AppState>, body: Body) -> Response {
+    let body = match read_json_body(&state, body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
     let req: CompletionsRequest = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
@@ -293,10 +290,7 @@ async fn completions(State(state): State<AppState>, body: axum::body::Bytes) -> 
             )
         }
     };
-    let defaults = {
-        let engine = state.engine.lock().unwrap();
-        engine.defaults.clone()
-    };
+    let defaults = state.defaults.clone();
     let prompt = match req.prompt.as_ref() {
         Some(Value::String(s)) => s.clone(),
         Some(_) => {
@@ -322,7 +316,7 @@ async fn completions(State(state): State<AppState>, body: axum::body::Bytes) -> 
         .unwrap_or(false);
     run_completion(
         state,
-        move |_| Ok(prompt),
+        move |engine| engine.spec.runtime.model.tokenizer.encode(&prompt),
         sample_from_comp(&req, &defaults),
         req.max_tokens,
         parse_stop(req.stop.as_ref()),
@@ -389,14 +383,27 @@ async fn run_completion<F>(
     chat: bool,
 ) -> Response
 where
-    F: FnOnce(&Engine) -> redpyre_hal::Result<String> + Send + 'static,
+    F: FnOnce(&Engine) -> redpyre_hal::Result<Vec<u32>> + Send + 'static,
 {
     let engine = state.engine.clone();
+    let permit = state.infer.clone().acquire_owned().await.map_err(|e| {
+        openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &e.to_string(),
+            "internal_error",
+        )
+    });
+    let permit = match permit {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let req_id = state.next_id.fetch_add(1, Ordering::Relaxed);
     if stream {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         tokio::task::spawn_blocking(move || {
             let result = {
-                let mut guard = engine.lock().unwrap();
+                let _permit = permit;
+                let mut guard = engine.blocking_lock();
                 complete_locked(
                     &mut guard,
                     prompt_fn,
@@ -405,6 +412,7 @@ where
                     &stop,
                     chat,
                     Some(&tx),
+                    req_id,
                 )
             };
             match result {
@@ -447,8 +455,11 @@ where
     }
 
     let result = tokio::task::spawn_blocking(move || {
-        let mut guard = engine.lock().unwrap();
-        complete_locked(&mut guard, prompt_fn, sample, max_tokens, &stop, chat, None)
+        let _permit = permit;
+        let mut guard = engine.blocking_lock();
+        complete_locked(
+            &mut guard, prompt_fn, sample, max_tokens, &stop, chat, None, req_id,
+        )
     })
     .await;
     match result {
@@ -479,6 +490,7 @@ struct ApiError {
     kind: &'static str,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn complete_locked<F>(
     engine: &mut Engine,
     prompt_fn: F,
@@ -487,25 +499,17 @@ fn complete_locked<F>(
     stop: &[String],
     chat: bool,
     tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    req_id: u64,
 ) -> Result<Usage, ApiError>
 where
-    F: FnOnce(&Engine) -> redpyre_hal::Result<String>,
+    F: FnOnce(&Engine) -> redpyre_hal::Result<Vec<u32>>,
 {
-    let _ = chat;
-    let _ = &engine.defaults;
-    let prompt = prompt_fn(engine).map_err(|e| ApiError {
+    let mut tokens = prompt_fn(engine).map_err(|e| ApiError {
         status: StatusCode::BAD_REQUEST,
         message: e.to_string(),
         kind: "invalid_request_error",
     })?;
     engine.spec.reset().map_err(internal)?;
-    let mut tokens = engine
-        .spec
-        .runtime
-        .model
-        .tokenizer
-        .encode(&prompt)
-        .map_err(internal)?;
     if tokens.is_empty() {
         tokens.push(engine.spec.runtime.model.tokenizer.bos.unwrap_or(0));
     }
@@ -521,10 +525,23 @@ where
         });
     }
     let room = engine.context.saturating_sub(tokens.len());
-    let max_tokens = max_tokens.unwrap_or(room).min(room).max(1);
-    let logits = engine.spec.prefill(&tokens).map_err(internal)?;
-    let id = format!("chatcmpl-{}", now_ts());
+    let max_tokens = max_tokens.unwrap_or(room).min(room);
     let created = now_ts();
+    let prefix = if chat { "chatcmpl" } else { "cmpl" };
+    let id = format!("{prefix}-{created}-{req_id}");
+    if max_tokens == 0 {
+        return Ok(Usage {
+            id,
+            created,
+            model: engine.served_model_name.clone(),
+            text: String::new(),
+            prompt_tokens: tokens.len(),
+            completion_tokens: 0,
+            finish_reason: "length".into(),
+            mtp: None,
+        });
+    }
+    let logits = engine.spec.prefill(&tokens).map_err(internal)?;
     let model = engine.served_model_name.clone();
     if let Some(tx) = tx {
         let role_chunk = if chat {
@@ -547,13 +564,24 @@ where
         let _ = tx.send(format!("data: {role_chunk}\n\n"));
     }
     let mut text = String::new();
+    let mut emitted = 0usize;
     let mut finish = "length".to_string();
     let mut completion_tokens = 0usize;
     let prompt_tokens = tokens.len();
     let stop_ids = engine.spec.runtime.model.tokenizer.stop_ids().to_vec();
+    let hold = stop
+        .iter()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1);
     let generated = engine
         .spec
         .decode(logits, max_tokens, sample, |tok, piece| {
+            if tx.is_some_and(|t| t.is_closed()) {
+                finish = "stop".into();
+                return Ok(false);
+            }
             completion_tokens += 1;
             if stop_ids.contains(&tok) {
                 finish = "stop".into();
@@ -564,17 +592,20 @@ where
                 text.truncate(hit);
                 finish = "stop".into();
                 if let Some(tx) = tx {
-                    emit_delta(tx, &id, created, &model, piece, chat);
+                    flush_stream(tx, &id, created, &model, &text, &mut emitted, chat, 0)?;
                 }
                 return Ok(false);
             }
             if let Some(tx) = tx {
-                emit_delta(tx, &id, created, &model, piece, chat);
+                flush_stream(tx, &id, created, &model, &text, &mut emitted, chat, hold)?;
             }
             Ok(true)
         })
         .map_err(internal)?;
     let _ = generated;
+    if let Some(tx) = tx {
+        let _ = flush_stream(tx, &id, created, &model, &text, &mut emitted, chat, 0);
+    }
     if let Some(tx) = tx {
         let last = if chat {
             json!({
@@ -605,6 +636,31 @@ where
         finish_reason: finish,
         mtp: engine.spec.mtp.as_ref().map(|_| engine.spec.stats.clone()),
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_stream(
+    tx: &tokio::sync::mpsc::UnboundedSender<String>,
+    id: &str,
+    created: u64,
+    model: &str,
+    text: &str,
+    emitted: &mut usize,
+    chat: bool,
+    hold: usize,
+) -> redpyre_hal::Result<()> {
+    let mut end = text.len().saturating_sub(hold);
+    while end > *emitted && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end > *emitted {
+        emit_delta(tx, id, created, model, &text[*emitted..end], chat);
+        *emitted = end;
+    }
+    if tx.is_closed() {
+        return Err(redpyre_hal::HalError::Message("client disconnected".into()));
+    }
+    Ok(())
 }
 
 fn emit_delta(

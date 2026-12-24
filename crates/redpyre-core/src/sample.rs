@@ -100,14 +100,7 @@ impl Sampler {
             }
         }
         let r: f32 = self.rng.gen();
-        let mut acc = 0.0;
-        for (i, p) in probs.iter().enumerate() {
-            acc += *p;
-            if r <= acc {
-                return idx[i] as u32;
-            }
-        }
-        idx[0] as u32
+        sample_indexed(&idx, &probs, r)
     }
 
     pub fn rng_f32(&mut self) -> f32 {
@@ -193,15 +186,23 @@ pub fn sample_from_probs(probs: &[f32], rng: &mut Sampler) -> u32 {
     if probs.is_empty() {
         return 0;
     }
-    let r = rng.rng_f32();
+    let idx: Vec<usize> = (0..probs.len()).collect();
+    sample_indexed(&idx, probs, rng.rng_f32())
+}
+
+fn sample_indexed(idx: &[usize], probs: &[f32], r: f32) -> u32 {
     let mut acc = 0.0;
+    let mut last_pos = None;
     for (i, p) in probs.iter().enumerate() {
-        acc += *p;
-        if r <= acc {
-            return i as u32;
+        if *p > 0.0 {
+            last_pos = Some(i);
+            acc += *p;
+            if r < acc {
+                return idx[i] as u32;
+            }
         }
     }
-    (probs.len() - 1) as u32
+    idx[last_pos.unwrap_or(0)] as u32
 }
 
 /// Leviathan et al. residual distribution `norm(max(p - q, 0))`.

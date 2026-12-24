@@ -21,6 +21,8 @@ quantization layouts; it does not vendor those projects' source.
 - Interleaved RoPE pairing follows the llama.cpp "NORM" convention used by Llama
   GGUF models. NeoX half-head RoPE follows the Qwen2 / GPT-NeoX convention.
 - **Safetensors** layout follows the public Hugging Face Safetensors format.
+- Speculative decoding verification follows Leviathan, Kalman, Matias,
+  "Fast Inference from Transformers via Speculative Decoding" (2023).
 
 ## Rust crates
 
@@ -36,6 +38,6 @@ quantization layouts; it does not vendor those projects' source.
 | thiserror | MIT OR Apache-2.0 |
 | anyhow | MIT OR Apache-2.0 |
 | rand / rand_chacha | MIT OR Apache-2.0 |
-| axum / tokio / tower / tower-http / tokio-stream | MIT |
+| axum / tokio / tower / tokio-stream | MIT |
 
 See `Cargo.lock` for exact versions.

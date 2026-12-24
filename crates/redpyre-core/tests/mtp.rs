@@ -92,13 +92,6 @@ fn mtp_forward_returns_finite_logits_and_hidden() {
     let _ = std::fs::remove_file(mtp);
 }
 
-fn snapshot_bytes(rt: &mut Runtime) -> (usize, Vec<f32>, Vec<f32>) {
-    rt.snapshot_state();
-    // snapshot_state stores an internal copy; reconstruct via rollback invariants
-    // by reading seq len and last hidden after a no-op restore path.
-    (rt.seq_len(), rt.last_hidden().to_vec(), Vec::new())
-}
-
 #[test]
 fn gdp_and_kv_rollback_matches_serial_decode_for_partial_accept() {
     let (base, _mtp) = temps("rollback");
@@ -115,13 +108,13 @@ fn gdp_and_kv_rollback_matches_serial_decode_for_partial_accept() {
     logits = serial.forward_token(t0).unwrap();
     let t1 = redpyre_core::sample::argmax(&logits);
     let _ = serial.forward_token(t1).unwrap();
-    serial.snapshot_state();
+    serial.snapshot_state().unwrap();
     let serial_len = serial.seq_len();
     let serial_hidden = serial.last_hidden().to_vec();
 
     let mut spec = Runtime::new(be, LoadedModel::load(&base).unwrap(), 64).unwrap();
     let _ = spec.prefill(&prompt).unwrap();
-    spec.snapshot_state();
+    spec.snapshot_state().unwrap();
     // Verify a 1+K batch of 3 tokens, then keep only the first 2 (a=1).
     let reject = (t1 + 1) % 128;
     let _ = spec.forward_tokens_trace(&[t0, t1, reject]).unwrap();
@@ -136,11 +129,10 @@ fn gdp_and_kv_rollback_matches_serial_decode_for_partial_accept() {
     let mut serial0 = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
     let _ = serial0.prefill(&prompt).unwrap();
     let _ = serial0.forward_token(t0).unwrap();
-    serial0.snapshot_state();
+    serial0.snapshot_state().unwrap();
     assert_eq!(spec.seq_len(), serial0.seq_len());
     assert_eq!(spec.last_hidden(), serial0.last_hidden());
 
-    let _ = snapshot_bytes;
     let _ = std::fs::remove_file(base);
 }
 
@@ -240,6 +232,78 @@ fn vulkan_mtp_forward_if_available() {
         )
         .unwrap();
     assert!(mtp_logits.iter().all(|v| v.is_finite()));
+    let _ = std::fs::remove_file(base);
+    let _ = std::fs::remove_file(mtp);
+}
+
+#[test]
+fn mtp_cache_len_stays_aligned_across_acceptance_regimes() {
+    let (base, mtp) = temps("align");
+    let be = cpu_backend();
+    let rt = Runtime::new(be.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let draft = MtpRuntime::bind(
+        &be,
+        MtpWeights::load(&mtp).unwrap(),
+        &rt.model,
+        64,
+        rt.embed_handle(),
+        rt.lm_head_handle(),
+    )
+    .unwrap();
+    let mut engine = SpeculativeEngine::new(rt, Some(draft), 2);
+    let tokens = engine.runtime.model.tokenizer.encode("abcd").unwrap();
+    let logits = engine.prefill(&tokens).unwrap();
+    assert_eq!(engine.mtp_cache_len(), Some(tokens.len() - 1));
+    assert_eq!(engine.runtime.seq_len(), tokens.len());
+    let out = engine
+        .decode(logits, 6, SampleParams::greedy(), |_, _| Ok(true))
+        .unwrap();
+    assert!(!out.is_empty());
+    // Last emitted token is not forwarded; MTP stays one behind the trunk.
+    assert_eq!(
+        engine.mtp_cache_len().unwrap() + 1,
+        engine.runtime.seq_len()
+    );
+    let _ = std::fs::remove_file(base);
+    let _ = std::fs::remove_file(mtp);
+}
+
+#[test]
+fn stochastic_mtp_decode_matches_serial_replay_of_accepted_tokens() {
+    let (base, mtp) = temps("stoch");
+    let be = cpu_backend();
+    let rt = Runtime::new(be.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let draft = MtpRuntime::bind(
+        &be,
+        MtpWeights::load(&mtp).unwrap(),
+        &rt.model,
+        64,
+        rt.embed_handle(),
+        rt.lm_head_handle(),
+    )
+    .unwrap();
+    let mut engine = SpeculativeEngine::new(rt, Some(draft), 2);
+    let tokens = engine.runtime.model.tokenizer.encode("ab").unwrap();
+    let logits = engine.prefill(&tokens).unwrap();
+    let sample = SampleParams {
+        temperature: 0.8,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        seed: 7,
+    };
+    let out = engine.decode(logits, 5, sample, |_, _| Ok(true)).unwrap();
+    assert!(!out.is_empty());
+    let mut serial = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = serial.prefill(&tokens).unwrap();
+    for (committed, &tok) in (tokens.len()..).zip(out.iter()) {
+        if committed >= engine.runtime.seq_len() {
+            break;
+        }
+        let _ = serial.forward_token(tok).unwrap();
+    }
+    assert_eq!(engine.runtime.seq_len(), serial.seq_len());
+    assert_eq!(engine.runtime.last_hidden(), serial.last_hidden());
     let _ = std::fs::remove_file(base);
     let _ = std::fs::remove_file(mtp);
 }

@@ -141,9 +141,6 @@ struct MtpScratch {
 
 #[derive(Clone)]
 struct MtpCacheHost {
-    k: Vec<f32>,
-    v: Vec<f32>,
-    idx_k: Vec<f32>,
     len: usize,
     last_hidden: Vec<f32>,
 }
@@ -330,6 +327,11 @@ impl MtpRuntime {
                 logits: backend.alloc_f32(n_vocab.max(1))?,
             },
         };
+        let mut weights = weights;
+        weights.embed.bytes.clear();
+        weights.embed.bytes.shrink_to_fit();
+        weights.lm_head.bytes.clear();
+        weights.lm_head.bytes.shrink_to_fit();
         Ok(Self {
             weights,
             bound,
@@ -366,9 +368,6 @@ impl MtpRuntime {
 
     pub fn snapshot(&mut self) -> Result<()> {
         self.snap = Some(MtpCacheHost {
-            k: self.cache.k.as_f32_slice()?,
-            v: self.cache.v.as_f32_slice()?,
-            idx_k: self.cache.idx_k.as_f32_slice()?,
             len: self.cache.len,
             last_hidden: self.last_hidden.clone(),
         });
@@ -380,9 +379,6 @@ impl MtpRuntime {
             .snap
             .as_ref()
             .ok_or_else(|| error_map("no MTP cache snapshot to restore"))?;
-        self.cache.k.write_f32(&snap.k)?;
-        self.cache.v.write_f32(&snap.v)?;
-        self.cache.idx_k.write_f32(&snap.idx_k)?;
         self.cache.len = snap.len;
         self.last_hidden = snap.last_hidden.clone();
         Ok(())

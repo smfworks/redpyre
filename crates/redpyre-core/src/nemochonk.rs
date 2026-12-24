@@ -297,16 +297,10 @@ impl NemoCache {
     }
 
     pub fn pull_device(&mut self) -> Result<()> {
+        self.pull_recurrent()?;
         let Some(dev) = &self.dev else {
             return Ok(());
         };
-        self.streams = dev.streams.as_f32_slice()?;
-        for (host, gpu) in self.gdp.iter_mut().zip(dev.gdp.iter()) {
-            if let (Some(h), Some(g)) = (host, gpu) {
-                h.conv = g.conv.as_f32_slice()?;
-                h.ssm = g.ssm.as_f32_slice()?;
-            }
-        }
         for (host, gpu) in self.mqa.iter_mut().zip(dev.mqa.iter()) {
             if let (Some(h), Some(g)) = (host, gpu) {
                 h.k = g.k.as_f32_slice()?;
@@ -317,7 +311,37 @@ impl NemoCache {
         Ok(())
     }
 
+    /// Copy only the mutable recurrent GDP / stream state from the device.
+    pub fn pull_recurrent(&mut self) -> Result<()> {
+        let Some(dev) = &self.dev else {
+            return Ok(());
+        };
+        self.streams = dev.streams.as_f32_slice()?;
+        for (host, gpu) in self.gdp.iter_mut().zip(dev.gdp.iter()) {
+            if let (Some(h), Some(g)) = (host, gpu) {
+                h.conv = g.conv.as_f32_slice()?;
+                h.ssm = g.ssm.as_f32_slice()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn push_device(&mut self) -> Result<()> {
+        self.push_recurrent()?;
+        let Some(dev) = &self.dev else {
+            return Ok(());
+        };
+        for (host, gpu) in self.mqa.iter().zip(dev.mqa.iter()) {
+            if let (Some(h), Some(g)) = (host, gpu) {
+                g.k.write_f32(&h.k)?;
+                g.v.write_f32(&h.v)?;
+                g.idx_k.write_f32(&h.idx_k)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn push_recurrent(&mut self) -> Result<()> {
         let Some(dev) = &self.dev else {
             return Ok(());
         };
@@ -326,13 +350,6 @@ impl NemoCache {
             if let (Some(h), Some(g)) = (host, gpu) {
                 g.conv.write_f32(&h.conv)?;
                 g.ssm.write_f32(&h.ssm)?;
-            }
-        }
-        for (host, gpu) in self.mqa.iter().zip(dev.mqa.iter()) {
-            if let (Some(h), Some(g)) = (host, gpu) {
-                g.k.write_f32(&h.k)?;
-                g.v.write_f32(&h.v)?;
-                g.idx_k.write_f32(&h.idx_k)?;
             }
         }
         Ok(())
@@ -534,7 +551,7 @@ impl NemoCache {
         Ok(())
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self) -> Result<()> {
         self.len = 0;
         self.streams.fill(0.0);
         for s in self.gdp.iter_mut().flatten() {
@@ -546,11 +563,13 @@ impl NemoCache {
             s.v.fill(0.0);
             s.idx_k.fill(0.0);
         }
-        let _ = self.push_device();
+        self.push_device()
     }
 
-    pub fn snapshot(&self) -> Self {
-        Self {
+    /// Snapshot only recurrent GDP / stream state. Sparse MQA KV is append-only
+    /// and is rewound by restoring `len`.
+    pub fn snapshot_recurrent(&self) -> NemoRecurrentSnap {
+        NemoRecurrentSnap {
             streams: self.streams.clone(),
             gdp: self
                 .gdp
@@ -562,24 +581,11 @@ impl NemoCache {
                     })
                 })
                 .collect(),
-            mqa: self
-                .mqa
-                .iter()
-                .map(|s| {
-                    s.as_ref().map(|m| MqaState {
-                        k: m.k.clone(),
-                        v: m.v.clone(),
-                        idx_k: m.idx_k.clone(),
-                    })
-                })
-                .collect(),
             len: self.len,
-            max_seq: self.max_seq,
-            dev: None,
         }
     }
 
-    pub fn restore(&mut self, snap: &Self) {
+    pub fn restore_recurrent(&mut self, snap: &NemoRecurrentSnap) {
         self.streams.clone_from(&snap.streams);
         self.gdp = snap
             .gdp
@@ -591,19 +597,14 @@ impl NemoCache {
                 })
             })
             .collect();
-        self.mqa = snap
-            .mqa
-            .iter()
-            .map(|s| {
-                s.as_ref().map(|m| MqaState {
-                    k: m.k.clone(),
-                    v: m.v.clone(),
-                    idx_k: m.idx_k.clone(),
-                })
-            })
-            .collect();
         self.len = snap.len;
     }
+}
+
+pub struct NemoRecurrentSnap {
+    pub streams: Vec<f32>,
+    pub gdp: Vec<Option<GdpState>>,
+    pub len: usize,
 }
 
 pub fn parse_config(g: &GgufFile, n_layer: usize, n_embd: usize) -> Result<NemoChonkConfig> {
@@ -1204,6 +1205,7 @@ pub(crate) fn prefill(
 }
 
 /// One batched target forward that returns logits and NextN hidden for every token.
+/// When `all_logits` is false, only the last token downloads a vocab-sized logit vector.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forward_tokens_trace(
     backend: &dyn ComputeBackend,
@@ -1217,6 +1219,7 @@ pub(crate) fn forward_tokens_trace(
     tokens: &[u32],
     n_embd: usize,
     n_vocab: usize,
+    all_logits: bool,
 ) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
     if tokens.is_empty() {
         return Ok(Vec::new());
@@ -1295,13 +1298,6 @@ pub(crate) fn forward_tokens_trace(
                 n_embd,
                 weights.cfg.rms_eps,
             )?;
-            mv_buf(
-                backend,
-                lm_head,
-                lm_head_h,
-                dev.scratch.hidden.as_ref(),
-                dev.scratch.logits.as_ref(),
-            )?;
             let hidden = dev
                 .scratch
                 .hidden
@@ -1309,13 +1305,23 @@ pub(crate) fn forward_tokens_trace(
                 .into_iter()
                 .take(n_embd.max(1))
                 .collect();
-            let logits = dev
-                .scratch
-                .logits
-                .as_f32_slice()?
-                .into_iter()
-                .take(n_vocab.max(1))
-                .collect();
+            let logits = if all_logits || i + 1 == n {
+                mv_buf(
+                    backend,
+                    lm_head,
+                    lm_head_h,
+                    dev.scratch.hidden.as_ref(),
+                    dev.scratch.logits.as_ref(),
+                )?;
+                dev.scratch
+                    .logits
+                    .as_f32_slice()?
+                    .into_iter()
+                    .take(n_vocab.max(1))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             out.push((logits, hidden));
         }
         backend.copy_slice(

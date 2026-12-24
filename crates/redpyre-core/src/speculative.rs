@@ -50,7 +50,7 @@ impl SpeculativeEngine {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        self.runtime.reset();
+        self.runtime.reset()?;
         if let Some(m) = &mut self.mtp {
             m.reset()?;
         }
@@ -58,28 +58,34 @@ impl SpeculativeEngine {
         Ok(())
     }
 
+    pub fn mtp_cache_len(&self) -> Option<usize> {
+        self.mtp.as_ref().map(|m| m.cache_len())
+    }
+
     /// Prefill the prompt on the trunk and warm the MTP KV with prompt hiddens.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
         if tokens.is_empty() {
             return Err(error_map("empty prompt"));
         }
-        let trace = self.runtime.forward_tokens_trace(tokens)?;
+        if self.mtp.is_none() {
+            return self.runtime.prefill(tokens);
+        }
+        let (logits, hiddens) = self.runtime.forward_tokens_hiddens(tokens)?;
         if let Some(mtp) = &mut self.mtp {
             mtp.reset()?;
             for i in 0..tokens.len().saturating_sub(1) {
-                let hidden = &trace[i].1;
-                let _ = mtp.forward(
+                mtp.forward(
                     self.runtime.backend.as_ref(),
                     &self.runtime.model,
                     self.runtime.embed_handle(),
                     self.runtime.lm_head_handle(),
-                    hidden,
+                    &hiddens[i],
                     tokens[i + 1],
                     false,
                 )?;
             }
         }
-        Ok(trace.last().map(|t| t.0.clone()).unwrap_or_default())
+        Ok(logits)
     }
 
     /// Decode up to `max_tokens` with optional MTP speculation.
@@ -136,29 +142,21 @@ impl SpeculativeEngine {
             let mut verify = Vec::with_capacity(1 + drafts.tokens.len());
             verify.push(pending);
             verify.extend_from_slice(&drafts.tokens);
-            self.runtime.snapshot_state();
+            self.runtime.snapshot_state()?;
             let trace = self.runtime.forward_tokens_trace(&verify)?;
             let accepted = verify_drafts(&trace, &drafts, &sample, &mut sampler)?;
             self.stats.accepted += accepted.n_accepted as u64;
 
-            // Restore and replay the accepted prefix so GDP / KV match serial decode.
-            self.runtime.rollback_state()?;
             let commit = 1 + accepted.n_accepted;
-            let replay = self.runtime.forward_tokens_trace(&verify[..commit])?;
-            if let Some(m) = &mut self.mtp {
-                m.restore()?;
-                for i in 0..commit.saturating_sub(1) {
-                    let _ = m.forward(
-                        self.runtime.backend.as_ref(),
-                        &self.runtime.model,
-                        self.runtime.embed_handle(),
-                        self.runtime.lm_head_handle(),
-                        &replay[i].1,
-                        verify[i + 1],
-                        false,
-                    )?;
-                }
-            }
+            let hiddens = if accepted.n_accepted == drafts.tokens.len() {
+                // Full acceptance: the verify batch already committed every token.
+                trace.iter().map(|t| t.1.clone()).collect::<Vec<_>>()
+            } else {
+                self.runtime.rollback_state()?;
+                let (_last, hs) = self.runtime.forward_tokens_hiddens(&verify[..commit])?;
+                hs
+            };
+            self.sync_mtp(&hidden, pending, &verify, &hiddens, accepted.n_accepted)?;
 
             for tok in drafts.tokens.iter().take(accepted.n_accepted) {
                 if generated.len() >= max_tokens {
@@ -172,10 +170,43 @@ impl SpeculativeEngine {
                 }
             }
             pending = accepted.next_token;
-            logits = replay.last().map(|t| t.0.clone()).unwrap_or_default();
-            let _ = logits;
         }
         Ok(generated)
+    }
+
+    fn sync_mtp(
+        &mut self,
+        hidden_before: &[f32],
+        pending: u32,
+        verify: &[u32],
+        hiddens: &[Vec<f32>],
+        accepted: usize,
+    ) -> Result<()> {
+        let Some(mtp) = &mut self.mtp else {
+            return Ok(());
+        };
+        mtp.restore()?;
+        mtp.forward(
+            self.runtime.backend.as_ref(),
+            &self.runtime.model,
+            self.runtime.embed_handle(),
+            self.runtime.lm_head_handle(),
+            hidden_before,
+            pending,
+            false,
+        )?;
+        for i in 0..accepted {
+            mtp.forward(
+                self.runtime.backend.as_ref(),
+                &self.runtime.model,
+                self.runtime.embed_handle(),
+                self.runtime.lm_head_handle(),
+                &hiddens[i],
+                verify[i + 1],
+                false,
+            )?;
+        }
+        Ok(())
     }
 
     fn draft(

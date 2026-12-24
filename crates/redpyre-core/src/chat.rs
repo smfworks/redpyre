@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use crate::error_map::error_map;
 use crate::nemochonk::apply_chat_template;
+use crate::tokenizer::Tokenizer;
 
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
@@ -170,6 +171,94 @@ pub fn render_nemochonk_chat(
         }
     }
     Ok(out)
+}
+
+fn push_control(tok: &Tokenizer, ids: &mut Vec<u32>, piece: &str) -> redpyre_hal::Result<()> {
+    if let Some(id) = tok.token_id(piece) {
+        ids.push(id);
+        Ok(())
+    } else {
+        ids.extend(tok.encode_raw(piece)?);
+        Ok(())
+    }
+}
+
+fn push_text(tok: &Tokenizer, ids: &mut Vec<u32>, text: &str) -> redpyre_hal::Result<()> {
+    ids.extend(tok.encode_raw(text)?);
+    Ok(())
+}
+
+/// Encode a NemoChonk chat turn with explicit control-token IDs. User/assistant
+/// text is encoded without special-token injection.
+pub fn encode_nemochonk_chat(
+    tok: &Tokenizer,
+    messages: &[ChatMessage],
+    kwargs: &ChatTemplateKwargs,
+) -> redpyre_hal::Result<Vec<u32>> {
+    let mut ids = Vec::new();
+    if tok.add_bos {
+        if let Some(bos) = tok.bos {
+            ids.push(bos);
+        }
+    }
+    let effort = effort_from_kwargs(kwargs);
+    let mut first_user = true;
+    let mut i = 0;
+    while i < messages.len() {
+        let msg = &messages[i];
+        match msg.role.as_str() {
+            "system" => {
+                push_control(tok, &mut ids, "[SYSTEM_PROMPT]")?;
+                push_text(tok, &mut ids, &msg.content)?;
+                push_control(tok, &mut ids, "[/SYSTEM_PROMPT]")?;
+                i += 1;
+            }
+            "user" => {
+                if first_user {
+                    first_user = false;
+                    push_control(tok, &mut ids, "[MODEL_SETTINGS]")?;
+                    push_text(
+                        tok,
+                        &mut ids,
+                        &format!("{{\"reasoning_effort\": \"{effort}\"}}"),
+                    )?;
+                    push_control(tok, &mut ids, "[/MODEL_SETTINGS]")?;
+                }
+                push_control(tok, &mut ids, "[INST]")?;
+                push_text(tok, &mut ids, &msg.content)?;
+                let mut j = i + 1;
+                while j < messages.len() && messages[j].role == "user" {
+                    if !messages[j].content.is_empty() {
+                        if !msg.content.is_empty() || j > i + 1 {
+                            push_text(tok, &mut ids, "\n\n")?;
+                        }
+                        push_text(tok, &mut ids, &messages[j].content)?;
+                    }
+                    j += 1;
+                }
+                push_control(tok, &mut ids, "[/INST]")?;
+                i = j;
+            }
+            "assistant" => {
+                if let Some(reason) = &msg.reasoning_content {
+                    push_control(tok, &mut ids, "[THINK]")?;
+                    push_text(tok, &mut ids, reason)?;
+                    push_control(tok, &mut ids, "[/THINK]")?;
+                }
+                push_text(tok, &mut ids, &msg.content)?;
+                if let Some(eos) = tok.eos {
+                    ids.push(eos);
+                } else {
+                    push_control(tok, &mut ids, "</s>")?;
+                }
+                i += 1;
+            }
+            other => {
+                return Err(error_map(format!("unsupported message role '{other}'")));
+            }
+        }
+    }
+    Ok(ids)
 }
 
 pub fn render_plain_chat(messages: &[ChatMessage]) -> String {
