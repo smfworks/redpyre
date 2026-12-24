@@ -965,34 +965,24 @@ fn run_layers(
         let stage_t0 = std::time::Instant::now();
         {
             let dev = cache.dev.as_ref().unwrap();
-            backend.hc_read(
+            backend.hc_read_rms(
                 dev.streams.as_ref(),
                 b.hc_attn_read.as_ref(),
-                dev.scratch.cur.as_ref(),
-                n_embd,
-                cfg.hc,
-            )?;
-            backend.rmsnorm_buf(
-                dev.scratch.cur.as_ref(),
                 b.attn_norm.as_ref(),
                 dev.scratch.cur.as_ref(),
                 n_embd,
+                cfg.hc,
                 cfg.rms_eps,
             )?;
             if let (Some(moe), Some(side)) = (&layer.moe, &b.moe_side) {
                 let _ = moe;
-                backend.hc_read(
+                backend.hc_read_rms(
                     dev.streams.as_ref(),
                     side.hc_moe_read.as_ref(),
-                    dev.scratch.shortcut.as_ref(),
-                    n_embd,
-                    cfg.hc,
-                )?;
-                backend.rmsnorm_buf(
-                    dev.scratch.shortcut.as_ref(),
                     side.pre_exp_norm.as_ref(),
                     dev.scratch.shortcut.as_ref(),
                     n_embd,
+                    cfg.hc,
                     cfg.rms_eps,
                 )?;
             }
@@ -1024,18 +1014,13 @@ fn run_layers(
         if layer.ffn_norm.is_some() {
             {
                 let dev = cache.dev.as_ref().unwrap();
-                backend.hc_read(
+                backend.hc_read_rms(
                     dev.streams.as_ref(),
                     b.hc_ffn_read.as_ref().unwrap().as_ref(),
-                    dev.scratch.cur.as_ref(),
-                    n_embd,
-                    cfg.hc,
-                )?;
-                backend.rmsnorm_buf(
-                    dev.scratch.cur.as_ref(),
                     b.ffn_norm.as_ref().unwrap().as_ref(),
                     dev.scratch.cur.as_ref(),
                     n_embd,
+                    cfg.hc,
                     cfg.rms_eps,
                 )?;
             }

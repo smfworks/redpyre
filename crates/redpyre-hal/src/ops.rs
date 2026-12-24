@@ -415,6 +415,22 @@ pub trait ComputeBackend: Send + Sync {
         ))
     }
 
+    /// Hyper-connection read followed by in-place RMSNorm of `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_read_rms(
+        &self,
+        streams: &dyn Buffer,
+        read_w: &dyn Buffer,
+        norm_w: &dyn Buffer,
+        out: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.hc_read(streams, read_w, out, n_embd, hc)?;
+        self.rmsnorm_buf(out, norm_w, out, n_embd, eps)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn hc_write(
         &self,

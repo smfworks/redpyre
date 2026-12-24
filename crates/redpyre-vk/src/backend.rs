@@ -98,6 +98,7 @@ const SHADER_INDEXER_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ind
 const SHADER_TOPK_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_rows.spv"));
 const SHADER_TOPK_SERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_serial.spv"));
 const SHADER_TOPK_SORT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/topk_sort.spv"));
+const SHADER_HC_READ_RMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hc_read_rms.spv"));
 const SHADER_WRITE_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/write_rows.spv"));
 const SHADER_LN_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows.spv"));
 
@@ -408,6 +409,7 @@ struct Pipelines {
     causal_shift: Pipe,
     gdp: Pipe,
     hc_read: Pipe,
+    hc_read_rms: Pipe,
     hc_write: Pipe,
     elem: Pipe,
     softplus: Pipe,
@@ -780,6 +782,7 @@ impl VulkanBackend {
             causal_shift: create_pipe(&device, SHADER_CAUSAL_SHIFT, 2, 8)?,
             gdp: create_pipe(&device, SHADER_GDP, 7, 16)?,
             hc_read: create_pipe(&device, SHADER_HC_READ, 3, 12)?,
+            hc_read_rms: create_pipe(&device, SHADER_HC_READ_RMS, 4, 12)?,
             hc_write: create_pipe(&device, SHADER_HC_WRITE, 5, 12)?,
             elem: create_pipe(&device, SHADER_ELEM, 1, 12)?,
             softplus: create_pipe(&device, SHADER_SOFTPLUS, 3, 8)?,
@@ -1356,6 +1359,7 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.causal_shift);
             destroy_pipe(&self.device, &self.pipelines.gdp);
             destroy_pipe(&self.device, &self.pipelines.hc_read);
+            destroy_pipe(&self.device, &self.pipelines.hc_read_rms);
             destroy_pipe(&self.device, &self.pipelines.hc_write);
             destroy_pipe(&self.device, &self.pipelines.elem);
             destroy_pipe(&self.device, &self.pipelines.softplus);
@@ -1705,7 +1709,7 @@ impl ComputeBackend for VulkanBackend {
         self.dispatch(
             &self.pipelines.rmsnorm,
             &[self.lookup(x)?, wb, self.lookup(y)?],
-            &[],
+            &[self.lookup(y)?],
             &pc,
             rows as u32,
             1,
@@ -2269,7 +2273,7 @@ impl ComputeBackend for VulkanBackend {
         self.dispatch(
             &self.pipelines.rms_buf,
             &[self.lookup(x)?, self.lookup(weight)?, self.lookup(y)?],
-            &[],
+            &[self.lookup(y)?],
             &pc,
             as_u32(rows.max(1), "rmsnorm rows")?,
             1,
@@ -2297,7 +2301,7 @@ impl ComputeBackend for VulkanBackend {
                 self.lookup(bias)?,
                 self.lookup(y)?,
             ],
-            &[],
+            &[self.lookup(y)?],
             &pc,
             1,
             1,
@@ -2313,7 +2317,7 @@ impl ComputeBackend for VulkanBackend {
         self.dispatch(
             &self.pipelines.l2,
             &[self.lookup(x)?],
-            &[],
+            &[self.lookup(x)?],
             &pc,
             heads as u32,
             1,
@@ -2410,6 +2414,41 @@ impl ComputeBackend for VulkanBackend {
         self.hc_read_rows(streams, weights, out, n_embd, hc, 1)
     }
 
+    fn hc_read_rms(
+        &self,
+        streams: &dyn Buffer,
+        read_w: &dyn Buffer,
+        norm_w: &dyn Buffer,
+        out: &dyn Buffer,
+        n_embd: usize,
+        hc: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if n_embd == 0 || n_embd > 3072 || self.max_shared_memory < 12544 {
+            self.hc_read(streams, read_w, out, n_embd, hc)?;
+            return self.rmsnorm_buf(out, norm_w, out, n_embd, eps);
+        }
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&(n_embd as u32).to_le_bytes());
+        pc.extend_from_slice(&(hc as u32).to_le_bytes());
+        pc.extend_from_slice(&eps.to_le_bytes());
+        let yb = self.lookup(out)?;
+        self.dispatch(
+            &self.pipelines.hc_read_rms,
+            &[
+                self.lookup(streams)?,
+                self.lookup(read_w)?,
+                self.lookup(norm_w)?,
+                yb,
+            ],
+            &[yb],
+            &pc,
+            1,
+            1,
+            1,
+        )
+    }
+
     fn hc_read_rows(
         &self,
         streams: &dyn Buffer,
@@ -2430,7 +2469,7 @@ impl ComputeBackend for VulkanBackend {
                 self.lookup(weights)?,
                 self.lookup(out)?,
             ],
-            &[],
+            &[self.lookup(out)?],
             &pc,
             n_embd.div_ceil(64) as u32,
             n_tokens.max(1) as u32,
@@ -2477,7 +2516,7 @@ impl ComputeBackend for VulkanBackend {
                 self.lookup(update)?,
                 self.lookup(prev)?,
             ],
-            &[],
+            &[self.lookup(streams)?],
             &pc,
             n_embd.div_ceil(64) as u32,
             hc as u32,
@@ -2493,7 +2532,7 @@ impl ComputeBackend for VulkanBackend {
         self.dispatch(
             &self.pipelines.elem,
             &[self.lookup(x)?],
-            &[],
+            &[self.lookup(x)?],
             &pc,
             n.div_ceil(64) as u32,
             1,
@@ -2509,7 +2548,7 @@ impl ComputeBackend for VulkanBackend {
         self.dispatch(
             &self.pipelines.elem,
             &[self.lookup(x)?],
-            &[],
+            &[self.lookup(x)?],
             &pc,
             n.div_ceil(64) as u32,
             1,
@@ -2531,7 +2570,7 @@ impl ComputeBackend for VulkanBackend {
         self.dispatch(
             &self.pipelines.softplus,
             &[self.lookup(alpha)?, self.lookup(dt_bias)?, self.lookup(a)?],
-            &[],
+            &[self.lookup(alpha)?],
             &pc,
             n.div_ceil(64) as u32,
             1,
@@ -2569,7 +2608,7 @@ impl ComputeBackend for VulkanBackend {
                 self.lookup(weight)?,
                 self.lookup(out)?,
             ],
-            &[],
+            &[self.lookup(out)?],
             &pc,
             heads as u32,
             1,
@@ -2800,7 +2839,7 @@ impl ComputeBackend for VulkanBackend {
                 self.lookup(ids)?,
                 self.lookup(weights)?,
             ],
-            &[],
+            &[self.lookup(ids)?, self.lookup(weights)?],
             &pc,
             1,
             1,
@@ -2987,7 +3026,7 @@ impl ComputeBackend for VulkanBackend {
         self.dispatch(
             &self.pipelines.fill_zero,
             &[self.lookup(x)?],
-            &[],
+            &[self.lookup(x)?],
             &pc,
             n.div_ceil(64) as u32,
             1,
@@ -3055,7 +3094,7 @@ impl ComputeBackend for VulkanBackend {
         self.dispatch(
             &self.pipelines.add_buf,
             &[self.lookup(a)?, self.lookup(b)?, self.lookup(out)?],
-            &[],
+            &[self.lookup(out)?],
             &pc,
             n.div_ceil(64) as u32,
             1,
@@ -3078,7 +3117,7 @@ impl ComputeBackend for VulkanBackend {
         self.dispatch(
             &self.pipelines.copy_slice,
             &[self.lookup(src)?, self.lookup(dst)?],
-            &[],
+            &[self.lookup(dst)?],
             &pc,
             n.div_ceil(64) as u32,
             1,
@@ -3165,7 +3204,7 @@ impl ComputeBackend for VulkanBackend {
         self.dispatch(
             &self.pipelines.add_slots,
             &[self.lookup(down)?, self.lookup(weights)?, self.lookup(out)?],
-            &[],
+            &[self.lookup(out)?],
             &pc,
             n.div_ceil(64) as u32,
             1,
@@ -3345,7 +3384,7 @@ impl ComputeBackend for VulkanBackend {
             && packed_cookie == Some(expert.cookie())
             && packed_tokens == n_tokens
             && packed_experts > 0
-            && n_tokens >= 2048
+            && n_tokens >= 8192
             && cols > 0
             && cols.is_multiple_of(32)
             && stride > 0
@@ -3379,7 +3418,7 @@ impl ComputeBackend for VulkanBackend {
                 ],
                 &[],
                 &pc,
-                as_u32(rows.div_ceil(128), "expert coop rows")?,
+                as_u32(rows.div_ceil(64), "expert coop rows")?,
                 as_u32(packed_experts, "expert coop experts")?,
                 as_u32(n_tokens.div_ceil(64), "expert coop tokens")?,
             );
@@ -3529,7 +3568,7 @@ impl ComputeBackend for VulkanBackend {
                     self.lookup(conv_w)?,
                     self.lookup(conv_tmp)?,
                 ],
-                &[],
+                &[self.lookup(conv)?, self.lookup(conv_tmp)?],
                 &pc,
                 channels.div_ceil(64) as u32,
                 1,
@@ -3559,7 +3598,7 @@ impl ComputeBackend for VulkanBackend {
                 self.lookup(k)?,
                 self.lookup(v)?,
             ],
-            &[],
+            &[self.lookup(q)?, self.lookup(k)?, self.lookup(v)?],
             &pc,
             gx as u32,
             n_tokens as u32,
@@ -3604,7 +3643,7 @@ impl ComputeBackend for VulkanBackend {
                     self.lookup(beta)?,
                     self.lookup(conv_tmp)?,
                 ],
-                &[],
+                &[self.lookup(ssm)?, self.lookup(conv_tmp)?],
                 &pc,
                 heads as u32,
                 gy,
@@ -3633,7 +3672,7 @@ impl ComputeBackend for VulkanBackend {
                 self.lookup(norm)?,
                 self.lookup(gated)?,
             ],
-            &[],
+            &[self.lookup(gated)?],
             &pc,
             heads as u32,
             n_tokens as u32,

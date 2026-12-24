@@ -57,6 +57,7 @@ const SHADERS: &[&str] = &[
     "indexer_rows",
     "topk_rows",
     "topk_sort",
+    "hc_read_rms",
 ];
 
 fn manifest() -> PathBuf {

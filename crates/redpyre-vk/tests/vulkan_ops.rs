@@ -2264,6 +2264,50 @@ fn gdp_prefill_24_heads_matches_cpu_reference() {
 }
 
 #[test]
+fn barrier_elision_preserves_raw_war_and_waw_matvecs() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let rows = 8usize;
+    let cols = 32usize;
+    let mut vals = vec![0.0f32; rows * cols];
+    for (i, v) in vals.iter_mut().enumerate() {
+        *v = ((i % 7) as f32 - 3.0) * 0.05;
+    }
+    let packed = redpyre_formats::quant::quantize_q8_0(&vals).unwrap();
+    let x: Vec<f32> = (0..cols).map(|i| ((i % 5) as f32 - 2.0) * 0.04).collect();
+    let run = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&packed).unwrap();
+        let xb = be.alloc_f32(cols).unwrap();
+        let y0 = be.alloc_f32(rows).unwrap();
+        let y1 = be.alloc_f32(rows).unwrap();
+        let y2 = be.alloc_f32(rows).unwrap();
+        xb.write_f32(&x).unwrap();
+        // Two independent writes of the same input, then a read of the first
+        // output, then a second write of that same output buffer.
+        be.matvec(MatvecKind::Q8_0, wh, xb.as_ref(), y0.as_ref(), rows, cols)
+            .unwrap();
+        be.matvec(MatvecKind::Q8_0, wh, xb.as_ref(), y1.as_ref(), rows, cols)
+            .unwrap();
+        be.rmsnorm_buf(y0.as_ref(), y1.as_ref(), y2.as_ref(), rows, 1e-5)
+            .unwrap();
+        be.matvec(MatvecKind::Q8_0, wh, xb.as_ref(), y0.as_ref(), rows, cols)
+            .unwrap();
+        (
+            y0.as_f32_slice().unwrap(),
+            y1.as_f32_slice().unwrap(),
+            y2.as_f32_slice().unwrap(),
+        )
+    };
+    let cpu_y = run(&cpu);
+    let vk_y = run(&vk);
+    assert_vk_matches_cpu(&cpu_y.0, &vk_y.0);
+    assert_vk_matches_cpu(&cpu_y.1, &vk_y.1);
+    assert_vk_matches_cpu(&cpu_y.2, &vk_y.2);
+}
+
+#[test]
 fn coop_env_overrides_disable_cooperative_paths() {
     assert!(coop_env_allows(None));
     assert!(coop_env_allows(Some("1")));
