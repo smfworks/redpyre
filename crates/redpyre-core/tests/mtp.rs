@@ -429,11 +429,11 @@ fn stochastic_mtp_decode_matches_serial_replay_of_accepted_tokens() {
     let _ = std::fs::remove_file(mtp);
 }
 
-fn prime_parity(backend: std::sync::Arc<dyn redpyre_hal::ComputeBackend>, tag: &str) {
+fn prime_parity(backend: std::sync::Arc<dyn redpyre_hal::ComputeBackend>, tag: &str, prompt: &str) {
     let (base, mtp) = temps(tag);
     let mut rt = Runtime::new(backend.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
-    let tokens = rt.model.tokenizer.encode("abcdefgh").unwrap();
-    assert!(tokens.len() > 2, "prompt too short for MTP prime");
+    let tokens = rt.model.tokenizer.encode(prompt).unwrap();
+    assert!(!tokens.is_empty(), "prompt produced no tokens");
     let _ = rt.prefill(&tokens).unwrap();
     let n = rt.materialize_batch_hiddens().unwrap();
     assert!(n >= tokens.len());
@@ -514,7 +514,7 @@ fn prime_parity(backend: std::sync::Arc<dyn redpyre_hal::ComputeBackend>, tag: &
 
 #[test]
 fn batched_mtp_prime_matches_sequential_cpu() {
-    prime_parity(cpu_backend(), "prime-cpu");
+    prime_parity(cpu_backend(), "prime-cpu", "abcdefgh");
 }
 
 #[test]
@@ -522,5 +522,11 @@ fn batched_mtp_prime_matches_sequential_vulkan() {
     let Some(vk) = vulkan_or_skip() else {
         return;
     };
-    prime_parity(vk, "prime-vk");
+    prime_parity(vk, "prime-vk", "abcdefgh");
+}
+
+#[test]
+fn batched_mtp_prime_short_prompts_match_sequential() {
+    prime_parity(cpu_backend(), "prime-one", "a");
+    prime_parity(cpu_backend(), "prime-two", "ab");
 }

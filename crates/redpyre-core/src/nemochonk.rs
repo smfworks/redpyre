@@ -2205,6 +2205,7 @@ fn mqa_batch(
     let side = bound.mqa_side.as_ref().unwrap();
     let hd = cfg.attn_dim;
     let qn = cfg.attn_heads * hd;
+    let qkv_t0 = std::time::Instant::now();
     {
         let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
         gemm_w(
@@ -2288,6 +2289,14 @@ fn mqa_batch(
             n,
         )?;
         let scale = 1.0 / ((cfg.indexer_dim * cfg.indexer_heads) as f32).sqrt();
+        if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+            backend.sync()?;
+            eprintln!(
+                "redpyre mqa qkv_ms={:.3}",
+                qkv_t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let score_t0 = std::time::Instant::now();
         if backend.mqa_prefill(
             batch.mqa_q.as_ref(),
             st.k.as_ref(),
@@ -2305,6 +2314,13 @@ fn mqa_batch(
             cfg.indexer_top_k,
             scale,
         )? {
+            if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+                backend.sync()?;
+                eprintln!(
+                    "redpyre mqa score_ms={:.3}",
+                    score_t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
             gemm_w(
                 backend,
                 &w.wo,

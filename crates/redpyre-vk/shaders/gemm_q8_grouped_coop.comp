@@ -4,7 +4,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_KHR_shader_subgroup_basic : require
 
-// One expert, 64 rows, and one 64-token chunk of that expert's packed run.
+// One expert, 64 rows, and one 32-token chunk of that expert's packed run.
 // Four wave32 subgroups share the decoded Q8_0 panel. K advances by one
 // 32-value block. Shared rows are padded to 40 halves. Accumulation is FP32.
 
@@ -21,10 +21,11 @@ layout(push_constant) uniform PC {
     uint n_expert;
 } pc;
 
-const uint TILE = 64u;
+const uint TILE_ROW = 64u;
+const uint TILE_TOK = 32u;
 const uint KPAD = 40u;
-shared float16_t tile_a[TILE * KPAD];
-shared float16_t tile_b[TILE * KPAD];
+shared float16_t tile_a[TILE_TOK * KPAD];
+shared float16_t tile_b[TILE_ROW * KPAD];
 shared float tile_c[4 * 256];
 
 uint load_u16(uint byte_off) {
@@ -55,14 +56,14 @@ void mma_tile(uint a_row, uint b_row, uint k0,
 }
 
 void main() {
-    uint tile_row = gl_WorkGroupID.x * TILE;
+    uint tile_row = gl_WorkGroupID.x * TILE_ROW;
     uint expert = gl_WorkGroupID.y;
-    uint tok0 = gl_WorkGroupID.z * TILE;
+    uint tok0 = gl_WorkGroupID.z * TILE_TOK;
     if (tile_row >= pc.rows || expert >= pc.n_expert) return;
     uint count = uint(counts[expert]);
     if (tok0 >= count) return;
     uint start = uint(offsets[expert]);
-    uint chunk_tokens = min(TILE, count - tok0);
+    uint chunk_tokens = min(TILE_TOK, count - tok0);
     uint tid = gl_LocalInvocationID.x;
     uint sg = gl_SubgroupID;
     uint n_blocks = pc.cols / 32u;
@@ -78,7 +79,7 @@ void main() {
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
     for (uint b = 0u; b < n_blocks; ++b) {
-        for (uint i = tid; i < TILE * 32u; i += 128u) {
+        for (uint i = tid; i < TILE_TOK * 32u; i += 128u) {
             uint local = i / 32u;
             uint k = i % 32u;
             float xv = 0.0;
@@ -87,7 +88,7 @@ void main() {
             }
             tile_a[local * KPAD + k] = float16_t(xv);
         }
-        for (uint i = tid; i < TILE * 32u; i += 128u) {
+        for (uint i = tid; i < TILE_ROW * 32u; i += 128u) {
             uint row = tile_row + i / 32u;
             uint k = i % 32u;
             float wv = 0.0;

@@ -957,7 +957,34 @@ impl MtpRuntime {
         {
             return Err(error_map("MTP prime token id is outside the vocabulary"));
         }
-        self.ensure_batch(backend, n)?;
+        const CHUNK: usize = 512;
+        self.ensure_batch(backend, n.min(CHUNK))?;
+        let mut off = 0usize;
+        while off < n {
+            let cn = (n - off).min(CHUNK);
+            self.prime_hidden_chunk(
+                backend,
+                base,
+                embed_h,
+                hidden,
+                off,
+                &tokens[off..off + cn + 1],
+            )?;
+            off += cn;
+        }
+        Ok(())
+    }
+
+    fn prime_hidden_chunk(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        base: &LoadedModel,
+        embed_h: WeightHandle,
+        hidden: &dyn redpyre_hal::Buffer,
+        hidden_row: usize,
+        tokens: &[u32],
+    ) -> Result<()> {
+        let n = tokens.len().saturating_sub(1);
         let n_embd = self.weights.n_embd;
         let n_vocab = self.weights.n_vocab.max(base.config.n_vocab);
         {
@@ -967,7 +994,7 @@ impl MtpRuntime {
                 *dst = tok as f32;
             }
             batch.ids.write_f32(&id_f)?;
-            backend.copy_slice(hidden, 0, batch.h.as_ref(), 0, n * n_embd)?;
+            backend.copy_slice(hidden, hidden_row * n_embd, batch.h.as_ref(), 0, n * n_embd)?;
         }
         let embed_kind = if self.shared_embed {
             base.embed.kind
@@ -1257,27 +1284,30 @@ impl MtpRuntime {
                 return Ok(());
             }
         }
-        for t in 0..n {
-            let pos = start + t;
-            backend.copy_slice(
-                self.batch.as_ref().unwrap().cur.as_ref(),
-                t * n_embd,
-                self.cache.scratch.cur.as_ref(),
-                0,
-                n_embd,
-            )?;
-            self.cache.len = pos;
-            self.mqa(backend)?;
-            backend.copy_slice(
-                self.cache.scratch.mixed.as_ref(),
-                0,
-                self.batch.as_ref().unwrap().mixed.as_ref(),
-                t * n_embd,
-                n_embd,
-            )?;
-        }
+        let fallback = (|| -> Result<()> {
+            for t in 0..n {
+                let pos = start + t;
+                backend.copy_slice(
+                    self.batch.as_ref().unwrap().cur.as_ref(),
+                    t * n_embd,
+                    self.cache.scratch.cur.as_ref(),
+                    0,
+                    n_embd,
+                )?;
+                self.cache.len = pos;
+                self.mqa(backend)?;
+                backend.copy_slice(
+                    self.cache.scratch.mixed.as_ref(),
+                    0,
+                    self.batch.as_ref().unwrap().mixed.as_ref(),
+                    t * n_embd,
+                    n_embd,
+                )?;
+            }
+            Ok(())
+        })();
         self.cache.len = start;
-        Ok(())
+        fallback
     }
 
     fn moe_batch(&mut self, backend: &dyn ComputeBackend, n: usize, n_embd: usize) -> Result<()> {

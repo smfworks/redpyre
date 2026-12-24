@@ -2,7 +2,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : require
 
-layout(local_size_x = 32) in;
+layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer Qb { float q[]; };
 layout(set = 0, binding = 1) readonly buffer Kb { float kcache[]; };
 layout(set = 0, binding = 2) readonly buffer Vb { float vcache[]; };
@@ -11,6 +11,7 @@ layout(set = 0, binding = 4) buffer Ob { float outv[]; };
 layout(push_constant) uniform PC {
     uint n_tokens; uint start; uint heads; uint dim; uint top_k; uint tok0; uint use_sel;
 } pc;
+shared float s_q[256];
 shared float s_partial[32];
 shared float s_dot;
 void main() {
@@ -21,14 +22,19 @@ void main() {
     uint n_kv = pc.start + tok + 1u;
     uint ksel = n_kv < pc.top_k ? n_kv : pc.top_k;
     float attn_scale = inversesqrt(float(pc.dim));
+    for (uint d = tid; d < pc.dim; d += 128u) {
+        s_q[d] = q[(tok * pc.heads + h) * pc.dim + d];
+    }
+    barrier();
     float m = -3.402823e38;
     float l = 0.0;
-    float accv[8];
-    for (uint i = 0u; i < 8u; ++i) accv[i] = 0.0;
+    float accv[2];
+    accv[0] = 0.0;
+    accv[1] = 0.0;
     for (uint s = 0u; s < ksel; ++s) {
         uint t = (pc.use_sel == 0u || n_kv <= pc.top_k) ? s : uint(indices[tok * pc.top_k + s]);
         float partial = 0.0;
-        for (uint d = tid; d < pc.dim; d += 32u) partial += q[(tok * pc.heads + h) * pc.dim + d] * kcache[t * pc.dim + d];
+        for (uint d = tid; d < pc.dim; d += 128u) partial += s_q[d] * kcache[t * pc.dim + d];
         float sub = subgroupAdd(partial);
         float score;
         if (gl_NumSubgroups == 1u) {
@@ -49,7 +55,7 @@ void main() {
         float e = exp(score - m_new);
         l = l * alpha + e;
         uint slot = 0u;
-        for (uint d = tid; d < pc.dim; d += 32u) {
+        for (uint d = tid; d < pc.dim; d += 128u) {
             accv[slot] = accv[slot] * alpha + e * vcache[t * pc.dim + d];
             slot += 1u;
         }
@@ -57,7 +63,7 @@ void main() {
     }
     float inv = l > 0.0 ? 1.0 / l : 0.0;
     uint slot = 0u;
-    for (uint d = tid; d < pc.dim; d += 32u) {
+    for (uint d = tid; d < pc.dim; d += 128u) {
         outv[(tok * pc.heads + h) * pc.dim + d] = accv[slot] * inv;
         slot += 1u;
     }
