@@ -3538,89 +3538,29 @@ impl ComputeBackend for VulkanBackend {
         n_used: usize,
         n_expert: usize,
     ) -> Result<()> {
-        self.ensure_moe_meta(n_expert)?;
-        let counts = self.moe_counts.lock().unwrap();
-        let offsets = self.moe_offsets.lock().unwrap();
-        let counts = counts.as_ref().unwrap();
-        let offsets = offsets.as_ref().unwrap();
-        let mut pc = Vec::new();
-        for v in [n_tokens, n_used, n_expert, 0] {
-            pc.extend_from_slice(&as_u32(v, "moe pack")?.to_le_bytes());
-        }
-        self.dispatch(
-            &self.pipelines.moe_pack_all,
-            &[
-                self.lookup(ids)?,
-                self.lookup(weights)?,
-                self.lookup(tok)?,
-                self.lookup(scale)?,
-                self.lookup(expert)?,
-                self.lookup(slot_row)?,
-                self.lookup(counts.as_ref())?,
-                self.lookup(offsets.as_ref())?,
-            ],
-            &[],
-            &pc,
-            n_expert.max(1) as u32,
-            1,
-            1,
-        )?;
-        let pc1 = as_u32(n_expert, "moe prefix")?.to_le_bytes();
-        self.dispatch(
-            &self.pipelines.moe_prefix,
-            &[
-                self.lookup(counts.as_ref())?,
-                self.lookup(offsets.as_ref())?,
-            ],
-            &[],
-            &pc1,
-            1,
-            1,
-            1,
-        )?;
-        pc.clear();
-        for v in [n_tokens, n_used, n_expert, 1] {
-            pc.extend_from_slice(&as_u32(v, "moe pack")?.to_le_bytes());
-        }
-        self.dispatch(
-            &self.pipelines.moe_pack_all,
-            &[
-                self.lookup(ids)?,
-                self.lookup(weights)?,
-                self.lookup(tok)?,
-                self.lookup(scale)?,
-                self.lookup(expert)?,
-                self.lookup(slot_row)?,
-                self.lookup(counts.as_ref())?,
-                self.lookup(offsets.as_ref())?,
-            ],
-            &[],
-            &pc,
-            n_expert.max(1) as u32,
-            1,
-            1,
-        )?;
-        *self
-            .moe_pack_cookie
-            .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? =
-            Some(expert.cookie());
-        *self
-            .moe_pack_tokens
-            .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? =
-            n_tokens.saturating_mul(n_used);
-        *self
-            .moe_pack_experts
-            .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? = n_expert;
-        // Each prompt token selects an expert at most once, so the packed run
-        // for any expert is at most `n_tokens` long.
-        *self
-            .moe_pack_prompt
-            .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? = n_tokens;
-        Ok(())
+        self.pack_all_experts(
+            ids, weights, tok, scale, expert, slot_row, n_tokens, n_used, n_expert, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_pack_all_distinct(
+        &self,
+        ids: &dyn Buffer,
+        weights: &dyn Buffer,
+        tok: &dyn Buffer,
+        scale: &dyn Buffer,
+        expert: &dyn Buffer,
+        slot_row: &dyn Buffer,
+        n_tokens: usize,
+        n_used: usize,
+        n_expert: usize,
+    ) -> Result<()> {
+        // Production routing (`moe_route` / `moe_route_rows`) never repeats an
+        // expert inside one token, so each expert run is at most `n_tokens`.
+        self.pack_all_experts(
+            ids, weights, tok, scale, expert, slot_row, n_tokens, n_used, n_expert, true,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3759,9 +3699,9 @@ impl ComputeBackend for VulkanBackend {
             } else {
                 self.pipelines.gemm_q8_g_coop.as_ref().unwrap()
             };
-            // Bound z by prompt tokens when the pack recorded them. A packed
-            // expert run cannot exceed the prompt length. Fall back to the
-            // packed row count when that bound is missing.
+            // `moe_pack_all_distinct` records the prompt length because each
+            // token selects an expert at most once. Generic `moe_pack_all`
+            // leaves that bound at 0, so z covers every packed row.
             let z_tokens = if packed_prompt > 0 {
                 packed_prompt.min(n_tokens)
             } else {
@@ -4444,6 +4384,107 @@ impl ComputeBackend for VulkanBackend {
 }
 
 impl VulkanBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn pack_all_experts(
+        &self,
+        ids: &dyn Buffer,
+        weights: &dyn Buffer,
+        tok: &dyn Buffer,
+        scale: &dyn Buffer,
+        expert: &dyn Buffer,
+        slot_row: &dyn Buffer,
+        n_tokens: usize,
+        n_used: usize,
+        n_expert: usize,
+        distinct_per_token: bool,
+    ) -> Result<()> {
+        self.ensure_moe_meta(n_expert)?;
+        let counts = self.moe_counts.lock().unwrap();
+        let offsets = self.moe_offsets.lock().unwrap();
+        let counts = counts.as_ref().unwrap();
+        let offsets = offsets.as_ref().unwrap();
+        let mut pc = Vec::new();
+        for v in [n_tokens, n_used, n_expert, 0] {
+            pc.extend_from_slice(&as_u32(v, "moe pack")?.to_le_bytes());
+        }
+        self.dispatch(
+            &self.pipelines.moe_pack_all,
+            &[
+                self.lookup(ids)?,
+                self.lookup(weights)?,
+                self.lookup(tok)?,
+                self.lookup(scale)?,
+                self.lookup(expert)?,
+                self.lookup(slot_row)?,
+                self.lookup(counts.as_ref())?,
+                self.lookup(offsets.as_ref())?,
+            ],
+            &[],
+            &pc,
+            n_expert.max(1) as u32,
+            1,
+            1,
+        )?;
+        let pc1 = as_u32(n_expert, "moe prefix")?.to_le_bytes();
+        self.dispatch(
+            &self.pipelines.moe_prefix,
+            &[
+                self.lookup(counts.as_ref())?,
+                self.lookup(offsets.as_ref())?,
+            ],
+            &[],
+            &pc1,
+            1,
+            1,
+            1,
+        )?;
+        pc.clear();
+        for v in [n_tokens, n_used, n_expert, 1] {
+            pc.extend_from_slice(&as_u32(v, "moe pack")?.to_le_bytes());
+        }
+        self.dispatch(
+            &self.pipelines.moe_pack_all,
+            &[
+                self.lookup(ids)?,
+                self.lookup(weights)?,
+                self.lookup(tok)?,
+                self.lookup(scale)?,
+                self.lookup(expert)?,
+                self.lookup(slot_row)?,
+                self.lookup(counts.as_ref())?,
+                self.lookup(offsets.as_ref())?,
+            ],
+            &[],
+            &pc,
+            n_expert.max(1) as u32,
+            1,
+            1,
+        )?;
+        *self
+            .moe_pack_cookie
+            .lock()
+            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? =
+            Some(expert.cookie());
+        *self
+            .moe_pack_tokens
+            .lock()
+            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? =
+            n_tokens.saturating_mul(n_used);
+        *self
+            .moe_pack_experts
+            .lock()
+            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? = n_expert;
+        // Generic packs may repeat an expert inside one token, so the only
+        // sound z bound is the packed row count. A distinct-per-token pack
+        // records the prompt length instead.
+        *self
+            .moe_pack_prompt
+            .lock()
+            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? =
+            if distinct_per_token { n_tokens } else { 0 };
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn ensure_moe_meta(&self, n_expert: usize) -> Result<()> {
         let n = n_expert.max(1);

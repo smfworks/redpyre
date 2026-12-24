@@ -2514,7 +2514,9 @@ fn moe_batch(
             cfg.expert_scale,
         )?;
         let packed = n * used;
-        backend.moe_pack_all(
+        // `moe_route_rows` selects distinct experts per token, so the grouped
+        // coop z-grid can be bounded by the prompt length.
+        backend.moe_pack_all_distinct(
             batch.moe_ids.as_ref(),
             batch.moe_w.as_ref(),
             batch.tok.as_ref(),

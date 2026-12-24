@@ -961,6 +961,8 @@ pub trait ComputeBackend: Send + Sync {
         count.write_f32(&[n as f32])
     }
 
+    /// Pack routed expert rows. Expert ids may repeat within a token, so an
+    /// expert run can be longer than `n_tokens`.
     #[allow(clippy::too_many_arguments)]
     fn moe_pack_all(
         &self,
@@ -1010,6 +1012,29 @@ pub trait ComputeBackend: Send + Sync {
         write_prefix(scale, &sv)?;
         write_prefix(expert, &ev)?;
         write_prefix(slot_row, &rv)
+    }
+
+    /// Pack rows after a router that selected distinct experts for each token.
+    ///
+    /// Call this only when every token's `n_used` ids are unique, as
+    /// `moe_route` / `moe_route_rows` guarantee. Vulkan then bounds the grouped
+    /// cooperative z-grid by `n_tokens`. Duplicate ids must use `moe_pack_all`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_pack_all_distinct(
+        &self,
+        ids: &dyn Buffer,
+        weights: &dyn Buffer,
+        tok: &dyn Buffer,
+        scale: &dyn Buffer,
+        expert: &dyn Buffer,
+        slot_row: &dyn Buffer,
+        n_tokens: usize,
+        n_used: usize,
+        n_expert: usize,
+    ) -> Result<()> {
+        self.moe_pack_all(
+            ids, weights, tok, scale, expert, slot_row, n_tokens, n_used, n_expert,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
