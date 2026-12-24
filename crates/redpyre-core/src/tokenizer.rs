@@ -246,6 +246,23 @@ impl Tokenizer {
         &self.stop_ids
     }
 
+    pub fn token_id(&self, piece: &str) -> Option<u32> {
+        self.vocab.get(piece).copied()
+    }
+
+    /// Encode text without treating control pieces as atomic special tokens.
+    pub fn encode_raw(&self, text: &str) -> redpyre_hal::Result<Vec<u32>> {
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.kind {
+            TokenizerKind::ByteBpe => self.encode_byte_bpe(text),
+            TokenizerKind::SentencePiece => self.encode_spm(text),
+            TokenizerKind::Vocab => self.encode_vocab(text),
+            TokenizerKind::Tekken { num3 } => self.encode_tekken(text, num3),
+        }
+    }
+
     pub fn encode(&self, text: &str) -> redpyre_hal::Result<Vec<u32>> {
         if self.tokens.is_empty() {
             return Err(error_map("tokenizer vocab is empty"));
@@ -632,6 +649,9 @@ fn is_special_piece(tok: &str) -> bool {
         return false;
     }
     if tok.starts_with("<|") && tok.ends_with("|>") {
+        return true;
+    }
+    if tok.starts_with('[') && tok.ends_with(']') && tok.len() > 2 {
         return true;
     }
     matches!(

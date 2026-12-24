@@ -1,13 +1,17 @@
 //! Dense Llama/Qwen-style and MoE transformer runtime.
 
+pub mod chat;
 pub mod config;
 mod error_map;
 pub mod fixture;
 pub mod generate;
 pub mod kv;
 pub mod model;
+pub mod mtp;
 pub mod nemochonk;
 pub mod sample;
+pub mod server;
+pub mod speculative;
 pub mod tokenizer;
 pub mod verify;
 

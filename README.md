@@ -14,7 +14,7 @@ Phase 1 is a verified single-stream Dense + MoE engine: Vulkan/RADV primary back
 ## Architecture
 
 ```
-redpyre-cli          probe / run / bench / verify
+redpyre-cli          probe / run / bench / serve / verify
     │
 redpyre-core         Dense Llama/Qwen + MoE runtime, KV cache, sampling, tokenizer
     │
@@ -80,6 +80,12 @@ NemoChonk Nano (`general.architecture = nemochonk`) loads from the ggml-org MXFP
 ./target/release/redpyre bench \
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --pp 512 --tg 128 --backend vk
+
+# OpenAI-compatible HTTP server (optional MTP draft)
+./target/release/redpyre serve \
+  --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --mtp-model /path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --host 127.0.0.1 --port 8080 --backend vk
 
 ./target/release/redpyre verify \
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \

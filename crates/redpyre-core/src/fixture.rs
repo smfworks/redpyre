@@ -457,8 +457,24 @@ fn tiny_nemochonk_gguf_bytes_ex(decay_min: f32, experts: ExpertStore) -> Vec<u8>
     tiny_nemochonk_gguf_bytes_ex_top(decay_min, experts, 4)
 }
 
+/// Tiny NemoChonk GGUF whose vocab includes every GPT-2 byte piece for HTTP chat tests.
+pub fn write_tiny_nemochonk_http_gguf(path: &Path) -> std::io::Result<()> {
+    std::fs::write(
+        path,
+        tiny_nemochonk_gguf_bytes_ex_vocab(0.0, ExpertStore::Mxfp4, 4, 259),
+    )
+}
+
 fn tiny_nemochonk_gguf_bytes_ex_top(decay_min: f32, experts: ExpertStore, idx_top: u32) -> Vec<u8> {
-    let n_vocab = 128usize;
+    tiny_nemochonk_gguf_bytes_ex_vocab(decay_min, experts, idx_top, 128)
+}
+
+fn tiny_nemochonk_gguf_bytes_ex_vocab(
+    decay_min: f32,
+    experts: ExpertStore,
+    idx_top: u32,
+    n_vocab: usize,
+) -> Vec<u8> {
     let n_embd = 128usize;
     let n_layer = 4usize;
     let n_head = 2usize;
@@ -973,6 +989,260 @@ fn fill_ones(data: &mut [u8]) {
     for chunk in data.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&1.0f32.to_le_bytes());
     }
+}
+
+/// Standalone tiny MTP GGUF matching [`tiny_nemochonk_gguf_bytes`] embed/head.
+pub fn write_tiny_nemochonk_mtp_gguf(path: &Path) -> std::io::Result<()> {
+    std::fs::write(path, tiny_nemochonk_mtp_gguf_bytes())
+}
+
+pub fn tiny_nemochonk_mtp_gguf_bytes() -> Vec<u8> {
+    let n_vocab = 128usize;
+    let n_embd = 128usize;
+    let n_layer = 5usize;
+    let il = 4usize;
+    let n_head = 2usize;
+    let attn_dim = 32usize;
+    let ssm_heads = 2usize;
+    let ssm_state = 128usize;
+    let ssm_inner = 128usize;
+    let n_expert = 4usize;
+    let n_used = 2usize;
+    let latent = 32usize;
+    let exp_ff = 32usize;
+    let dense_ff = 64usize;
+    let idx_heads = 2usize;
+    let idx_dim = 16usize;
+    let idx_top = 4usize;
+    let kv = [0u32, 1, 0, 1, 1];
+    let n_ff = [dense_ff as u32, 0, 0, dense_ff as u32, 0];
+    let n_ff_exp = [0u32, exp_ff as u32, exp_ff as u32, 0, exp_ff as u32];
+
+    let mut w = GgufWriter::new();
+    w.add_meta(
+        "general.architecture",
+        GgufValue::String("nemochonk".into()),
+    );
+    w.add_meta("general.alignment", GgufValue::U32(32));
+    w.add_meta("nemochonk.embedding_length", GgufValue::U32(n_embd as u32));
+    w.add_meta("nemochonk.block_count", GgufValue::U32(n_layer as u32));
+    w.add_meta("nemochonk.nextn_predict_layers", GgufValue::U32(1));
+    w.add_meta("nemochonk.context_length", GgufValue::U32(256));
+    w.add_meta(
+        "nemochonk.attention.head_count",
+        GgufValue::U32(n_head as u32),
+    );
+    w.add_meta(
+        "nemochonk.attention.head_count_kv",
+        GgufValue::Array(kv.iter().map(|v| GgufValue::U32(*v)).collect()),
+    );
+    w.add_meta(
+        "nemochonk.feed_forward_length",
+        GgufValue::Array(n_ff.iter().map(|v| GgufValue::U32(*v)).collect()),
+    );
+    w.add_meta(
+        "nemochonk.expert_feed_forward_length",
+        GgufValue::Array(n_ff_exp.iter().map(|v| GgufValue::U32(*v)).collect()),
+    );
+    w.add_meta(
+        "nemochonk.attention.key_length",
+        GgufValue::U32(attn_dim as u32),
+    );
+    w.add_meta(
+        "nemochonk.attention.value_length",
+        GgufValue::U32(attn_dim as u32),
+    );
+    w.add_meta(
+        "nemochonk.attention.layer_norm_rms_epsilon",
+        GgufValue::F32(1e-5),
+    );
+    w.add_meta(
+        "nemochonk.attention.layer_norm_epsilon",
+        GgufValue::F32(1e-6),
+    );
+    w.add_meta("nemochonk.expert_count", GgufValue::U32(n_expert as u32));
+    w.add_meta("nemochonk.expert_used_count", GgufValue::U32(n_used as u32));
+    w.add_meta("nemochonk.expert_shared_count", GgufValue::U32(1));
+    w.add_meta("nemochonk.expert_weights_scale", GgufValue::F32(3.16));
+    w.add_meta("nemochonk.expert_weights_norm", GgufValue::Bool(true));
+    w.add_meta("nemochonk.expert_gating_func", GgufValue::U32(2));
+    w.add_meta("nemochonk.moe_latent_size", GgufValue::U32(latent as u32));
+    w.add_meta(
+        "nemochonk.attention.indexer.head_count",
+        GgufValue::U32(idx_heads as u32),
+    );
+    w.add_meta(
+        "nemochonk.attention.indexer.key_length",
+        GgufValue::U32(idx_dim as u32),
+    );
+    w.add_meta(
+        "nemochonk.attention.indexer.top_k",
+        GgufValue::U32(idx_top as u32),
+    );
+    w.add_meta("nemochonk.ssm.conv_kernel", GgufValue::U32(4));
+    w.add_meta(
+        "nemochonk.ssm.group_count",
+        GgufValue::U32(ssm_heads as u32),
+    );
+    w.add_meta("nemochonk.ssm.state_size", GgufValue::U32(ssm_state as u32));
+    w.add_meta(
+        "nemochonk.ssm.time_step_rank",
+        GgufValue::U32(ssm_heads as u32),
+    );
+    w.add_meta("nemochonk.ssm.inner_size", GgufValue::U32(ssm_inner as u32));
+    w.add_meta("nemochonk.ssm.decay_min", GgufValue::F32(0.0));
+    w.add_meta(
+        "nemochonk.router_bias_space",
+        GgufValue::String("score".into()),
+    );
+    w.add_meta("nemochonk.hyper_connection.count", GgufValue::U32(3));
+    w.add_meta("nemochonk.vocab_size", GgufValue::U32(n_vocab as u32));
+
+    let mut rng = Lcg(0xC0FFEE);
+    add_q8(
+        &mut w,
+        "token_embd.weight",
+        &[n_embd as u64, n_vocab as u64],
+        &mut rng,
+        0.05,
+    );
+    add_q8(
+        &mut w,
+        "output.weight",
+        &[n_embd as u64, n_vocab as u64],
+        &mut rng,
+        0.05,
+    );
+    add_norm(&mut w, &format!("blk.{il}.nextn.enorm.weight"), n_embd);
+    add_norm(&mut w, &format!("blk.{il}.nextn.hnorm.weight"), n_embd);
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.nextn.eh_proj.weight"),
+        &[(n_embd * 2) as u64, n_embd as u64],
+        &mut rng,
+        0.04,
+    );
+    add_norm(
+        &mut w,
+        &format!("blk.{il}.nextn.shared_head_norm.weight"),
+        n_embd,
+    );
+    add_norm(&mut w, &format!("blk.{il}.attn_norm.weight"), n_embd);
+    add_norm(&mut w, &format!("blk.{il}.ffn_norm.weight"), n_embd);
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.attn_q.weight"),
+        &[n_embd as u64, (n_head * attn_dim) as u64],
+        &mut rng,
+        0.04,
+    );
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.attn_k.weight"),
+        &[n_embd as u64, attn_dim as u64],
+        &mut rng,
+        0.04,
+    );
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.attn_v.weight"),
+        &[n_embd as u64, attn_dim as u64],
+        &mut rng,
+        0.04,
+    );
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.attn_output.weight"),
+        &[(n_head * attn_dim) as u64, n_embd as u64],
+        &mut rng,
+        0.04,
+    );
+    add_norm(&mut w, &format!("blk.{il}.indexer.q_norm.weight"), n_embd);
+    add_zeros(&mut w, &format!("blk.{il}.indexer.q_norm.bias"), n_embd);
+    add_norm(&mut w, &format!("blk.{il}.indexer.k_norm.weight"), idx_dim);
+    add_zeros(&mut w, &format!("blk.{il}.indexer.k_norm.bias"), idx_dim);
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.indexer.attn_q_b.weight"),
+        &[n_embd as u64, (idx_heads * idx_dim) as u64],
+        &mut rng,
+        0.04,
+    );
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.indexer.attn_k.weight"),
+        &[n_embd as u64, idx_dim as u64],
+        &mut rng,
+        0.04,
+    );
+    add_bf16(
+        &mut w,
+        &format!("blk.{il}.indexer.proj.weight"),
+        &[n_embd as u64, idx_heads as u64],
+        &mut rng,
+        0.04,
+    );
+    add_norm(&mut w, &format!("blk.{il}.ffn_pre_exp_norm.weight"), n_embd);
+    add_f32(
+        &mut w,
+        &format!("blk.{il}.ffn_gate_inp.weight"),
+        &[n_embd as u64, n_expert as u64],
+        &mut rng,
+        0.05,
+    );
+    add_f32(
+        &mut w,
+        &format!("blk.{il}.exp_probs_b.bias"),
+        &[n_expert as u64],
+        &mut rng,
+        0.01,
+    );
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.ffn_latent_down.weight"),
+        &[n_embd as u64, latent as u64],
+        &mut rng,
+        0.04,
+    );
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.ffn_latent_up.weight"),
+        &[latent as u64, n_embd as u64],
+        &mut rng,
+        0.04,
+    );
+    add_norm(&mut w, &format!("blk.{il}.ffn_routed_norm.weight"), latent);
+    add_experts(
+        &mut w,
+        &format!("blk.{il}.ffn_up_exps.weight"),
+        &[latent as u64, exp_ff as u64, n_expert as u64],
+        &mut rng,
+        0.05,
+        ExpertStore::Mxfp4,
+    );
+    add_experts(
+        &mut w,
+        &format!("blk.{il}.ffn_down_exps.weight"),
+        &[exp_ff as u64, latent as u64, n_expert as u64],
+        &mut rng,
+        0.05,
+        ExpertStore::Mxfp4,
+    );
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.ffn_up_shexp.weight"),
+        &[n_embd as u64, exp_ff as u64],
+        &mut rng,
+        0.04,
+    );
+    add_q8(
+        &mut w,
+        &format!("blk.{il}.ffn_down_shexp.weight"),
+        &[exp_ff as u64, n_embd as u64],
+        &mut rng,
+        0.04,
+    );
+    w.to_bytes().expect("mtp fixture")
 }
 
 struct Lcg(u64);

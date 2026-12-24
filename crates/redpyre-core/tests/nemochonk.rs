@@ -128,7 +128,7 @@ fn gdp_state_rollback_restores_logits() {
     let path = temp("rollback");
     let mut rt = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 32).unwrap();
     let _ = rt.forward_token(1).unwrap();
-    rt.snapshot_state();
+    rt.snapshot_state().unwrap();
     let a = rt.forward_token(5).unwrap();
     rt.rollback_state().unwrap();
     let b = rt.forward_token(5).unwrap();
@@ -304,7 +304,7 @@ fn shorter_prefill_reuses_batch_capacity() {
     assert_eq!(first.len(), 128);
     rt = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 16).unwrap();
     let _ = rt.prefill(&[1, 100, 101, 7, 8]).unwrap();
-    rt.reset();
+    rt.reset().unwrap();
     let short = rt.prefill(&[1, 100]).unwrap();
     let mut fresh = Runtime::new(cpu_backend(), LoadedModel::load(&path).unwrap(), 16).unwrap();
     let fresh_short = fresh.prefill(&[1, 100]).unwrap();
@@ -316,10 +316,12 @@ fn shorter_prefill_reuses_batch_capacity() {
     };
     let mut vk_rt = Runtime::new(vk, LoadedModel::load(&path).unwrap(), 16).unwrap();
     let _ = vk_rt.prefill(&[1, 100, 101, 7, 8]).unwrap();
-    vk_rt.reset();
+    vk_rt.reset().unwrap();
     let vk_short = vk_rt.prefill(&[1, 100]).unwrap();
     let mut vk_fresh = Runtime::new(
-        redpyre_vk::VulkanBackend::new().map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn redpyre_hal::ComputeBackend>).unwrap(),
+        redpyre_vk::VulkanBackend::new()
+            .map(|b| std::sync::Arc::new(b) as std::sync::Arc<dyn redpyre_hal::ComputeBackend>)
+            .unwrap(),
         LoadedModel::load(&path).unwrap(),
         16,
     )
@@ -411,7 +413,12 @@ fn real_gguf_prefix_matches_baseline_input_ids_when_present() {
     );
 }
 
-fn parity_prompt(backend: std::sync::Arc<dyn redpyre_hal::ComputeBackend>, path: &std::path::Path, tokens: &[u32], ctx: usize) -> (Vec<f32>, Vec<f32>) {
+fn parity_prompt(
+    backend: std::sync::Arc<dyn redpyre_hal::ComputeBackend>,
+    path: &std::path::Path,
+    tokens: &[u32],
+    ctx: usize,
+) -> (Vec<f32>, Vec<f32>) {
     let mut stepped = Runtime::new(backend.clone(), LoadedModel::load(path).unwrap(), ctx).unwrap();
     let mut step_logits = Vec::new();
     for &tok in tokens {
@@ -446,14 +453,19 @@ fn sparse_mqa_top_k_above_256_matches_stepped_decode() {
     let tokens: Vec<u32> = (0..320).map(|i| 1 + (i % 120) as u32).collect();
     let (cpu_step, cpu_pre) = parity_prompt(cpu_backend(), &path, &tokens, 384);
     let cpu_diff = max_abs(&cpu_step, &cpu_pre);
-    assert!(cpu_diff < 1e-4, "CPU top-k 300 prefill diverged: {cpu_diff}");
+    assert!(
+        cpu_diff < 1e-4,
+        "CPU top-k 300 prefill diverged: {cpu_diff}"
+    );
     let Some(vk) = vulkan_or_skip() else {
         let _ = std::fs::remove_file(path);
         return;
     };
     let (vk_step, vk_pre) = parity_prompt(vk, &path, &tokens, 384);
     let vk_diff = max_abs(&vk_step, &vk_pre);
-    assert!(vk_diff < 2e-3, "Vulkan top-k 300 prefill diverged: {vk_diff}");
+    assert!(
+        vk_diff < 2e-3,
+        "Vulkan top-k 300 prefill diverged: {vk_diff}"
+    );
     let _ = std::fs::remove_file(path);
 }
-

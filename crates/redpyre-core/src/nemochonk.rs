@@ -297,16 +297,10 @@ impl NemoCache {
     }
 
     pub fn pull_device(&mut self) -> Result<()> {
+        self.pull_recurrent()?;
         let Some(dev) = &self.dev else {
             return Ok(());
         };
-        self.streams = dev.streams.as_f32_slice()?;
-        for (host, gpu) in self.gdp.iter_mut().zip(dev.gdp.iter()) {
-            if let (Some(h), Some(g)) = (host, gpu) {
-                h.conv = g.conv.as_f32_slice()?;
-                h.ssm = g.ssm.as_f32_slice()?;
-            }
-        }
         for (host, gpu) in self.mqa.iter_mut().zip(dev.mqa.iter()) {
             if let (Some(h), Some(g)) = (host, gpu) {
                 h.k = g.k.as_f32_slice()?;
@@ -317,7 +311,37 @@ impl NemoCache {
         Ok(())
     }
 
+    /// Copy only the mutable recurrent GDP / stream state from the device.
+    pub fn pull_recurrent(&mut self) -> Result<()> {
+        let Some(dev) = &self.dev else {
+            return Ok(());
+        };
+        self.streams = dev.streams.as_f32_slice()?;
+        for (host, gpu) in self.gdp.iter_mut().zip(dev.gdp.iter()) {
+            if let (Some(h), Some(g)) = (host, gpu) {
+                h.conv = g.conv.as_f32_slice()?;
+                h.ssm = g.ssm.as_f32_slice()?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn push_device(&mut self) -> Result<()> {
+        self.push_recurrent()?;
+        let Some(dev) = &self.dev else {
+            return Ok(());
+        };
+        for (host, gpu) in self.mqa.iter().zip(dev.mqa.iter()) {
+            if let (Some(h), Some(g)) = (host, gpu) {
+                g.k.write_f32(&h.k)?;
+                g.v.write_f32(&h.v)?;
+                g.idx_k.write_f32(&h.idx_k)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn push_recurrent(&mut self) -> Result<()> {
         let Some(dev) = &self.dev else {
             return Ok(());
         };
@@ -326,13 +350,6 @@ impl NemoCache {
             if let (Some(h), Some(g)) = (host, gpu) {
                 g.conv.write_f32(&h.conv)?;
                 g.ssm.write_f32(&h.ssm)?;
-            }
-        }
-        for (host, gpu) in self.mqa.iter().zip(dev.mqa.iter()) {
-            if let (Some(h), Some(g)) = (host, gpu) {
-                g.k.write_f32(&h.k)?;
-                g.v.write_f32(&h.v)?;
-                g.idx_k.write_f32(&h.idx_k)?;
             }
         }
         Ok(())
@@ -524,9 +541,7 @@ impl NemoCache {
             expert_down: backend.alloc_f32(n * cfg.n_expert_used.max(1) * cfg.latent.max(1))?,
             expert_id: backend.alloc_f32(n * cfg.n_expert_used.max(1))?,
             slot_row: backend.alloc_f32(n * cfg.n_expert_used.max(1))?,
-            conv_tmp: backend.alloc_f32(
-                n * (h * d + r * h * d + r * h * v).max(1),
-            )?,
+            conv_tmp: backend.alloc_f32(n * (h * d + r * h * d + r * h * v).max(1))?,
             hidden: backend.alloc_f32(n * n_embd)?,
             iq: backend.alloc_f32(n * cfg.indexer_heads.max(1) * cfg.indexer_dim.max(1))?,
             idx_w: backend.alloc_f32(n * cfg.indexer_heads.max(1))?,
@@ -536,7 +551,7 @@ impl NemoCache {
         Ok(())
     }
 
-    pub fn reset(&mut self) {
+    pub fn reset(&mut self) -> Result<()> {
         self.len = 0;
         self.streams.fill(0.0);
         for s in self.gdp.iter_mut().flatten() {
@@ -548,11 +563,13 @@ impl NemoCache {
             s.v.fill(0.0);
             s.idx_k.fill(0.0);
         }
-        let _ = self.push_device();
+        self.push_device()
     }
 
-    pub fn snapshot(&self) -> Self {
-        Self {
+    /// Snapshot only recurrent GDP / stream state. Sparse MQA KV is append-only
+    /// and is rewound by restoring `len`.
+    pub fn snapshot_recurrent(&self) -> NemoRecurrentSnap {
+        NemoRecurrentSnap {
             streams: self.streams.clone(),
             gdp: self
                 .gdp
@@ -564,24 +581,11 @@ impl NemoCache {
                     })
                 })
                 .collect(),
-            mqa: self
-                .mqa
-                .iter()
-                .map(|s| {
-                    s.as_ref().map(|m| MqaState {
-                        k: m.k.clone(),
-                        v: m.v.clone(),
-                        idx_k: m.idx_k.clone(),
-                    })
-                })
-                .collect(),
             len: self.len,
-            max_seq: self.max_seq,
-            dev: None,
         }
     }
 
-    pub fn restore(&mut self, snap: &Self) {
+    pub fn restore_recurrent(&mut self, snap: &NemoRecurrentSnap) {
         self.streams.clone_from(&snap.streams);
         self.gdp = snap
             .gdp
@@ -593,19 +597,14 @@ impl NemoCache {
                 })
             })
             .collect();
-        self.mqa = snap
-            .mqa
-            .iter()
-            .map(|s| {
-                s.as_ref().map(|m| MqaState {
-                    k: m.k.clone(),
-                    v: m.v.clone(),
-                    idx_k: m.idx_k.clone(),
-                })
-            })
-            .collect();
         self.len = snap.len;
     }
+}
+
+pub struct NemoRecurrentSnap {
+    pub streams: Vec<f32>,
+    pub gdp: Vec<Option<GdpState>>,
+    pub len: usize,
 }
 
 pub fn parse_config(g: &GgufFile, n_layer: usize, n_embd: usize) -> Result<NemoChonkConfig> {
@@ -1095,6 +1094,15 @@ fn run_layers(
     Ok(logits.into_iter().take(n_vocab.max(1)).collect())
 }
 
+/// Post-`output_norm` hidden used as NextN `h` (llama.cpp `t_h_nextn`).
+pub(crate) fn last_hidden(cache: &NemoCache, n_embd: usize) -> Result<Vec<f32>> {
+    let Some(dev) = cache.dev.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let hidden = dev.scratch.hidden.as_f32_slice()?;
+    Ok(hidden.into_iter().take(n_embd.max(1)).collect())
+}
+
 /// Embed the whole prompt, batch the linear projections, and keep GDP / MQA
 /// state recurrent. Logits are read only after the last prompt token.
 #[allow(clippy::too_many_arguments)]
@@ -1115,7 +1123,9 @@ pub(crate) fn prefill(
         return Ok(Vec::new());
     }
     if tokens.iter().any(|&t| t as usize >= n_vocab.max(1)) {
-        return Err(HalError::Shape("prefill token id is outside the vocabulary".into()));
+        return Err(HalError::Shape(
+            "prefill token id is outside the vocabulary".into(),
+        ));
     }
     if cache.len + tokens.len() > cache.max_seq {
         return Err(HalError::Shape("context overflow".into()));
@@ -1123,7 +1133,15 @@ pub(crate) fn prefill(
     cache.ensure_device(backend, weights, n_embd, n_vocab.max(lm_head.rows))?;
     let n = tokens.len();
     cache.ensure_batch(backend, weights, n_embd, n)?;
-    let ids = cache.dev.as_ref().unwrap().batch.as_ref().unwrap().ids.as_ref();
+    let ids = cache
+        .dev
+        .as_ref()
+        .unwrap()
+        .batch
+        .as_ref()
+        .unwrap()
+        .ids
+        .as_ref();
     let mut id_f = vec![0.0f32; ids.len_bytes() / 4];
     for (dst, &tok) in id_f.iter_mut().zip(tokens.iter()) {
         *dst = tok as f32;
@@ -1184,6 +1202,151 @@ pub(crate) fn prefill(
     )?;
     let logits = dev.scratch.logits.as_f32_slice()?;
     Ok(logits.into_iter().take(n_vocab.max(1)).collect())
+}
+
+/// One batched target forward that returns logits and NextN hidden for every token.
+/// When `all_logits` is false, only the last token downloads a vocab-sized logit vector.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_tokens_trace(
+    backend: &dyn ComputeBackend,
+    embed: &Weight,
+    embed_h: WeightHandle,
+    lm_head: &Weight,
+    lm_head_h: WeightHandle,
+    weights: &NemoChonkWeights,
+    bound: &NemoBound,
+    cache: &mut NemoCache,
+    tokens: &[u32],
+    n_embd: usize,
+    n_vocab: usize,
+    all_logits: bool,
+) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+    if tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+    if tokens.iter().any(|&t| t as usize >= n_vocab.max(1)) {
+        return Err(HalError::Shape(
+            "prefill token id is outside the vocabulary".into(),
+        ));
+    }
+    if cache.len + tokens.len() > cache.max_seq {
+        return Err(HalError::Shape("context overflow".into()));
+    }
+    cache.ensure_device(backend, weights, n_embd, n_vocab.max(lm_head.rows))?;
+    let n = tokens.len();
+    cache.ensure_batch(backend, weights, n_embd, n)?;
+    let ids = cache
+        .dev
+        .as_ref()
+        .unwrap()
+        .batch
+        .as_ref()
+        .unwrap()
+        .ids
+        .as_ref();
+    let mut id_f = vec![0.0f32; ids.len_bytes() / 4];
+    for (dst, &tok) in id_f.iter_mut().zip(tokens.iter()) {
+        *dst = tok as f32;
+    }
+    ids.write_f32(&id_f)?;
+    {
+        let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
+        backend.embed_rows(
+            embed.kind,
+            embed_h,
+            batch.ids.as_ref(),
+            batch.rows.as_ref(),
+            n,
+            n_embd,
+            n_vocab,
+        )?;
+        backend.fill_streams_rows(
+            batch.streams.as_ref(),
+            batch.rows.as_ref(),
+            n_embd,
+            weights.cfg.hc,
+            n,
+        )?;
+    }
+    let hc = weights.cfg.hc;
+    let start = cache.len;
+    run_layers_batch(backend, weights, bound, cache, n, n_embd, start)?;
+    cache.len = start + n;
+    let mut out = Vec::with_capacity(n);
+    {
+        let dev = cache.dev.as_ref().unwrap();
+        let streams = dev.batch.as_ref().unwrap().streams.as_ref();
+        for i in 0..n {
+            backend.copy_slice(
+                streams,
+                i * hc * n_embd,
+                dev.streams.as_ref(),
+                0,
+                hc * n_embd,
+            )?;
+            backend.hc_read(
+                dev.streams.as_ref(),
+                bound.hc_head_read.as_ref(),
+                dev.scratch.hidden.as_ref(),
+                n_embd,
+                hc,
+            )?;
+            backend.rmsnorm_buf(
+                dev.scratch.hidden.as_ref(),
+                bound.output_norm.as_ref(),
+                dev.scratch.hidden.as_ref(),
+                n_embd,
+                weights.cfg.rms_eps,
+            )?;
+            let hidden = dev
+                .scratch
+                .hidden
+                .as_f32_slice()?
+                .into_iter()
+                .take(n_embd.max(1))
+                .collect();
+            let logits = if all_logits || i + 1 == n {
+                mv_buf(
+                    backend,
+                    lm_head,
+                    lm_head_h,
+                    dev.scratch.hidden.as_ref(),
+                    dev.scratch.logits.as_ref(),
+                )?;
+                dev.scratch
+                    .logits
+                    .as_f32_slice()?
+                    .into_iter()
+                    .take(n_vocab.max(1))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            out.push((logits, hidden));
+        }
+        backend.copy_slice(
+            streams,
+            (n - 1) * hc * n_embd,
+            dev.streams.as_ref(),
+            0,
+            hc * n_embd,
+        )?;
+        backend.hc_read(
+            dev.streams.as_ref(),
+            bound.hc_head_read.as_ref(),
+            dev.scratch.hidden.as_ref(),
+            n_embd,
+            hc,
+        )?;
+        backend.rmsnorm_buf(
+            dev.scratch.hidden.as_ref(),
+            bound.output_norm.as_ref(),
+            dev.scratch.hidden.as_ref(),
+            n_embd,
+            weights.cfg.rms_eps,
+        )?;
+    }
+    Ok(out)
 }
 
 fn gemm_w(
@@ -1350,12 +1513,54 @@ fn gdp_batch(
     let proj_t0 = std::time::Instant::now();
     {
         let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
-        gemm_w(backend, &w.wq, b.wq.h(), batch.cur.as_ref(), batch.q.as_ref(), n)?;
-        gemm_w(backend, &w.wk, b.wk.h(), batch.cur.as_ref(), batch.k.as_ref(), n)?;
-        gemm_w(backend, &w.wv, b.wv.h(), batch.cur.as_ref(), batch.v.as_ref(), n)?;
-        gemm_w(backend, &w.alpha, b.alpha.h(), batch.cur.as_ref(), batch.alpha.as_ref(), n)?;
-        gemm_w(backend, &w.beta, b.beta.h(), batch.cur.as_ref(), batch.beta.as_ref(), n)?;
-        gemm_w(backend, &w.wg, b.wg.h(), batch.cur.as_ref(), batch.gate.as_ref(), n)?;
+        gemm_w(
+            backend,
+            &w.wq,
+            b.wq.h(),
+            batch.cur.as_ref(),
+            batch.q.as_ref(),
+            n,
+        )?;
+        gemm_w(
+            backend,
+            &w.wk,
+            b.wk.h(),
+            batch.cur.as_ref(),
+            batch.k.as_ref(),
+            n,
+        )?;
+        gemm_w(
+            backend,
+            &w.wv,
+            b.wv.h(),
+            batch.cur.as_ref(),
+            batch.v.as_ref(),
+            n,
+        )?;
+        gemm_w(
+            backend,
+            &w.alpha,
+            b.alpha.h(),
+            batch.cur.as_ref(),
+            batch.alpha.as_ref(),
+            n,
+        )?;
+        gemm_w(
+            backend,
+            &w.beta,
+            b.beta.h(),
+            batch.cur.as_ref(),
+            batch.beta.as_ref(),
+            n,
+        )?;
+        gemm_w(
+            backend,
+            &w.wg,
+            b.wg.h(),
+            batch.cur.as_ref(),
+            batch.gate.as_ref(),
+            n,
+        )?;
         backend.sigmoid_inplace(batch.beta.as_ref(), n * r * h)?;
     }
     if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
@@ -1397,7 +1602,14 @@ fn gdp_batch(
         )? {
             let wo_t0 = std::time::Instant::now();
             let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
-            gemm_w(backend, &w.wo, b.wo.h(), batch.gated.as_ref(), batch.mixed.as_ref(), n)?;
+            gemm_w(
+                backend,
+                &w.wo,
+                b.wo.h(),
+                batch.gated.as_ref(),
+                batch.mixed.as_ref(),
+                n,
+            )?;
             if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
                 backend.sync()?;
                 eprintln!(
@@ -1433,8 +1645,20 @@ fn gdp_batch(
             qn + kn + vn,
             cfg.ssm_conv,
         )?;
-        backend.copy_slice(dev.scratch.conv_out.as_ref(), 0, dev.scratch.q.as_ref(), 0, qn)?;
-        backend.copy_slice(dev.scratch.conv_out.as_ref(), qn, dev.scratch.k.as_ref(), 0, kn)?;
+        backend.copy_slice(
+            dev.scratch.conv_out.as_ref(),
+            0,
+            dev.scratch.q.as_ref(),
+            0,
+            qn,
+        )?;
+        backend.copy_slice(
+            dev.scratch.conv_out.as_ref(),
+            qn,
+            dev.scratch.k.as_ref(),
+            0,
+            kn,
+        )?;
         backend.copy_slice(
             dev.scratch.conv_out.as_ref(),
             qn + kn,
@@ -1444,8 +1668,20 @@ fn gdp_batch(
         )?;
         backend.l2norm_heads(dev.scratch.q.as_ref(), h, d, GDN_L2_EPS)?;
         backend.l2norm_heads(dev.scratch.k.as_ref(), r * h, d, GDN_L2_EPS)?;
-        backend.copy_slice(batch.beta.as_ref(), t * r * h, dev.scratch.beta.as_ref(), 0, r * h)?;
-        backend.copy_slice(batch.alpha.as_ref(), t * h, dev.scratch.alpha.as_ref(), 0, h)?;
+        backend.copy_slice(
+            batch.beta.as_ref(),
+            t * r * h,
+            dev.scratch.beta.as_ref(),
+            0,
+            r * h,
+        )?;
+        backend.copy_slice(
+            batch.alpha.as_ref(),
+            t * h,
+            dev.scratch.alpha.as_ref(),
+            0,
+            h,
+        )?;
         backend.softplus_decay(
             dev.scratch.alpha.as_ref(),
             side.dt_bias.as_ref(),
@@ -1466,7 +1702,13 @@ fn gdp_batch(
             v,
             r,
         )?;
-        backend.copy_slice(batch.gate.as_ref(), t * h * v, dev.scratch.gate.as_ref(), 0, h * v)?;
+        backend.copy_slice(
+            batch.gate.as_ref(),
+            t * h * v,
+            dev.scratch.gate.as_ref(),
+            0,
+            h * v,
+        )?;
         backend.pack_heads(
             dev.scratch.gdp_out.as_ref(),
             dev.scratch.packed.as_ref(),
@@ -1492,7 +1734,14 @@ fn gdp_batch(
         )?;
     }
     let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
-    gemm_w(backend, &w.wo, b.wo.h(), batch.gated.as_ref(), batch.mixed.as_ref(), n)?;
+    gemm_w(
+        backend,
+        &w.wo,
+        b.wo.h(),
+        batch.gated.as_ref(),
+        batch.mixed.as_ref(),
+        n,
+    )?;
     Ok(())
 }
 
@@ -1515,10 +1764,38 @@ fn mqa_batch(
     let qn = cfg.attn_heads * hd;
     {
         let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
-        gemm_w(backend, &w.wq, b.wq.h(), batch.cur.as_ref(), batch.mqa_q.as_ref(), n)?;
-        gemm_w(backend, &w.wk, b.wk.h(), batch.cur.as_ref(), batch.mqa_k.as_ref(), n)?;
-        gemm_w(backend, &w.wv, b.wv.h(), batch.cur.as_ref(), batch.mqa_v.as_ref(), n)?;
-        gemm_w(backend, &w.idx_k, b.idx_k.h(), batch.cur.as_ref(), batch.idx.as_ref(), n)?;
+        gemm_w(
+            backend,
+            &w.wq,
+            b.wq.h(),
+            batch.cur.as_ref(),
+            batch.mqa_q.as_ref(),
+            n,
+        )?;
+        gemm_w(
+            backend,
+            &w.wk,
+            b.wk.h(),
+            batch.cur.as_ref(),
+            batch.mqa_k.as_ref(),
+            n,
+        )?;
+        gemm_w(
+            backend,
+            &w.wv,
+            b.wv.h(),
+            batch.cur.as_ref(),
+            batch.mqa_v.as_ref(),
+            n,
+        )?;
+        gemm_w(
+            backend,
+            &w.idx_k,
+            b.idx_k.h(),
+            batch.cur.as_ref(),
+            batch.idx.as_ref(),
+            n,
+        )?;
     }
     {
         let dev = cache.dev.as_ref().unwrap();
@@ -1585,7 +1862,14 @@ fn mqa_batch(
             cfg.indexer_top_k,
             scale,
         )? {
-            gemm_w(backend, &w.wo, b.wo.h(), batch.attn.as_ref(), batch.mixed.as_ref(), n)?;
+            gemm_w(
+                backend,
+                &w.wo,
+                b.wo.h(),
+                batch.attn.as_ref(),
+                batch.mixed.as_ref(),
+                n,
+            )?;
             return Ok(());
         }
     }
@@ -1594,8 +1878,20 @@ fn mqa_batch(
         let dev = cache.dev.as_ref().unwrap();
         let batch = dev.batch.as_ref().unwrap();
         let st = dev.mqa[il].as_ref().unwrap();
-        backend.copy_slice(batch.mqa_k.as_ref(), t * hd, dev.scratch.mqa_k.as_ref(), 0, hd)?;
-        backend.copy_slice(batch.mqa_v.as_ref(), t * hd, dev.scratch.mqa_v.as_ref(), 0, hd)?;
+        backend.copy_slice(
+            batch.mqa_k.as_ref(),
+            t * hd,
+            dev.scratch.mqa_k.as_ref(),
+            0,
+            hd,
+        )?;
+        backend.copy_slice(
+            batch.mqa_v.as_ref(),
+            t * hd,
+            dev.scratch.mqa_v.as_ref(),
+            0,
+            hd,
+        )?;
         backend.write_row(dev.scratch.mqa_k.as_ref(), st.k.as_ref(), pos, hd)?;
         backend.write_row(dev.scratch.mqa_v.as_ref(), st.v.as_ref(), pos, hd)?;
         backend.copy_slice(
@@ -1619,8 +1915,20 @@ fn mqa_batch(
             pos,
             cfg.indexer_dim,
         )?;
-        backend.copy_slice(batch.mqa_q.as_ref(), t * qn, dev.scratch.mqa_q.as_ref(), 0, qn)?;
-        backend.copy_slice(batch.cur.as_ref(), t * n_embd, dev.scratch.cur.as_ref(), 0, n_embd)?;
+        backend.copy_slice(
+            batch.mqa_q.as_ref(),
+            t * qn,
+            dev.scratch.mqa_q.as_ref(),
+            0,
+            qn,
+        )?;
+        backend.copy_slice(
+            batch.cur.as_ref(),
+            t * n_embd,
+            dev.scratch.cur.as_ref(),
+            0,
+            n_embd,
+        )?;
         let n_kv = pos + 1;
         let ksel = if n_kv <= cfg.indexer_top_k {
             backend.fill_iota(dev.scratch.indices.as_ref(), n_kv)?;
@@ -1686,7 +1994,14 @@ fn mqa_batch(
         )?;
     }
     let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
-    gemm_w(backend, &w.wo, b.wo.h(), batch.attn.as_ref(), batch.mixed.as_ref(), n)?;
+    gemm_w(
+        backend,
+        &w.wo,
+        b.wo.h(),
+        batch.attn.as_ref(),
+        batch.mixed.as_ref(),
+        n,
+    )?;
     Ok(())
 }
 

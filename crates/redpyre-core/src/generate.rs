@@ -4,7 +4,9 @@ use std::time::Instant;
 use redpyre_hal::{ComputeBackend, Result};
 
 use crate::model::{LoadedModel, Runtime};
-use crate::sample::{SampleParams, Sampler};
+use crate::mtp::{MtpRuntime, MtpWeights};
+use crate::sample::SampleParams;
+use crate::speculative::{MtpStats, SpeculativeEngine};
 
 #[derive(Debug, Clone)]
 pub struct GenerateRequest {
@@ -22,6 +24,7 @@ pub struct GenerateResult {
     pub decode_tok_s: f64,
     pub prefill_s: f64,
     pub decode_s: f64,
+    pub mtp: Option<MtpStats>,
 }
 
 impl GenerateResult {
@@ -39,6 +42,16 @@ pub fn generate(
     model: LoadedModel,
     req: &GenerateRequest,
 ) -> Result<GenerateResult> {
+    generate_mtp(backend, model, req, None, 0)
+}
+
+pub fn generate_mtp(
+    backend: Arc<dyn ComputeBackend>,
+    model: LoadedModel,
+    req: &GenerateRequest,
+    mtp_path: Option<&std::path::Path>,
+    draft_tokens: usize,
+) -> Result<GenerateResult> {
     let mut tokens = model.tokenizer.encode(&req.prompt)?;
     if tokens.is_empty() {
         tokens.push(model.tokenizer.bos.unwrap_or(0));
@@ -54,28 +67,37 @@ pub fn generate(
             "prompt + max_tokens exceeds context limit {max_seq}"
         )));
     }
-    let mut rt = Runtime::new(backend, model, max_seq)?;
+    let rt = Runtime::new(backend.clone(), model, max_seq)?;
+    let mtp = if let Some(path) = mtp_path {
+        let weights = MtpWeights::load(path)?;
+        Some(MtpRuntime::bind(
+            &backend,
+            weights,
+            &rt.model,
+            max_seq,
+            rt.embed_handle(),
+            rt.lm_head_handle(),
+        )?)
+    } else {
+        None
+    };
+    let mut engine = SpeculativeEngine::new(rt, mtp, draft_tokens.max(1));
     let prompt_tokens = tokens.len();
     let t0 = Instant::now();
-    // One device sequence for the prompt. GDP recurrence keeps token order,
-    // and logits are read only after the last prompt token.
-    let mut logits = rt.prefill(&tokens)?;
+    let logits = engine.prefill(&tokens)?;
     let prefill_s = t0.elapsed().as_secs_f64().max(1e-9);
-    let mut sampler = Sampler::new(req.sample.clone());
     let t1 = Instant::now();
-    let mut generated = 0usize;
-    for _ in 0..req.max_tokens {
-        let next = sampler.sample(&logits);
-        tokens.push(next);
-        generated += 1;
-        if rt.model.tokenizer.is_stop(next) {
-            break;
-        }
-        logits = rt.forward_token(next)?;
-    }
+    let generated_ids =
+        engine.decode(logits, req.max_tokens, req.sample.clone(), |_, _| Ok(true))?;
+    tokens.extend_from_slice(&generated_ids);
     let decode_s = t1.elapsed().as_secs_f64().max(1e-9);
-    let generated_ids = &tokens[prompt_tokens.min(tokens.len())..];
-    let text = rt.model.tokenizer.decode_generation(generated_ids);
+    let generated = generated_ids.len();
+    let text = engine
+        .runtime
+        .model
+        .tokenizer
+        .decode_generation(&generated_ids);
+    let mtp_stats = engine.mtp.as_ref().map(|_| engine.stats.clone());
     Ok(GenerateResult {
         text,
         tokens,
@@ -84,5 +106,6 @@ pub fn generate(
         decode_tok_s: generated as f64 / decode_s,
         prefill_s,
         decode_s,
+        mtp: mtp_stats,
     })
 }

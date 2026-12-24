@@ -17,6 +17,12 @@ rand_chacha.workspace = true
 redpyre-hal.workspace = true
 redpyre-formats.workspace = true
 redpyre-vk.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tokio-stream.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+tower = { workspace = true, features = ["util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
