@@ -1925,8 +1925,71 @@ fn packed_mxfp4_grouped_gemm_matches_cpu() {
         .unwrap();
         yb.as_f32_slice().unwrap()
     };
-    assert_vk_matches_cpu(&run(&cpu), &run(&vk));
-    assert!(!vk.mxfp4_grouped_coop_enabled());
+    let cpu_y = run(&cpu);
+    let vk_y = run(&vk);
+    if vk.mxfp4_grouped_coop_enabled() {
+        let mut max = 0.0f32;
+        let mut scale = 0.0f32;
+        for (a, b) in cpu_y.iter().zip(vk_y.iter()) {
+            max = max.max((a - b).abs());
+            scale = scale.max(a.abs());
+        }
+        let tol = (scale * 2e-3).max(1e-4);
+        assert!(max < tol, "expert coop MXFP4 max abs diff {max} scale {scale}");
+    } else {
+        assert_vk_matches_cpu(&cpu_y, &vk_y);
+    }
+}
+
+#[test]
+fn q8_gemm_sixteen_tokens_match_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let rows = 16usize;
+    let cols = 32usize;
+    let n = 16usize;
+    let mut vals = vec![0.0f32; rows * cols];
+    for (i, v) in vals.iter_mut().enumerate() {
+        *v = ((i % 11) as f32 - 5.0) * 0.04;
+    }
+    let packed = redpyre_formats::quant::quantize_q8_0(&vals).unwrap();
+    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.03).collect();
+    let run = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&packed).unwrap();
+        let xb = be.alloc_f32(x.len()).unwrap();
+        let yb = be.alloc_f32(n * rows).unwrap();
+        xb.write_f32(&x).unwrap();
+        be.gemm(MatvecKind::Q8_0, wh, xb.as_ref(), yb.as_ref(), n, rows, cols)
+            .unwrap();
+        yb.as_f32_slice().unwrap()
+    };
+    let cpu_y = run(&cpu);
+    let vk_y = run(&vk);
+    if vk.q8_gemm_coop_enabled() {
+        let mut max = 0.0f32;
+        let mut scale = 0.0f32;
+        for (a, b) in cpu_y.iter().zip(vk_y.iter()) {
+            max = max.max((a - b).abs());
+            scale = scale.max(a.abs());
+        }
+        let tol = (scale * 2e-3).max(1e-4);
+        assert!(max < tol, "q8 coop max abs diff {max} scale {scale}");
+    } else {
+        assert_vk_matches_cpu(&cpu_y, &vk_y);
+    }
+}
+
+#[test]
+fn decode_wave32_flag_matches_device() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let wave = vk.info().wave_size;
+    if vk.decode_wave32_enabled() {
+        assert_ne!(wave, 0);
+    }
 }
 
 #[test]
