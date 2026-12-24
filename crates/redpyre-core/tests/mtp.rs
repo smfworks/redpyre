@@ -146,6 +146,67 @@ fn gdp_and_kv_rollback_matches_serial_decode_for_partial_accept() {
 }
 
 #[test]
+fn checkpoint_restore_n_tokens_9_matches_serial_prefix() {
+    let (base, _mtp) = temps("ckpt9");
+    let prompt = LoadedModel::load(&base)
+        .unwrap()
+        .tokenizer
+        .encode("ab")
+        .unwrap();
+    let mut serial = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let mut logits = serial.prefill(&prompt).unwrap();
+    let mut verify = Vec::new();
+    for _ in 0..9 {
+        let tok = redpyre_core::sample::argmax(&logits);
+        verify.push(tok);
+        logits = serial.forward_token(tok).unwrap();
+    }
+    // Keep the first 5 of 9 tokens (slot 4), matching draft_tokens = 8.
+    let mut prefix = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = prefix.prefill(&prompt).unwrap();
+    for &tok in verify.iter().take(5) {
+        let _ = prefix.forward_token(tok).unwrap();
+    }
+
+    let mut ckpt = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = ckpt.prefill(&prompt).unwrap();
+    ckpt.begin_verify_checkpoints(9).unwrap();
+    let trace = ckpt.forward_tokens_trace(&verify).unwrap();
+    ckpt.commit_verify_prefix(4, trace[4].1.clone()).unwrap();
+    assert_eq!(ckpt.seq_len(), prefix.seq_len());
+    assert_eq!(ckpt.last_hidden(), prefix.last_hidden());
+
+    if let Some(vk) = vulkan_or_skip() {
+        let mut serial_vk = Runtime::new(vk.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+        let mut logits = serial_vk.prefill(&prompt).unwrap();
+        let mut verify_vk = Vec::new();
+        for _ in 0..9 {
+            let tok = redpyre_core::sample::argmax(&logits);
+            verify_vk.push(tok);
+            logits = serial_vk.forward_token(tok).unwrap();
+        }
+        let mut prefix_vk = Runtime::new(vk.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+        let _ = prefix_vk.prefill(&prompt).unwrap();
+        for &tok in verify_vk.iter().take(5) {
+            let _ = prefix_vk.forward_token(tok).unwrap();
+        }
+        let mut ckpt_vk = Runtime::new(vk, LoadedModel::load(&base).unwrap(), 64).unwrap();
+        let _ = ckpt_vk.prefill(&prompt).unwrap();
+        ckpt_vk.begin_verify_checkpoints(9).unwrap();
+        let trace = ckpt_vk.forward_tokens_trace(&verify_vk).unwrap();
+        ckpt_vk
+            .commit_verify_prefix(4, trace[4].1.clone())
+            .unwrap();
+        assert_eq!(ckpt_vk.seq_len(), prefix_vk.seq_len());
+        for (a, b) in ckpt_vk.last_hidden().iter().zip(prefix_vk.last_hidden()) {
+            assert!((a - b).abs() < 2e-3, "vk checkpoint hidden mismatch {a} vs {b}");
+        }
+    }
+
+    let _ = std::fs::remove_file(base);
+}
+
+#[test]
 fn greedy_mtp_matches_non_mtp_tokens() {
     let (base, mtp) = temps("greedy");
     let req = GenerateRequest {

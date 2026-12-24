@@ -405,6 +405,46 @@ impl MtpRuntime {
         if hidden.len() < self.weights.n_embd {
             return Err(error_map("MTP hidden state is shorter than n_embd"));
         }
+        self.cache.scratch.h.write_f32(&hidden[..self.weights.n_embd])?;
+        self.forward_loaded(backend, base, embed_h, lm_head_h, token, read_logits)
+    }
+
+    /// MTP step that copies NextN `h` from a device buffer instead of the host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_hidden_buf(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        base: &LoadedModel,
+        embed_h: WeightHandle,
+        lm_head_h: WeightHandle,
+        hidden: &dyn redpyre_hal::Buffer,
+        hidden_off: usize,
+        token: u32,
+        read_logits: bool,
+    ) -> Result<Vec<f32>> {
+        backend.copy_slice(
+            hidden,
+            hidden_off,
+            self.cache.scratch.h.as_ref(),
+            0,
+            self.weights.n_embd,
+        )?;
+        self.forward_loaded(backend, base, embed_h, lm_head_h, token, read_logits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_loaded(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        base: &LoadedModel,
+        embed_h: WeightHandle,
+        lm_head_h: WeightHandle,
+        token: u32,
+        read_logits: bool,
+    ) -> Result<Vec<f32>> {
+        if self.cache.len >= self.cache.max_seq {
+            return Err(HalError::Shape("MTP context overflow".into()));
+        }
         let n_embd = self.weights.n_embd;
         let n_vocab = self.weights.n_vocab.max(base.config.n_vocab);
         let embed_kind = if self.shared_embed {
@@ -425,7 +465,6 @@ impl MtpRuntime {
             n_embd,
             n_vocab,
         )?;
-        self.cache.scratch.h.write_f32(&hidden[..n_embd])?;
         backend.rmsnorm_buf(
             self.cache.scratch.e.as_ref(),
             self.bound.enorm.as_ref(),

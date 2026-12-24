@@ -73,21 +73,32 @@ impl SpeculativeEngine {
         if self.mtp.is_none() {
             return self.runtime.prefill(tokens);
         }
-        // Keep only one prompt hidden on the host at a time while priming MTP.
+        // Materialize prompt hiddens on device once, then prime MTP without
+        // per-token host readbacks.
         let logits = self.runtime.prefill(tokens)?;
-        if let Some(mtp) = &mut self.mtp {
-            mtp.reset()?;
-            for i in 0..tokens.len().saturating_sub(1) {
-                let hidden = self.runtime.batch_hidden(i)?;
-                mtp.forward(
-                    self.runtime.backend.as_ref(),
-                    &self.runtime.model,
-                    self.runtime.embed_handle(),
-                    self.runtime.lm_head_handle(),
-                    &hidden,
-                    tokens[i + 1],
-                    false,
-                )?;
+        if self.mtp.is_some() {
+            let n = self.runtime.materialize_batch_hiddens()?;
+            let n_embd = self.runtime.model.config.n_embd;
+            let embed_h = self.runtime.embed_handle();
+            let lm_head_h = self.runtime.lm_head_handle();
+            if let Some(mtp) = self.mtp.as_mut() {
+                mtp.reset()?;
+                for i in 0..tokens.len().saturating_sub(1) {
+                    if i >= n {
+                        return Err(error_map("MTP prime index exceeds prompt batch"));
+                    }
+                    let hidden = self.runtime.batch_hidden_buffer()?;
+                    mtp.forward_hidden_buf(
+                        self.runtime.backend.as_ref(),
+                        &self.runtime.model,
+                        embed_h,
+                        lm_head_h,
+                        hidden,
+                        i * n_embd,
+                        tokens[i + 1],
+                        false,
+                    )?;
+                }
             }
         }
         Ok(logits)

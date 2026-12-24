@@ -183,16 +183,20 @@ async fn health_ok_during_generation() {
         rt.block_on(async { client().post_json(&format!("{base2}/v1/completions"), &body).await })
     });
     let mut saw_ok = false;
-    for _ in 0..50 {
+    while !gen.is_finished() {
         let health: Value = client().get(&format!("{base}/health")).await;
         if health["status"] == "ok" {
             saw_ok = true;
-            break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(saw_ok);
-    let _ = gen.join().unwrap();
+    if !saw_ok {
+        let health: Value = client().get(&format!("{base}/health")).await;
+        saw_ok = health["status"] == "ok";
+    }
+    let generated = gen.join().unwrap();
+    assert!(saw_ok, "/health never returned ok during generation");
+    assert_eq!(generated["object"], "text_completion");
     handle.abort();
     let _ = std::fs::remove_file(model);
 }
@@ -303,6 +307,71 @@ fn chat_template_multiturn_and_parts() {
     .unwrap();
     assert!(think_ids.contains(&3), "thinking parts must emit [THINK] id");
     assert!(think_ids.contains(&4), "thinking parts must emit [/THINK] id");
+
+    let role_tok = {
+        let mut tok = redpyre_core::tokenizer::Tokenizer::from_tokens(vec![
+            "<unk>".into(),
+            "<s>".into(),
+            "</s>".into(),
+            "[THINK]".into(),
+            "[/THINK]".into(),
+            "[INST]".into(),
+            "[/INST]".into(),
+            "[MODEL_SETTINGS]".into(),
+            "[/MODEL_SETTINGS]".into(),
+            "[SYSTEM_PROMPT]".into(),
+            "[/SYSTEM_PROMPT]".into(),
+            "a".into(),
+            "b".into(),
+            "{".into(),
+            "}".into(),
+            "\"".into(),
+            ":".into(),
+            " ".into(),
+            "r".into(),
+            "e".into(),
+            "s".into(),
+            "o".into(),
+            "n".into(),
+            "i".into(),
+            "g".into(),
+            "_".into(),
+            "f".into(),
+            "t".into(),
+            "h".into(),
+            "l".into(),
+            "w".into(),
+            "x".into(),
+            "m".into(),
+        ]);
+        tok.add_bos = false;
+        tok
+    };
+    let user_ids = encode_nemochonk_chat(
+        &role_tok,
+        &parse_messages(&json!([{
+            "role": "user",
+            "content": [{"type": "thinking", "thinking": "ab", "closed": true}]
+        }]))
+        .unwrap(),
+        &ChatTemplateKwargs::default(),
+    )
+    .unwrap();
+    assert!(
+        !user_ids.contains(&3) && !user_ids.contains(&4),
+        "user thinking parts must not emit THINK control ids: {user_ids:?}"
+    );
+    let assistant_ids = encode_nemochonk_chat(
+        &role_tok,
+        &parse_messages(&json!([
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "ab", "closed": true}]}
+        ]))
+        .unwrap(),
+        &ChatTemplateKwargs::default(),
+    )
+    .unwrap();
+    assert!(assistant_ids.contains(&3) && assistant_ids.contains(&4));
 
     let think = render_nemochonk_chat(
         &parse_messages(&json!([{"role":"user","content":"ab"}])).unwrap(),

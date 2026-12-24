@@ -590,20 +590,53 @@ impl Runtime {
             weights.cfg.hc,
             weights.cfg.rms_eps,
         )?;
-        // Restore the live stream / hidden to the last prompt token.
-        let last = cache.len.saturating_sub(1);
-        if i != last {
-            let _ = crate::nemochonk::batch_hidden(
-                self.backend.as_ref(),
-                cache,
-                bound,
-                last,
-                self.model.config.n_embd,
-                weights.cfg.hc,
-                weights.cfg.rms_eps,
-            )?;
-        }
+        crate::nemochonk::restore_last_batch_hidden(
+            self.backend.as_ref(),
+            cache,
+            self.model.config.n_embd,
+            weights.cfg.hc,
+        )?;
         Ok(hidden)
+    }
+
+    /// Materialize every last-batch NextN hidden on device and restore the tail row.
+    pub fn materialize_batch_hiddens(&mut self) -> Result<usize> {
+        let weights = self
+            .model
+            .nemochonk
+            .as_ref()
+            .ok_or_else(|| error_map("nemochonk weights missing"))?;
+        let bound = self
+            .nemo_bound
+            .as_ref()
+            .ok_or_else(|| error_map("nemochonk weights not bound"))?;
+        let cache = self
+            .nemo_cache
+            .as_ref()
+            .ok_or_else(|| error_map("nemochonk cache missing"))?;
+        let n = crate::nemochonk::materialize_batch_hiddens(
+            self.backend.as_ref(),
+            cache,
+            bound,
+            self.model.config.n_embd,
+            weights.cfg.hc,
+            weights.cfg.rms_eps,
+        )?;
+        crate::nemochonk::restore_last_batch_hidden(
+            self.backend.as_ref(),
+            cache,
+            self.model.config.n_embd,
+            weights.cfg.hc,
+        )?;
+        Ok(n)
+    }
+
+    pub fn batch_hidden_buffer(&self) -> Result<&dyn redpyre_hal::Buffer> {
+        let cache = self
+            .nemo_cache
+            .as_ref()
+            .ok_or_else(|| error_map("nemochonk cache missing"))?;
+        crate::nemochonk::batch_hidden_buffer(cache)
     }
 
     pub fn seq_len(&self) -> usize {

@@ -1414,8 +1414,17 @@ impl VulkanBackend {
                     .map_err(|e| HalError::Message(format!("begin cmd: {e}")))?;
                 rec.recording = true;
             }
+            if src_buf == dst_buf {
+                let src_end = src_off.saturating_add(n);
+                let dst_end = dst_off.saturating_add(n);
+                if src_off < dst_end && dst_off < src_end {
+                    return Err(HalError::Shape(
+                        "overlapping copy_slice on the same buffer".into(),
+                    ));
+                }
+            }
             let barrier_to_xfer = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::SHADER_READ)
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(
                     vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
                 );
@@ -3917,12 +3926,14 @@ impl ComputeBackend for VulkanBackend {
         conv_n: usize,
         ssm_n: usize,
     ) -> Result<bool> {
-        if conv_ckpt.is_none() || ssm_ckpt.is_none() || n_tokens == 0 || n_tokens > 8 {
+        if conv_ckpt.is_none() || ssm_ckpt.is_none() || n_tokens == 0 {
             return self.gdp_prefill(
                 conv, ssm, q, k, v, alpha, beta, gate, conv_w, dt, a, norm, conv_tmp, gated,
                 n_tokens, heads, dim, vdim, ranks, conv_k, decay_min, eps, rms_eps,
             );
         }
+        // Checkpoints were requested: never fall back to an unrecorded prefill.
+        // Record every token slot, including n_tokens > 8 (draft_tokens >= 8).
         if dim > 128 || vdim > 128 {
             return Ok(false);
         }

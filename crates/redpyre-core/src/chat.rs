@@ -191,7 +191,12 @@ fn push_text(tok: &Tokenizer, ids: &mut Vec<u32>, text: &str) -> redpyre_hal::Re
     Ok(())
 }
 
-fn push_content(tok: &Tokenizer, ids: &mut Vec<u32>, msg: &ChatMessage) -> redpyre_hal::Result<()> {
+fn push_content(
+    tok: &Tokenizer,
+    ids: &mut Vec<u32>,
+    msg: &ChatMessage,
+    allow_thinking: bool,
+) -> redpyre_hal::Result<()> {
     if let Some(Value::Array(parts)) = &msg.content_value {
         let mut text_run = false;
         for part in parts {
@@ -210,11 +215,16 @@ fn push_content(tok: &Tokenizer, ids: &mut Vec<u32>, msg: &ChatMessage) -> redpy
                 }
                 "thinking" => {
                     if let Some(t) = part.get("thinking").and_then(|v| v.as_str()) {
-                        push_control(tok, ids, "[THINK]")?;
-                        push_text(tok, ids, t)?;
-                        let closed = part.get("closed").and_then(|v| v.as_bool()).unwrap_or(true);
-                        if closed {
-                            push_control(tok, ids, "[/THINK]")?;
+                        if allow_thinking {
+                            push_control(tok, ids, "[THINK]")?;
+                            push_text(tok, ids, t)?;
+                            let closed =
+                                part.get("closed").and_then(|v| v.as_bool()).unwrap_or(true);
+                            if closed {
+                                push_control(tok, ids, "[/THINK]")?;
+                            }
+                        } else {
+                            push_text(tok, ids, t)?;
                         }
                         text_run = false;
                     }
@@ -268,14 +278,14 @@ pub fn encode_nemochonk_chat(
                     push_control(tok, &mut ids, "[/MODEL_SETTINGS]")?;
                 }
                 push_control(tok, &mut ids, "[INST]")?;
-                push_content(tok, &mut ids, msg)?;
+                push_content(tok, &mut ids, msg, false)?;
                 let mut j = i + 1;
                 while j < messages.len() && messages[j].role == "user" {
                     if !messages[j].content.is_empty() {
                         if !msg.content.is_empty() || j > i + 1 {
                             push_text(tok, &mut ids, "\n\n")?;
                         }
-                        push_text(tok, &mut ids, &messages[j].content)?;
+                        push_content(tok, &mut ids, &messages[j], false)?;
                     }
                     j += 1;
                 }
@@ -288,7 +298,7 @@ pub fn encode_nemochonk_chat(
                     push_text(tok, &mut ids, reason)?;
                     push_control(tok, &mut ids, "[/THINK]")?;
                 }
-                push_content(tok, &mut ids, msg)?;
+                push_content(tok, &mut ids, msg, true)?;
                 if let Some(eos) = tok.eos {
                     ids.push(eos);
                 } else {
