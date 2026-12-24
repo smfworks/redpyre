@@ -1,0 +1,245 @@
+use redpyre_core::fixture::{write_tiny_nemochonk_gguf, write_tiny_nemochonk_mtp_gguf};
+use redpyre_core::generate::{generate, generate_mtp, GenerateRequest};
+use redpyre_core::model::{LoadedModel, Runtime};
+use redpyre_core::mtp::{MtpRuntime, MtpWeights};
+use redpyre_core::sample::{residual_distribution, sampling_distribution, SampleParams};
+use redpyre_core::speculative::SpeculativeEngine;
+use redpyre_hal::cpu_backend;
+
+fn temps(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let pid = std::process::id();
+    let base = std::env::temp_dir().join(format!("redpyre-mtp-base-{pid}-{tag}.gguf"));
+    let mtp = std::env::temp_dir().join(format!("redpyre-mtp-draft-{pid}-{tag}.gguf"));
+    write_tiny_nemochonk_gguf(&base).unwrap();
+    write_tiny_nemochonk_mtp_gguf(&mtp).unwrap();
+    (base, mtp)
+}
+
+fn vulkan_or_skip() -> Option<std::sync::Arc<dyn redpyre_hal::ComputeBackend>> {
+    match redpyre_core::backend_from_name("vk") {
+        Ok(vk) => Some(vk),
+        Err(err) => {
+            if std::env::var("REDPYRE_REQUIRE_VULKAN").ok().as_deref() == Some("1") {
+                panic!("REDPYRE_REQUIRE_VULKAN=1 but Vulkan is unavailable: {err}");
+            }
+            None
+        }
+    }
+}
+
+#[test]
+fn mtp_gguf_loads_nextn_layer_and_shares_embed_shapes() {
+    let (base, mtp) = temps("load");
+    let model = LoadedModel::load(&base).unwrap();
+    let weights = MtpWeights::load(&mtp).unwrap();
+    assert_eq!(weights.n_embd, model.config.n_embd);
+    assert_eq!(weights.embed.rows, model.embed.rows);
+    assert_eq!(weights.lm_head.cols, model.lm_head.cols);
+    assert_eq!(weights.eh_proj.cols, weights.n_embd * 2);
+    assert_eq!(weights.eh_proj.rows, weights.n_embd);
+    let be = cpu_backend();
+    let rt = Runtime::new(be.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let bound = MtpRuntime::bind(
+        &be,
+        MtpWeights::load(&mtp).unwrap(),
+        &rt.model,
+        64,
+        rt.embed_handle(),
+        rt.lm_head_handle(),
+    )
+    .unwrap();
+    assert!(bound.shared_embed());
+    assert!(bound.shared_head());
+    let _ = std::fs::remove_file(base);
+    let _ = std::fs::remove_file(mtp);
+}
+
+#[test]
+fn mtp_forward_returns_finite_logits_and_hidden() {
+    let (base, mtp) = temps("fwd");
+    let be = cpu_backend();
+    let mut rt = Runtime::new(be.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let tokens = rt.model.tokenizer.encode("ab").unwrap();
+    let logits = rt.prefill(&tokens).unwrap();
+    assert_eq!(logits.len(), 128);
+    assert!(!rt.last_hidden().is_empty());
+    let mut draft = MtpRuntime::bind(
+        &be,
+        MtpWeights::load(&mtp).unwrap(),
+        &rt.model,
+        64,
+        rt.embed_handle(),
+        rt.lm_head_handle(),
+    )
+    .unwrap();
+    let next = redpyre_core::sample::argmax(&logits);
+    let mtp_logits = draft
+        .forward(
+            be.as_ref(),
+            &rt.model,
+            rt.embed_handle(),
+            rt.lm_head_handle(),
+            rt.last_hidden(),
+            next,
+            true,
+        )
+        .unwrap();
+    assert_eq!(mtp_logits.len(), 128);
+    assert!(mtp_logits.iter().all(|v| v.is_finite()));
+    assert_eq!(draft.last_hidden().len(), rt.model.config.n_embd);
+    assert_eq!(draft.cache_len(), 1);
+    let _ = std::fs::remove_file(base);
+    let _ = std::fs::remove_file(mtp);
+}
+
+fn snapshot_bytes(rt: &mut Runtime) -> (usize, Vec<f32>, Vec<f32>) {
+    rt.snapshot_state();
+    // snapshot_state stores an internal copy; reconstruct via rollback invariants
+    // by reading seq len and last hidden after a no-op restore path.
+    (rt.seq_len(), rt.last_hidden().to_vec(), Vec::new())
+}
+
+#[test]
+fn gdp_and_kv_rollback_matches_serial_decode_for_partial_accept() {
+    let (base, _mtp) = temps("rollback");
+    let be = cpu_backend();
+    let prompt = LoadedModel::load(&base)
+        .unwrap()
+        .tokenizer
+        .encode("ab")
+        .unwrap();
+
+    let mut serial = Runtime::new(be.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let mut logits = serial.prefill(&prompt).unwrap();
+    let t0 = redpyre_core::sample::argmax(&logits);
+    logits = serial.forward_token(t0).unwrap();
+    let t1 = redpyre_core::sample::argmax(&logits);
+    let _ = serial.forward_token(t1).unwrap();
+    serial.snapshot_state();
+    let serial_len = serial.seq_len();
+    let serial_hidden = serial.last_hidden().to_vec();
+
+    let mut spec = Runtime::new(be, LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = spec.prefill(&prompt).unwrap();
+    spec.snapshot_state();
+    // Verify a 1+K batch of 3 tokens, then keep only the first 2 (a=1).
+    let reject = (t1 + 1) % 128;
+    let _ = spec.forward_tokens_trace(&[t0, t1, reject]).unwrap();
+    spec.rollback_state().unwrap();
+    let replay = spec.forward_tokens_trace(&[t0, t1]).unwrap();
+    assert_eq!(spec.seq_len(), serial_len);
+    assert_eq!(replay.last().unwrap().1, serial_hidden);
+
+    // Full reject (a=0): only the accepted token is committed.
+    spec.rollback_state().unwrap();
+    let _ = spec.forward_tokens_trace(&[t0]).unwrap();
+    let mut serial0 = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = serial0.prefill(&prompt).unwrap();
+    let _ = serial0.forward_token(t0).unwrap();
+    serial0.snapshot_state();
+    assert_eq!(spec.seq_len(), serial0.seq_len());
+    assert_eq!(spec.last_hidden(), serial0.last_hidden());
+
+    let _ = snapshot_bytes;
+    let _ = std::fs::remove_file(base);
+}
+
+#[test]
+fn greedy_mtp_matches_non_mtp_tokens() {
+    let (base, mtp) = temps("greedy");
+    let req = GenerateRequest {
+        prompt: "ab".into(),
+        max_tokens: 8,
+        sample: SampleParams::greedy(),
+    };
+    let plain = generate(cpu_backend(), LoadedModel::load(&base).unwrap(), &req).unwrap();
+    let spec = generate_mtp(
+        cpu_backend(),
+        LoadedModel::load(&base).unwrap(),
+        &req,
+        Some(&mtp),
+        2,
+    )
+    .unwrap();
+    assert_eq!(plain.output_ids(), spec.output_ids());
+    assert!(spec.mtp.is_some());
+    let _ = std::fs::remove_file(base);
+    let _ = std::fs::remove_file(mtp);
+}
+
+#[test]
+fn residual_distribution_is_normalized_and_nonnegative() {
+    let p = vec![0.5, 0.3, 0.2];
+    let q = vec![0.1, 0.6, 0.3];
+    let r = residual_distribution(&p, &q);
+    assert!(r.iter().all(|v| *v >= 0.0));
+    let s: f32 = r.iter().sum();
+    assert!((s - 1.0).abs() < 1e-5);
+    assert!(r[0] > r[1]);
+}
+
+#[test]
+fn greedy_distribution_is_one_hot() {
+    let logits = [0.1, 2.0, 0.3];
+    let d = sampling_distribution(&logits, &SampleParams::greedy());
+    assert_eq!(d, vec![0.0, 1.0, 0.0]);
+}
+
+#[test]
+fn speculative_engine_cpu_prefill_and_decode() {
+    let (base, mtp) = temps("engine");
+    let be = cpu_backend();
+    let rt = Runtime::new(be.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let draft = MtpRuntime::bind(
+        &be,
+        MtpWeights::load(&mtp).unwrap(),
+        &rt.model,
+        64,
+        rt.embed_handle(),
+        rt.lm_head_handle(),
+    )
+    .unwrap();
+    let mut engine = SpeculativeEngine::new(rt, Some(draft), 2);
+    let tokens = engine.runtime.model.tokenizer.encode("ab").unwrap();
+    let logits = engine.prefill(&tokens).unwrap();
+    let out = engine
+        .decode(logits, 4, SampleParams::greedy(), |_, _| Ok(true))
+        .unwrap();
+    assert!(!out.is_empty());
+    let _ = std::fs::remove_file(base);
+    let _ = std::fs::remove_file(mtp);
+}
+
+#[test]
+fn vulkan_mtp_forward_if_available() {
+    let Some(vk) = vulkan_or_skip() else {
+        return;
+    };
+    let (base, mtp) = temps("vk");
+    let mut rt = Runtime::new(vk.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let tokens = rt.model.tokenizer.encode("ab").unwrap();
+    let logits = rt.prefill(&tokens).unwrap();
+    let mut draft = MtpRuntime::bind(
+        &vk,
+        MtpWeights::load(&mtp).unwrap(),
+        &rt.model,
+        64,
+        rt.embed_handle(),
+        rt.lm_head_handle(),
+    )
+    .unwrap();
+    let mtp_logits = draft
+        .forward(
+            vk.as_ref(),
+            &rt.model,
+            rt.embed_handle(),
+            rt.lm_head_handle(),
+            rt.last_hidden(),
+            redpyre_core::sample::argmax(&logits),
+            true,
+        )
+        .unwrap();
+    assert!(mtp_logits.iter().all(|v| v.is_finite()));
+    let _ = std::fs::remove_file(base);
+    let _ = std::fs::remove_file(mtp);
+}

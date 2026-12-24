@@ -504,6 +504,7 @@ pub struct Runtime {
     nemo_cache: Option<crate::nemochonk::NemoCache>,
     nemo_bound: Option<crate::nemochonk::NemoBound>,
     nemo_snap: Option<crate::nemochonk::NemoCache>,
+    last_hidden: Vec<f32>,
 }
 
 impl Runtime {
@@ -557,7 +558,31 @@ impl Runtime {
             nemo_cache,
             nemo_bound,
             nemo_snap: None,
+            last_hidden: Vec::new(),
         })
+    }
+
+    pub fn last_hidden(&self) -> &[f32] {
+        &self.last_hidden
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.kv.len
+    }
+
+    pub fn embed_handle(&self) -> redpyre_hal::ops::WeightHandle {
+        self.bound.embed.h()
+    }
+
+    pub fn lm_head_handle(&self) -> redpyre_hal::ops::WeightHandle {
+        self.bound.lm_head.h()
+    }
+
+    fn capture_hidden(&mut self) -> Result<()> {
+        if let Some(cache) = &self.nemo_cache {
+            self.last_hidden = crate::nemochonk::last_hidden(cache, self.model.config.n_embd)?;
+        }
+        Ok(())
     }
 
     pub fn reset(&mut self) {
@@ -626,6 +651,7 @@ impl Runtime {
                 self.model.config.n_vocab,
             )?;
             self.kv.len = cache.len;
+            self.capture_hidden()?;
             return Ok(logits);
         }
         let mut logits = Vec::new();
@@ -633,6 +659,49 @@ impl Runtime {
             logits = self.forward_token(tok)?;
         }
         Ok(logits)
+    }
+
+    /// Batched NemoChonk forward returning per-token logits and NextN hidden.
+    pub fn forward_tokens_trace(&mut self, tokens: &[u32]) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        if self.model.config.kind == ArchKind::NemoChonk {
+            let weights = self
+                .model
+                .nemochonk
+                .as_ref()
+                .ok_or_else(|| error_map("nemochonk weights missing"))?;
+            let bound = self
+                .nemo_bound
+                .as_ref()
+                .ok_or_else(|| error_map("nemochonk weights not bound"))?;
+            let cache = self
+                .nemo_cache
+                .as_mut()
+                .ok_or_else(|| error_map("nemochonk cache missing"))?;
+            let trace = crate::nemochonk::forward_tokens_trace(
+                self.backend.as_ref(),
+                &self.model.embed,
+                self.bound.embed.h(),
+                &self.model.lm_head,
+                self.bound.lm_head.h(),
+                weights,
+                bound,
+                cache,
+                tokens,
+                self.model.config.n_embd,
+                self.model.config.n_vocab,
+            )?;
+            self.kv.len = cache.len;
+            if let Some((_, h)) = trace.last() {
+                self.last_hidden = h.clone();
+            }
+            return Ok(trace);
+        }
+        let mut out = Vec::with_capacity(tokens.len());
+        for &tok in tokens {
+            let logits = self.forward_token(tok)?;
+            out.push((logits, self.last_hidden.clone()));
+        }
+        Ok(out)
     }
 
     pub fn forward_token_ex(&mut self, token: u32, read_logits: bool) -> Result<Vec<f32>> {
@@ -666,6 +735,9 @@ impl Runtime {
                 read_logits,
             )?;
             self.kv.len = cache.len;
+            if read_logits {
+                self.capture_hidden()?;
+            }
             return Ok(logits);
         }
         let cfg = self.model.config.clone();

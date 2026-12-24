@@ -19,3 +19,4 @@ redpyre-core.workspace = true
 redpyre-hal.workspace = true
 redpyre-vk.workspace = true
 redpyre-formats.workspace = true
+tokio.workspace = true

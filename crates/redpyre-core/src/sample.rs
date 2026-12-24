@@ -7,6 +7,7 @@ pub struct SampleParams {
     pub temperature: f32,
     pub top_k: usize,
     pub top_p: f32,
+    pub min_p: f32,
     pub seed: u64,
 }
 
@@ -16,6 +17,7 @@ impl Default for SampleParams {
             temperature: 0.0,
             top_k: 0,
             top_p: 1.0,
+            min_p: 0.0,
             seed: 1,
         }
     }
@@ -81,6 +83,22 @@ impl Sampler {
                 *p /= s.max(1e-12);
             }
         }
+        if self.params.min_p > 0.0 && !probs.is_empty() {
+            let thresh = self.params.min_p * probs[0];
+            let mut cut = probs.len();
+            for (i, p) in probs.iter().enumerate() {
+                if *p < thresh {
+                    cut = i.max(1);
+                    break;
+                }
+            }
+            idx.truncate(cut);
+            probs.truncate(cut);
+            let s: f32 = probs.iter().sum();
+            for p in &mut probs {
+                *p /= s.max(1e-12);
+            }
+        }
         let r: f32 = self.rng.gen();
         let mut acc = 0.0;
         for (i, p) in probs.iter().enumerate() {
@@ -91,6 +109,118 @@ impl Sampler {
         }
         idx[0] as u32
     }
+
+    pub fn rng_f32(&mut self) -> f32 {
+        self.rng.gen()
+    }
+
+    /// Dense sampling distribution after temperature / top-k / top-p / min-p.
+    pub fn distribution(&self, logits: &[f32]) -> Vec<f32> {
+        sampling_distribution(logits, &self.params)
+    }
+}
+
+/// Convert logits into the same truncated distribution used by [`Sampler::sample`].
+pub fn sampling_distribution(logits: &[f32], params: &SampleParams) -> Vec<f32> {
+    let n = logits.len();
+    let mut out = vec![0.0f32; n];
+    if n == 0 {
+        return out;
+    }
+    if params.temperature <= 0.0 {
+        out[argmax(logits) as usize] = 1.0;
+        return out;
+    }
+    let mut idx: Vec<usize> = (0..n).collect();
+    idx.sort_by(|&a, &b| {
+        logits[b]
+            .partial_cmp(&logits[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if params.top_k > 0 && params.top_k < idx.len() {
+        idx.truncate(params.top_k);
+    }
+    let temp = params.temperature.max(1e-5);
+    let max = logits[idx[0]];
+    let mut probs: Vec<f32> = idx
+        .iter()
+        .map(|&i| ((logits[i] - max) / temp).exp())
+        .collect();
+    let sum: f32 = probs.iter().sum();
+    for p in &mut probs {
+        *p /= sum.max(1e-12);
+    }
+    if params.top_p < 1.0 {
+        let mut cum = 0.0;
+        let mut cut = probs.len();
+        for (i, p) in probs.iter().enumerate() {
+            cum += *p;
+            if cum >= params.top_p {
+                cut = i + 1;
+                break;
+            }
+        }
+        idx.truncate(cut);
+        probs.truncate(cut);
+        let s: f32 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= s.max(1e-12);
+        }
+    }
+    if params.min_p > 0.0 && !probs.is_empty() {
+        let thresh = params.min_p * probs[0];
+        let mut cut = probs.len();
+        for (i, p) in probs.iter().enumerate() {
+            if *p < thresh {
+                cut = i.max(1);
+                break;
+            }
+        }
+        idx.truncate(cut);
+        probs.truncate(cut);
+        let s: f32 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= s.max(1e-12);
+        }
+    }
+    for (i, p) in idx.iter().zip(probs.iter()) {
+        out[*i] = *p;
+    }
+    out
+}
+
+pub fn sample_from_probs(probs: &[f32], rng: &mut Sampler) -> u32 {
+    if probs.is_empty() {
+        return 0;
+    }
+    let r = rng.rng_f32();
+    let mut acc = 0.0;
+    for (i, p) in probs.iter().enumerate() {
+        acc += *p;
+        if r <= acc {
+            return i as u32;
+        }
+    }
+    (probs.len() - 1) as u32
+}
+
+/// Leviathan et al. residual distribution `norm(max(p - q, 0))`.
+pub fn residual_distribution(p: &[f32], q: &[f32]) -> Vec<f32> {
+    let n = p.len().min(q.len());
+    let mut r = vec![0.0f32; p.len()];
+    let mut sum = 0.0f32;
+    for i in 0..n {
+        let v = (p[i] - q[i]).max(0.0);
+        r[i] = v;
+        sum += v;
+    }
+    if sum <= 1e-12 {
+        return p.to_vec();
+    }
+    for v in &mut r {
+        *v /= sum;
+    }
+    r
 }
 
 pub fn argmax(logits: &[f32]) -> u32 {

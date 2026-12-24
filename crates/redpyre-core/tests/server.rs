@@ -1,0 +1,290 @@
+use redpyre_core::chat::{
+    flatten_content, parse_messages, render_nemochonk_chat, ChatTemplateKwargs,
+};
+use redpyre_core::fixture::write_tiny_nemochonk_http_gguf;
+use redpyre_core::sample::SampleParams;
+use redpyre_core::server::{bind_ephemeral, ServeConfig};
+use serde_json::{json, Value};
+
+fn temp_model(tag: &str) -> std::path::PathBuf {
+    let path =
+        std::env::temp_dir().join(format!("redpyre-serve-{}-{tag}.gguf", std::process::id()));
+    write_tiny_nemochonk_http_gguf(&path).unwrap();
+    path
+}
+
+fn cfg(model: std::path::PathBuf) -> ServeConfig {
+    ServeConfig {
+        served_model_name: "tiny-nc".into(),
+        model,
+        mtp_model: None,
+        mtp_draft_tokens: 2,
+        host: "127.0.0.1".into(),
+        port: 0,
+        context: 128,
+        max_request_bytes: 1024 * 1024,
+        backend: "cpu".into(),
+        sample: SampleParams::greedy(),
+    }
+}
+
+async fn start(tag: &str) -> (std::path::PathBuf, String, tokio::task::JoinHandle<()>) {
+    let model = temp_model(tag);
+    let (addr, handle) = bind_ephemeral(cfg(model.clone())).await.unwrap();
+    (model, format!("http://{addr}"), handle)
+}
+
+fn client() -> reqwest_lite::Client {
+    reqwest_lite::Client
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_and_models() {
+    let (model, base, handle) = start("health").await;
+    let health: Value = client().get(&format!("{base}/health")).await;
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["model"], "tiny-nc");
+    let models: Value = client().get(&format!("{base}/v1/models")).await;
+    assert_eq!(models["object"], "list");
+    assert_eq!(models["data"][0]["id"], "tiny-nc");
+    assert_eq!(models["data"][0]["owned_by"], "redpyre");
+    handle.abort();
+    let _ = std::fs::remove_file(model);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_completions_non_streaming() {
+    let (model, base, handle) = start("chat").await;
+    let body = json!({
+        "messages": [{"role": "user", "content": "ab"}],
+        "max_tokens": 4,
+        "temperature": 0.0
+    });
+    let resp: Value = client()
+        .post_json(&format!("{base}/v1/chat/completions"), &body)
+        .await;
+    assert_eq!(resp["object"], "chat.completion");
+    assert_eq!(resp["choices"][0]["message"]["role"], "assistant");
+    assert!(resp["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+    assert!(
+        resp["usage"]["total_tokens"].as_u64().unwrap()
+            >= resp["usage"]["prompt_tokens"].as_u64().unwrap()
+    );
+    handle.abort();
+    let _ = std::fs::remove_file(model);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_completions_streaming_done() {
+    let (model, base, handle) = start("stream").await;
+    let body = json!({
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "ab"}]}],
+        "max_tokens": 3,
+        "stream": true,
+        "stream_options": {"include_usage": true}
+    });
+    let text = client()
+        .post_text(&format!("{base}/v1/chat/completions"), &body)
+        .await;
+    assert!(text.contains("data: "));
+    assert!(text.contains("data: [DONE]"));
+    assert!(text.contains("chat.completion.chunk"));
+    handle.abort();
+    let _ = std::fs::remove_file(model);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completions_and_stop_and_errors() {
+    let (model, base, handle) = start("comp").await;
+    let ok: Value = client()
+        .post_json(
+            &format!("{base}/v1/completions"),
+            &json!({"prompt": "ab", "max_tokens": 3, "temperature": 0.0}),
+        )
+        .await;
+    assert_eq!(ok["object"], "text_completion");
+    assert!(ok["choices"][0]["text"].is_string());
+
+    let stream = client()
+        .post_text(
+            &format!("{base}/v1/completions"),
+            &json!({"prompt": "ab", "max_tokens": 2, "stream": true}),
+        )
+        .await;
+    assert!(stream.contains("data: [DONE]"));
+
+    let (status, err) = client()
+        .post_status(
+            &format!("{base}/v1/chat/completions"),
+            &json!({"temperature": 0.0}),
+        )
+        .await;
+    assert_eq!(status, 400);
+    assert!(err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("messages"));
+
+    let (status, _) = client()
+        .post_raw(&format!("{base}/v1/chat/completions"), "not-json")
+        .await;
+    assert_eq!(status, 400);
+
+    handle.abort();
+    let _ = std::fs::remove_file(model);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_body_is_413() {
+    let model = temp_model("limit");
+    let mut c = cfg(model.clone());
+    c.max_request_bytes = 32;
+    let (addr, handle) = bind_ephemeral(c).await.unwrap();
+    let base = format!("http://{addr}");
+    let big = "x".repeat(256);
+    let (status, _) = client()
+        .post_raw(
+            &format!("{base}/v1/completions"),
+            &format!("{{\"prompt\":\"{big}\"}}"),
+        )
+        .await;
+    assert_eq!(status, 413);
+    handle.abort();
+    let _ = std::fs::remove_file(model);
+}
+
+#[test]
+fn chat_template_multiturn_and_parts() {
+    let factual =
+        redpyre_core::nemochonk::apply_chat_template("What is the capital of France?", "high");
+    assert_eq!(
+        factual,
+        "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]What is the capital of France?[/INST]"
+    );
+    let messages = parse_messages(&json!([
+        {"role": "system", "content": "You are helpful."},
+        {"role": "user", "content": "Hi"},
+        {"role": "assistant", "content": "Hello"},
+        {"role": "user", "content": [{"type": "text", "text": "Again"}]}
+    ]))
+    .unwrap();
+    let rendered =
+        render_nemochonk_chat(&messages, &ChatTemplateKwargs::default(), "</s>").unwrap();
+    assert!(rendered.starts_with("[SYSTEM_PROMPT]You are helpful.[/SYSTEM_PROMPT]"));
+    assert!(rendered.contains("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"));
+    assert!(rendered.contains("[INST]Hi[/INST]Hello</s>[INST]Again[/INST]"));
+
+    let parts = flatten_content(&json!([
+        {"type": "text", "text": "Hello"},
+        {"type": "text", "text": "world"}
+    ]))
+    .unwrap();
+    assert_eq!(parts, "Hello\n\nworld");
+
+    let think = render_nemochonk_chat(
+        &parse_messages(&json!([{"role":"user","content":"ab"}])).unwrap(),
+        &ChatTemplateKwargs {
+            enable_thinking: Some(false),
+            reasoning_effort: None,
+        },
+        "</s>",
+    )
+    .unwrap();
+    assert!(think.contains("\"reasoning_effort\": \"low\""));
+}
+
+/// Minimal blocking HTTP helper so tests do not need reqwest.
+mod reqwest_lite {
+    use serde_json::Value;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    pub struct Client;
+
+    impl Client {
+        pub async fn get(&self, url: &str) -> Value {
+            let (status, body) = request("GET", url, None);
+            assert_eq!(status, 200, "{body}");
+            serde_json::from_str(&body).unwrap()
+        }
+
+        pub async fn post_json(&self, url: &str, body: &Value) -> Value {
+            let (status, text) = request("POST", url, Some(&body.to_string()));
+            assert_eq!(status, 200, "{text}");
+            serde_json::from_str(&text).unwrap()
+        }
+
+        pub async fn post_text(&self, url: &str, body: &Value) -> String {
+            let (status, text) = request("POST", url, Some(&body.to_string()));
+            assert_eq!(status, 200, "{text}");
+            text
+        }
+
+        pub async fn post_status(&self, url: &str, body: &Value) -> (u16, Value) {
+            let (status, text) = request("POST", url, Some(&body.to_string()));
+            let v = serde_json::from_str(&text).unwrap_or(Value::Null);
+            (status, v)
+        }
+
+        pub async fn post_raw(&self, url: &str, body: &str) -> (u16, String) {
+            request("POST", url, Some(body))
+        }
+    }
+
+    fn request(method: &str, url: &str, body: Option<&str>) -> (u16, String) {
+        let url = url.strip_prefix("http://").unwrap();
+        let (host, path) = url.split_once('/').unwrap();
+        let path = format!("/{path}");
+        let mut stream = TcpStream::connect(host).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+        let payload = body.unwrap_or("");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf);
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+        // Chunked transfer: strip chunk sizes if present.
+        let body = decode_chunked(&body);
+        (status, body)
+    }
+
+    fn decode_chunked(body: &str) -> String {
+        if !body.chars().next().is_some_and(|c| c.is_ascii_hexdigit()) {
+            return body.to_string();
+        }
+        // If it already looks like JSON or SSE, keep it.
+        if body.starts_with('{') || body.starts_with("data:") {
+            return body.to_string();
+        }
+        let mut out = String::new();
+        let mut rest = body;
+        while let Some((size_line, tail)) = rest.split_once("\r\n") {
+            let size = usize::from_str_radix(size_line.trim(), 16).unwrap_or(0);
+            if size == 0 {
+                break;
+            }
+            if tail.len() < size {
+                out.push_str(tail);
+                break;
+            }
+            out.push_str(&tail[..size]);
+            rest = tail[size..].strip_prefix("\r\n").unwrap_or(&tail[size..]);
+        }
+        if out.is_empty() {
+            body.to_string()
+        } else {
+            out
+        }
+    }
+}

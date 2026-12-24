@@ -36,5 +36,6 @@ quantization layouts; it does not vendor those projects' source.
 | thiserror | MIT OR Apache-2.0 |
 | anyhow | MIT OR Apache-2.0 |
 | rand / rand_chacha | MIT OR Apache-2.0 |
+| axum / tokio / tower / tower-http / tokio-stream | MIT |
 
 See `Cargo.lock` for exact versions.
