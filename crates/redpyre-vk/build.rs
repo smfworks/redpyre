@@ -80,6 +80,10 @@ const SHADERS: &[&str] = &[
     "topk_rows",
     "topk_sort",
     "gdp_decode_front",
+    "matvec_mxfp4_batch",
+    "matvec_q8_0_batch",
+    "gemm_mxfp4_grouped_batch",
+    "gemm_q8_grouped_batch",
 ];
 
 fn main() {

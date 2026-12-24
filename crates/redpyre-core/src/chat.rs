@@ -11,6 +11,8 @@ pub struct ChatMessage {
     pub role: String,
     pub content: String,
     pub reasoning_content: Option<String>,
+    /// Original OpenAI content value so structured `thinking` parts keep control IDs.
+    pub content_value: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,6 +94,7 @@ pub fn parse_messages(messages: &Value) -> redpyre_hal::Result<Vec<ChatMessage>>
             role,
             content,
             reasoning_content,
+            content_value: m.get("content").cloned(),
         });
     }
     Ok(out)
@@ -188,6 +191,46 @@ fn push_text(tok: &Tokenizer, ids: &mut Vec<u32>, text: &str) -> redpyre_hal::Re
     Ok(())
 }
 
+fn push_content(tok: &Tokenizer, ids: &mut Vec<u32>, msg: &ChatMessage) -> redpyre_hal::Result<()> {
+    if let Some(Value::Array(parts)) = &msg.content_value {
+        let mut text_run = false;
+        for part in parts {
+            let ty = part.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+            match ty {
+                "text" => {
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        if !t.is_empty() {
+                            if text_run {
+                                push_text(tok, ids, "\n\n")?;
+                            }
+                            push_text(tok, ids, t)?;
+                            text_run = true;
+                        }
+                    }
+                }
+                "thinking" => {
+                    if let Some(t) = part.get("thinking").and_then(|v| v.as_str()) {
+                        push_control(tok, ids, "[THINK]")?;
+                        push_text(tok, ids, t)?;
+                        let closed = part.get("closed").and_then(|v| v.as_bool()).unwrap_or(true);
+                        if closed {
+                            push_control(tok, ids, "[/THINK]")?;
+                        }
+                        text_run = false;
+                    }
+                }
+                other => {
+                    return Err(error_map(format!(
+                        "unsupported content part type '{other}'"
+                    )));
+                }
+            }
+        }
+        return Ok(());
+    }
+    push_text(tok, ids, &msg.content)
+}
+
 /// Encode a NemoChonk chat turn with explicit control-token IDs. User/assistant
 /// text is encoded without special-token injection.
 pub fn encode_nemochonk_chat(
@@ -225,7 +268,7 @@ pub fn encode_nemochonk_chat(
                     push_control(tok, &mut ids, "[/MODEL_SETTINGS]")?;
                 }
                 push_control(tok, &mut ids, "[INST]")?;
-                push_text(tok, &mut ids, &msg.content)?;
+                push_content(tok, &mut ids, msg)?;
                 let mut j = i + 1;
                 while j < messages.len() && messages[j].role == "user" {
                     if !messages[j].content.is_empty() {
@@ -245,7 +288,7 @@ pub fn encode_nemochonk_chat(
                     push_text(tok, &mut ids, reason)?;
                     push_control(tok, &mut ids, "[/THINK]")?;
                 }
-                push_text(tok, &mut ids, &msg.content)?;
+                push_content(tok, &mut ids, msg)?;
                 if let Some(eos) = tok.eos {
                     ids.push(eos);
                 } else {

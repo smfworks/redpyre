@@ -174,6 +174,19 @@ struct NemoDevCache {
     mqa: Vec<Option<DevMqa>>,
     scratch: NemoScratch,
     batch: Option<NemoBatch>,
+    ckpt: Option<GdpCkptDev>,
+    record_ckpt: bool,
+    verify_start: usize,
+    trace_logits: Option<Box<dyn redpyre_hal::Buffer>>,
+    trace_logits_cap: usize,
+}
+
+struct GdpCkptDev {
+    slots: usize,
+    conv_n: usize,
+    ssm_n: usize,
+    conv: Vec<Option<Box<dyn redpyre_hal::Buffer>>>,
+    ssm: Vec<Option<Box<dyn redpyre_hal::Buffer>>>,
 }
 
 struct NemoBatch {
@@ -355,6 +368,16 @@ impl NemoCache {
         Ok(())
     }
 
+    pub(crate) fn ensure_device_for_ckpt(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        weights: &NemoChonkWeights,
+        n_embd: usize,
+        n_vocab: usize,
+    ) -> Result<()> {
+        self.ensure_device(backend, weights, n_embd, n_vocab)
+    }
+
     fn ensure_device(
         &mut self,
         backend: &dyn ComputeBackend,
@@ -457,7 +480,159 @@ impl NemoCache {
             mqa,
             scratch,
             batch: None,
+            ckpt: None,
+            record_ckpt: false,
+            verify_start: 0,
+            trace_logits: None,
+            trace_logits_cap: 0,
         });
+        Ok(())
+    }
+
+    fn ensure_ckpt(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        slots: usize,
+    ) -> Result<()> {
+        let slots = slots.max(1);
+        if self
+            .dev
+            .as_ref()
+            .and_then(|d| d.ckpt.as_ref())
+            .is_some_and(|c| c.slots >= slots)
+        {
+            return Ok(());
+        }
+        let Some(dev) = self.dev.as_ref() else {
+            return Ok(());
+        };
+        let conv_n = dev
+            .gdp
+            .iter()
+            .flatten()
+            .next()
+            .map(|g| g.conv.len_bytes() / 4)
+            .unwrap_or(1)
+            .max(1);
+        let ssm_n = dev
+            .gdp
+            .iter()
+            .flatten()
+            .next()
+            .map(|g| g.ssm.len_bytes() / 4)
+            .unwrap_or(1)
+            .max(1);
+        let mut conv = Vec::with_capacity(dev.gdp.len());
+        let mut ssm = Vec::with_capacity(dev.gdp.len());
+        for layer in &dev.gdp {
+            if layer.is_some() {
+                conv.push(Some(backend.alloc_f32(slots * conv_n)?));
+                ssm.push(Some(backend.alloc_f32(slots * ssm_n)?));
+            } else {
+                conv.push(None);
+                ssm.push(None);
+            }
+        }
+        self.dev.as_mut().unwrap().ckpt = Some(GdpCkptDev {
+            slots,
+            conv_n,
+            ssm_n,
+            conv,
+            ssm,
+        });
+        Ok(())
+    }
+
+    /// Allocate GPU checkpoint slots and record recurrent state after every
+    /// verification token. Sparse MQA KV stays append-only.
+    pub fn begin_verify_checkpoints(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        slots: usize,
+    ) -> Result<()> {
+        self.ensure_ckpt(backend, slots)?;
+        if let Some(dev) = self.dev.as_mut() {
+            dev.record_ckpt = true;
+            dev.verify_start = self.len;
+        }
+        Ok(())
+    }
+
+    /// Restore recurrent GDP / stream state after accepting `slot` draft tokens
+    /// (`slot` is the 0-based index of the last committed verification token).
+    pub fn restore_verify_checkpoint(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        slot: usize,
+        n_embd: usize,
+        hc: usize,
+    ) -> Result<()> {
+        let Some(dev) = self.dev.as_ref() else {
+            return Ok(());
+        };
+        let ckpt = dev
+            .ckpt
+            .as_ref()
+            .ok_or_else(|| error_map("verify checkpoints were not recorded"))?;
+        if slot >= ckpt.slots {
+            return Err(error_map("verify checkpoint slot is out of range"));
+        }
+        for (il, layer) in dev.gdp.iter().enumerate() {
+            if let (Some(st), Some(conv), Some(ssm)) = (layer, &ckpt.conv[il], &ckpt.ssm[il]) {
+                backend.copy_slice(
+                    conv.as_ref(),
+                    slot * ckpt.conv_n,
+                    st.conv.as_ref(),
+                    0,
+                    ckpt.conv_n,
+                )?;
+                backend.copy_slice(
+                    ssm.as_ref(),
+                    slot * ckpt.ssm_n,
+                    st.ssm.as_ref(),
+                    0,
+                    ckpt.ssm_n,
+                )?;
+            }
+        }
+        let batch = dev
+            .batch
+            .as_ref()
+            .ok_or_else(|| error_map("verify batch streams missing"))?;
+        backend.copy_slice(
+            batch.streams.as_ref(),
+            slot * hc * n_embd,
+            dev.streams.as_ref(),
+            0,
+            hc * n_embd,
+        )?;
+        let start = dev.verify_start;
+        if let Some(dev) = self.dev.as_mut() {
+            dev.record_ckpt = false;
+        }
+        self.len = start + slot + 1;
+        Ok(())
+    }
+
+    fn ensure_trace_logits(
+        &mut self,
+        backend: &dyn ComputeBackend,
+        n: usize,
+        n_vocab: usize,
+    ) -> Result<()> {
+        let need = n.saturating_mul(n_vocab.max(1)).max(1);
+        if self
+            .dev
+            .as_ref()
+            .is_some_and(|d| d.trace_logits_cap >= need && d.trace_logits.is_some())
+        {
+            return Ok(());
+        }
+        let buf = backend.alloc_f32(need)?;
+        if let Some(dev) = self.dev.as_mut() {
+            dev.trace_logits = Some(buf);
+            dev.trace_logits_cap = need;
+        }
         Ok(())
     }
 
@@ -1094,6 +1269,48 @@ fn run_layers(
     Ok(logits.into_iter().take(n_vocab.max(1)).collect())
 }
 
+/// NextN hidden for batch row `i` after a prefill / verification pass.
+pub(crate) fn batch_hidden(
+    backend: &dyn ComputeBackend,
+    cache: &NemoCache,
+    bound: &NemoBound,
+    i: usize,
+    n_embd: usize,
+    hc: usize,
+    rms_eps: f32,
+) -> Result<Vec<f32>> {
+    let dev = cache
+        .dev
+        .as_ref()
+        .ok_or_else(|| error_map("nemochonk device cache missing"))?;
+    let batch = dev
+        .batch
+        .as_ref()
+        .ok_or_else(|| error_map("nemochonk batch cache missing"))?;
+    backend.copy_slice(
+        batch.streams.as_ref(),
+        i * hc * n_embd,
+        dev.streams.as_ref(),
+        0,
+        hc * n_embd,
+    )?;
+    backend.hc_read(
+        dev.streams.as_ref(),
+        bound.hc_head_read.as_ref(),
+        dev.scratch.hidden.as_ref(),
+        n_embd,
+        hc,
+    )?;
+    backend.rmsnorm_buf(
+        dev.scratch.hidden.as_ref(),
+        bound.output_norm.as_ref(),
+        dev.scratch.hidden.as_ref(),
+        n_embd,
+        rms_eps,
+    )?;
+    last_hidden(cache, n_embd)
+}
+
 /// Post-`output_norm` hidden used as NextN `h` (llama.cpp `t_h_nextn`).
 pub(crate) fn last_hidden(cache: &NemoCache, n_embd: usize) -> Result<Vec<f32>> {
     let Some(dev) = cache.dev.as_ref() else {
@@ -1272,7 +1489,7 @@ pub(crate) fn forward_tokens_trace(
     let start = cache.len;
     run_layers_batch(backend, weights, bound, cache, n, n_embd, start)?;
     cache.len = start + n;
-    let mut out = Vec::with_capacity(n);
+    cache.ensure_trace_logits(backend, n, n_vocab.max(lm_head.rows))?;
     {
         let dev = cache.dev.as_ref().unwrap();
         let streams = dev.batch.as_ref().unwrap().streams.as_ref();
@@ -1298,31 +1515,39 @@ pub(crate) fn forward_tokens_trace(
                 n_embd,
                 weights.cfg.rms_eps,
             )?;
-            let hidden = dev
-                .scratch
-                .hidden
-                .as_f32_slice()?
-                .into_iter()
-                .take(n_embd.max(1))
-                .collect();
-            let logits = if all_logits || i + 1 == n {
-                mv_buf(
-                    backend,
-                    lm_head,
-                    lm_head_h,
-                    dev.scratch.hidden.as_ref(),
-                    dev.scratch.logits.as_ref(),
-                )?;
-                dev.scratch
-                    .logits
-                    .as_f32_slice()?
-                    .into_iter()
-                    .take(n_vocab.max(1))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            out.push((logits, hidden));
+            backend.copy_slice(
+                dev.scratch.hidden.as_ref(),
+                0,
+                dev.batch.as_ref().unwrap().hidden.as_ref(),
+                i * n_embd,
+                n_embd,
+            )?;
+        }
+        if all_logits {
+            backend.gemm(
+                lm_head.kind,
+                lm_head_h,
+                dev.batch.as_ref().unwrap().hidden.as_ref(),
+                dev.trace_logits.as_ref().unwrap().as_ref(),
+                n,
+                lm_head.rows,
+                lm_head.cols,
+            )?;
+        } else {
+            backend.copy_slice(
+                dev.batch.as_ref().unwrap().hidden.as_ref(),
+                (n - 1) * n_embd,
+                dev.scratch.hidden.as_ref(),
+                0,
+                n_embd,
+            )?;
+            mv_buf(
+                backend,
+                lm_head,
+                lm_head_h,
+                dev.scratch.hidden.as_ref(),
+                dev.scratch.logits.as_ref(),
+            )?;
         }
         backend.copy_slice(
             streams,
@@ -1331,20 +1556,53 @@ pub(crate) fn forward_tokens_trace(
             0,
             hc * n_embd,
         )?;
-        backend.hc_read(
-            dev.streams.as_ref(),
-            bound.hc_head_read.as_ref(),
+        backend.copy_slice(
+            dev.batch.as_ref().unwrap().hidden.as_ref(),
+            (n - 1) * n_embd,
             dev.scratch.hidden.as_ref(),
+            0,
             n_embd,
-            hc,
         )?;
-        backend.rmsnorm_buf(
-            dev.scratch.hidden.as_ref(),
-            bound.output_norm.as_ref(),
-            dev.scratch.hidden.as_ref(),
-            n_embd,
-            weights.cfg.rms_eps,
-        )?;
+    }
+    let hidden_all = cache
+        .dev
+        .as_ref()
+        .unwrap()
+        .batch
+        .as_ref()
+        .unwrap()
+        .hidden
+        .as_f32_slice()?;
+    let logits_all = if all_logits {
+        cache
+            .dev
+            .as_ref()
+            .unwrap()
+            .trace_logits
+            .as_ref()
+            .unwrap()
+            .as_f32_slice()?
+    } else {
+        cache
+            .dev
+            .as_ref()
+            .unwrap()
+            .scratch
+            .logits
+            .as_f32_slice()?
+    };
+    let vocab = n_vocab.max(1);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let hidden = hidden_all[i * n_embd..(i + 1) * n_embd].to_vec();
+        let logits = if all_logits {
+            logits_all[i * vocab..(i + 1) * vocab].to_vec()
+        } else if i + 1 == n {
+            logits_all.iter().copied().take(vocab).collect()
+        } else {
+            Vec::new()
+        };
+        out.push((logits, hidden));
     }
     Ok(out)
 }
@@ -1575,31 +1833,76 @@ fn gdp_batch(
         let batch = dev.batch.as_ref().unwrap();
         let st = dev.gdp[il].as_ref().unwrap();
         let side = bound.gdp_side.as_ref().unwrap();
-        if backend.gdp_prefill(
-            st.conv.as_ref(),
-            st.ssm.as_ref(),
-            batch.q.as_ref(),
-            batch.k.as_ref(),
-            batch.v.as_ref(),
-            batch.alpha.as_ref(),
-            batch.beta.as_ref(),
-            batch.gate.as_ref(),
-            side.conv.as_ref(),
-            side.dt_bias.as_ref(),
-            side.a.as_ref(),
-            side.norm.as_ref(),
-            batch.conv_tmp.as_ref(),
-            batch.gated.as_ref(),
-            n,
-            h,
-            d,
-            v,
-            r,
-            cfg.ssm_conv,
-            cfg.ssm_decay_min,
-            GDN_L2_EPS,
-            cfg.rms_eps,
-        )? {
+        let record = cache.dev.as_ref().is_some_and(|d| d.record_ckpt);
+        let (conv_ckpt, ssm_ckpt, conv_n, ssm_n) = if record {
+            let ckpt = cache.dev.as_ref().unwrap().ckpt.as_ref().unwrap();
+            (
+                ckpt.conv[il].as_ref().map(|b| b.as_ref()),
+                ckpt.ssm[il].as_ref().map(|b| b.as_ref()),
+                ckpt.conv_n,
+                ckpt.ssm_n,
+            )
+        } else {
+            (None, None, 0, 0)
+        };
+        let ran = if record {
+            backend.gdp_prefill_record(
+                st.conv.as_ref(),
+                st.ssm.as_ref(),
+                batch.q.as_ref(),
+                batch.k.as_ref(),
+                batch.v.as_ref(),
+                batch.alpha.as_ref(),
+                batch.beta.as_ref(),
+                batch.gate.as_ref(),
+                side.conv.as_ref(),
+                side.dt_bias.as_ref(),
+                side.a.as_ref(),
+                side.norm.as_ref(),
+                batch.conv_tmp.as_ref(),
+                batch.gated.as_ref(),
+                n,
+                h,
+                d,
+                v,
+                r,
+                cfg.ssm_conv,
+                cfg.ssm_decay_min,
+                GDN_L2_EPS,
+                cfg.rms_eps,
+                conv_ckpt,
+                ssm_ckpt,
+                conv_n,
+                ssm_n,
+            )?
+        } else {
+            backend.gdp_prefill(
+                st.conv.as_ref(),
+                st.ssm.as_ref(),
+                batch.q.as_ref(),
+                batch.k.as_ref(),
+                batch.v.as_ref(),
+                batch.alpha.as_ref(),
+                batch.beta.as_ref(),
+                batch.gate.as_ref(),
+                side.conv.as_ref(),
+                side.dt_bias.as_ref(),
+                side.a.as_ref(),
+                side.norm.as_ref(),
+                batch.conv_tmp.as_ref(),
+                batch.gated.as_ref(),
+                n,
+                h,
+                d,
+                v,
+                r,
+                cfg.ssm_conv,
+                cfg.ssm_decay_min,
+                GDN_L2_EPS,
+                cfg.rms_eps,
+            )?
+        };
+        if ran {
             let wo_t0 = std::time::Instant::now();
             let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
             gemm_w(
@@ -1732,6 +2035,13 @@ fn gdp_batch(
             t * h * v,
             h * v,
         )?;
+        if cache.dev.as_ref().is_some_and(|d| d.record_ckpt) {
+            let ckpt = cache.dev.as_ref().unwrap().ckpt.as_ref().unwrap();
+            if let (Some(conv), Some(ssm)) = (&ckpt.conv[il], &ckpt.ssm[il]) {
+                backend.copy_slice(st.conv.as_ref(), 0, conv.as_ref(), t * ckpt.conv_n, ckpt.conv_n)?;
+                backend.copy_slice(st.ssm.as_ref(), 0, ssm.as_ref(), t * ckpt.ssm_n, ckpt.ssm_n)?;
+            }
+        }
     }
     let batch = cache.dev.as_ref().unwrap().batch.as_ref().unwrap();
     gemm_w(

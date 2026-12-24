@@ -133,6 +133,15 @@ fn gdp_and_kv_rollback_matches_serial_decode_for_partial_accept() {
     assert_eq!(spec.seq_len(), serial0.seq_len());
     assert_eq!(spec.last_hidden(), serial0.last_hidden());
 
+    // Checkpoint restore after a 3-token verify must match serial decode of the prefix.
+    let mut ckpt = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = ckpt.prefill(&prompt).unwrap();
+    ckpt.begin_verify_checkpoints(3).unwrap();
+    let trace = ckpt.forward_tokens_trace(&[t0, t1, reject]).unwrap();
+    ckpt.commit_verify_prefix(1, trace[1].1.clone()).unwrap();
+    assert_eq!(ckpt.seq_len(), serial_len);
+    assert_eq!(ckpt.last_hidden(), serial_hidden.as_slice());
+
     let _ = std::fs::remove_file(base);
 }
 
@@ -155,6 +164,17 @@ fn greedy_mtp_matches_non_mtp_tokens() {
     .unwrap();
     assert_eq!(plain.output_ids(), spec.output_ids());
     assert!(spec.mtp.is_some());
+    for draft in [1usize, 2, 3] {
+        let spec_k = generate_mtp(
+            cpu_backend(),
+            LoadedModel::load(&base).unwrap(),
+            &req,
+            Some(&mtp),
+            draft,
+        )
+        .unwrap();
+        assert_eq!(plain.output_ids(), spec_k.output_ids(), "draft {draft}");
+    }
     let _ = std::fs::remove_file(base);
     let _ = std::fs::remove_file(mtp);
 }
@@ -255,15 +275,48 @@ fn mtp_cache_len_stays_aligned_across_acceptance_regimes() {
     let logits = engine.prefill(&tokens).unwrap();
     assert_eq!(engine.mtp_cache_len(), Some(tokens.len() - 1));
     assert_eq!(engine.runtime.seq_len(), tokens.len());
-    let out = engine
-        .decode(logits, 6, SampleParams::greedy(), |_, _| Ok(true))
+
+    let p0 = redpyre_core::sample::argmax(&logits);
+    let mut serial = Runtime::new(cpu_backend(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+    let _ = serial.prefill(&tokens).unwrap();
+    let g1 = redpyre_core::sample::argmax(&serial.forward_token(p0).unwrap());
+    let g2 = redpyre_core::sample::argmax(&serial.forward_token(g1).unwrap());
+
+    let n = engine
+        .verify_forced_drafts(p0, vec![(g1 + 1) % 128, (g2 + 1) % 128], SampleParams::greedy())
         .unwrap();
-    assert!(!out.is_empty());
-    // Last emitted token is not forwarded; MTP stays one behind the trunk.
+    assert_eq!(n, 0, "zero-accept draft");
     assert_eq!(
         engine.mtp_cache_len().unwrap() + 1,
         engine.runtime.seq_len()
     );
+
+    engine.reset().unwrap();
+    let logits = engine.prefill(&tokens).unwrap();
+    let p0 = redpyre_core::sample::argmax(&logits);
+    let n = engine
+        .verify_forced_drafts(p0, vec![g1, (g2 + 1) % 128], SampleParams::greedy())
+        .unwrap();
+    assert_eq!(n, 1, "partial-accept draft");
+    assert_eq!(
+        engine.mtp_cache_len().unwrap() + 1,
+        engine.runtime.seq_len()
+    );
+
+    engine.reset().unwrap();
+    let logits = engine.prefill(&tokens).unwrap();
+    let p0 = redpyre_core::sample::argmax(&logits);
+    let n = engine
+        .verify_forced_drafts(p0, vec![g1, g2], SampleParams::greedy())
+        .unwrap();
+    assert_eq!(n, 2, "full-accept draft");
+    assert_eq!(
+        engine.mtp_cache_len().unwrap() + 1,
+        engine.runtime.seq_len()
+    );
+    // reset() clears stats between regimes; the accepted counts above are the
+    // evidence that zero, partial, and full acceptance each occurred.
+    assert_eq!(engine.stats.full_accepts, 1);
     let _ = std::fs::remove_file(base);
     let _ = std::fs::remove_file(mtp);
 }

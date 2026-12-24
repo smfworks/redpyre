@@ -1091,6 +1091,46 @@ pub trait ComputeBackend: Send + Sync {
         Ok(false)
     }
 
+    /// Like [`gdp_prefill`], and when checkpoint buffers are provided records the
+    /// recurrent conv / SSM state after every token into those buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn gdp_prefill_record(
+        &self,
+        conv: &dyn Buffer,
+        ssm: &dyn Buffer,
+        q: &dyn Buffer,
+        k: &dyn Buffer,
+        v: &dyn Buffer,
+        alpha: &dyn Buffer,
+        beta: &dyn Buffer,
+        gate: &dyn Buffer,
+        conv_w: &dyn Buffer,
+        dt: &dyn Buffer,
+        a: &dyn Buffer,
+        norm: &dyn Buffer,
+        conv_tmp: &dyn Buffer,
+        gated: &dyn Buffer,
+        n_tokens: usize,
+        heads: usize,
+        dim: usize,
+        vdim: usize,
+        ranks: usize,
+        conv_k: usize,
+        decay_min: f32,
+        eps: f32,
+        rms_eps: f32,
+        conv_ckpt: Option<&dyn Buffer>,
+        ssm_ckpt: Option<&dyn Buffer>,
+        conv_n: usize,
+        ssm_n: usize,
+    ) -> Result<bool> {
+        let _ = (conv_ckpt, ssm_ckpt, conv_n, ssm_n);
+        self.gdp_prefill(
+            conv, ssm, q, k, v, alpha, beta, gate, conv_w, dt, a, norm, conv_tmp, gated, n_tokens,
+            heads, dim, vdim, ranks, conv_k, decay_min, eps, rms_eps,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn mqa_prefill(
         &self,

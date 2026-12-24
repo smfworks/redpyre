@@ -311,3 +311,48 @@ fn gemm_matches_repeated_matvec() {
     assert!(max < tol, "gemm max abs diff {max} scale {scale}");
     assert!(cpu_y.iter().any(|v| v.abs() > 1e-4));
 }
+
+#[test]
+fn small_batch_mxfp4_and_q8_match_looped_matvec() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let rows = 4usize;
+    let cols = 32usize;
+    let n_tokens = 4usize;
+    let mx = redpyre_formats::quantize_mxfp4(&vec![0.25f32; rows * cols]).unwrap();
+    let q8 = {
+        // One Q8_0 block per row: f16 scale 1.0 then 32 int8 values of 2.
+        let mut out = Vec::new();
+        for _ in 0..rows {
+            out.extend_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+            out.extend(std::iter::repeat_n(2u8, 32));
+        }
+        out
+    };
+    for (kind, weights) in [(MatvecKind::Mxfp4, mx), (MatvecKind::Q8_0, q8)] {
+        let x: Vec<f32> = (0..n_tokens * cols)
+            .map(|i| ((i % 7) as f32) * 0.1 - 0.3)
+            .collect();
+        let w = vk.upload_weight(&weights).unwrap();
+        let xb = vk.alloc_f32(n_tokens * cols).unwrap();
+        xb.write_f32(&x).unwrap();
+        let yb = vk.alloc_f32(n_tokens * rows).unwrap();
+        vk.gemm(kind, w, xb.as_ref(), yb.as_ref(), n_tokens, rows, cols)
+            .unwrap();
+        let gpu = yb.as_f32_slice().unwrap();
+        for t in 0..n_tokens {
+            let cpu = cpu_matvec(kind, &weights, &x[t * cols..(t + 1) * cols], rows, cols);
+            for r in 0..rows {
+                let g = gpu[t * rows + r];
+                assert!(
+                    (cpu[r] - g).abs() < 2e-3,
+                    "{kind:?} t{t} r{r}: cpu {} vk {}",
+                    cpu[r],
+                    g
+                );
+            }
+        }
+        vk.release_weight(w).unwrap();
+    }
+}

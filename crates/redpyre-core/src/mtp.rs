@@ -440,12 +440,20 @@ impl MtpRuntime {
             n_embd,
             self.weights.cfg.rms_eps,
         )?;
-        let mut cat = vec![0.0f32; n_embd * 2];
-        let e = self.cache.scratch.e.as_f32_slice()?;
-        let h = self.cache.scratch.h.as_f32_slice()?;
-        cat[..n_embd].copy_from_slice(&e[..n_embd]);
-        cat[n_embd..].copy_from_slice(&h[..n_embd]);
-        self.cache.scratch.cat.write_f32(&cat)?;
+        backend.copy_slice(
+            self.cache.scratch.e.as_ref(),
+            0,
+            self.cache.scratch.cat.as_ref(),
+            0,
+            n_embd,
+        )?;
+        backend.copy_slice(
+            self.cache.scratch.h.as_ref(),
+            0,
+            self.cache.scratch.cat.as_ref(),
+            n_embd,
+            n_embd,
+        )?;
         backend.matvec_at(
             self.weights.eh_proj.kind,
             self.bound.eh_proj.h(),
@@ -510,6 +518,10 @@ impl MtpRuntime {
             n_embd,
             self.weights.cfg.rms_eps,
         )?;
+        self.cache.len += 1;
+        if !read_logits {
+            return Ok(Vec::new());
+        }
         self.last_hidden = self
             .cache
             .scratch
@@ -518,10 +530,6 @@ impl MtpRuntime {
             .into_iter()
             .take(n_embd)
             .collect();
-        self.cache.len += 1;
-        if !read_logits {
-            return Ok(Vec::new());
-        }
         let head_kind = if self.shared_head {
             base.lm_head.kind
         } else {

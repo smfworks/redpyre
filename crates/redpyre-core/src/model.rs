@@ -566,6 +566,46 @@ impl Runtime {
         &self.last_hidden
     }
 
+    /// NextN hidden for prompt / verification row `i` from the last batched pass.
+    pub fn batch_hidden(&mut self, i: usize) -> Result<Vec<f32>> {
+        let weights = self
+            .model
+            .nemochonk
+            .as_ref()
+            .ok_or_else(|| error_map("nemochonk weights missing"))?;
+        let bound = self
+            .nemo_bound
+            .as_ref()
+            .ok_or_else(|| error_map("nemochonk weights not bound"))?;
+        let cache = self
+            .nemo_cache
+            .as_ref()
+            .ok_or_else(|| error_map("nemochonk cache missing"))?;
+        let hidden = crate::nemochonk::batch_hidden(
+            self.backend.as_ref(),
+            cache,
+            bound,
+            i,
+            self.model.config.n_embd,
+            weights.cfg.hc,
+            weights.cfg.rms_eps,
+        )?;
+        // Restore the live stream / hidden to the last prompt token.
+        let last = cache.len.saturating_sub(1);
+        if i != last {
+            let _ = crate::nemochonk::batch_hidden(
+                self.backend.as_ref(),
+                cache,
+                bound,
+                last,
+                self.model.config.n_embd,
+                weights.cfg.hc,
+                weights.cfg.rms_eps,
+            )?;
+        }
+        Ok(hidden)
+    }
+
     pub fn seq_len(&self) -> usize {
         self.kv.len
     }
@@ -602,6 +642,46 @@ impl Runtime {
             c.pull_recurrent()?;
             self.nemo_snap = Some((c.snapshot_recurrent(), self.last_hidden.clone()));
         }
+        Ok(())
+    }
+
+    /// Record GPU recurrent checkpoints for the upcoming `1+K` verification batch.
+    pub fn begin_verify_checkpoints(&mut self, slots: usize) -> Result<()> {
+        if let Some(c) = &mut self.nemo_cache {
+            let weights = self
+                .model
+                .nemochonk
+                .as_ref()
+                .ok_or_else(|| error_map("nemochonk weights missing"))?;
+            c.ensure_device_for_ckpt(
+                self.backend.as_ref(),
+                weights,
+                self.model.config.n_embd,
+                self.model.config.n_vocab,
+            )?;
+            c.begin_verify_checkpoints(self.backend.as_ref(), slots)?;
+        }
+        Ok(())
+    }
+
+    /// Commit the verification prefix of length `1 + accepted` without trunk replay.
+    pub fn commit_verify_prefix(&mut self, accepted: usize, hidden: Vec<f32>) -> Result<()> {
+        if let Some(c) = &mut self.nemo_cache {
+            let hc = self
+                .model
+                .nemochonk
+                .as_ref()
+                .map(|w| w.cfg.hc)
+                .unwrap_or(3);
+            c.restore_verify_checkpoint(
+                self.backend.as_ref(),
+                accepted,
+                self.model.config.n_embd,
+                hc,
+            )?;
+            self.kv.len = c.len;
+        }
+        self.last_hidden = hidden;
         Ok(())
     }
 
