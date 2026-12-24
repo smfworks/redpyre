@@ -252,7 +252,15 @@ pub trait ComputeBackend: Send + Sync {
             let xb = self.alloc_f32(cols)?;
             xb.write_f32(xt)?;
             let yb = self.alloc_f32(rows)?;
-            self.matvec_at(kind, weights, byte_offset, xb.as_ref(), yb.as_ref(), rows, cols)?;
+            self.matvec_at(
+                kind,
+                weights,
+                byte_offset,
+                xb.as_ref(),
+                yb.as_ref(),
+                rows,
+                cols,
+            )?;
             let yt = yb.as_f32_slice()?;
             out[t * rows..(t + 1) * rows].copy_from_slice(&yt);
         }
@@ -685,6 +693,22 @@ pub trait ComputeBackend: Send + Sync {
         ))
     }
 
+    /// `cat[t] = concat(e[t], h[t])` for MTP / NextN projection input.
+    fn concat_eh_rows(
+        &self,
+        e: &dyn Buffer,
+        h: &dyn Buffer,
+        cat: &dyn Buffer,
+        n_tokens: usize,
+        n_embd: usize,
+    ) -> Result<()> {
+        for t in 0..n_tokens {
+            self.copy_slice(e, t * n_embd, cat, t * n_embd * 2, n_embd)?;
+            self.copy_slice(h, t * n_embd, cat, t * n_embd * 2 + n_embd, n_embd)?;
+        }
+        Ok(())
+    }
+
     fn rmsnorm_rows(
         &self,
         x: &dyn Buffer,
@@ -723,7 +747,17 @@ pub trait ComputeBackend: Send + Sync {
             let xs = self.alloc_f32(cols)?;
             self.copy_slice(x, slot * x_stride, xs.as_ref(), 0, cols)?;
             let ys = self.alloc_f32(rows)?;
-            self.matvec_id(kind, weights, ids, slot, stride, xs.as_ref(), ys.as_ref(), rows, cols)?;
+            self.matvec_id(
+                kind,
+                weights,
+                ids,
+                slot,
+                stride,
+                xs.as_ref(),
+                ys.as_ref(),
+                rows,
+                cols,
+            )?;
             self.copy_slice(ys.as_ref(), 0, y, slot * y_stride, rows)?;
         }
         Ok(())

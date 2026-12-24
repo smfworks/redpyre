@@ -1083,10 +1083,7 @@ fn nemochonk_new_ops_match_cpu() {
         .unwrap();
     vk.embed(MatvecKind::Q8_0, vt, 2, vout.as_ref(), dim, vocab)
         .unwrap();
-    assert_vk_matches_cpu(
-        &cout.as_f32_slice().unwrap(),
-        &vout.as_f32_slice().unwrap(),
-    );
+    assert_vk_matches_cpu(&cout.as_f32_slice().unwrap(), &vout.as_f32_slice().unwrap());
 
     let ids = [0.0f32, 3.0, 1.0];
     let cids = cpu.alloc_f32(3).unwrap();
@@ -1233,8 +1230,16 @@ fn embed_rows_rejects_out_of_range_token() {
     let ids = vk.alloc_f32(1).unwrap();
     ids.write_f32(&[9.0]).unwrap();
     let out = vk.alloc_f32(dim).unwrap();
-    vk.embed_rows(MatvecKind::Q8_0, w, ids.as_ref(), out.as_ref(), 1, dim, vocab)
-        .unwrap();
+    vk.embed_rows(
+        MatvecKind::Q8_0,
+        w,
+        ids.as_ref(),
+        out.as_ref(),
+        1,
+        dim,
+        vocab,
+    )
+    .unwrap();
     let got = out.as_f32_slice().unwrap();
     assert!(
         got.iter().all(|v| *v == 0.0),
@@ -1376,8 +1381,18 @@ fn moe_route_parallel_matches_cpu_with_ties() {
         let w = be.alloc_f32(used).unwrap();
         lg.write_f32(&logits).unwrap();
         b.write_f32(&bias).unwrap();
-        be.moe_route(lg.as_ref(), b.as_ref(), ids.as_ref(), w.as_ref(), n, used, false, true, 1.5)
-            .unwrap();
+        be.moe_route(
+            lg.as_ref(),
+            b.as_ref(),
+            ids.as_ref(),
+            w.as_ref(),
+            n,
+            used,
+            false,
+            true,
+            1.5,
+        )
+        .unwrap();
         (ids.as_f32_slice().unwrap(), w.as_f32_slice().unwrap())
     };
     let (cid, cw) = run(&cpu);
@@ -1404,8 +1419,18 @@ fn packed_moe_and_mqa_prefill_match_cpu() {
         let slot = be.alloc_f32(6).unwrap();
         ids.write_f32(&ids_v).unwrap();
         w.write_f32(&w_v).unwrap();
-        be.moe_pack_all(ids.as_ref(), w.as_ref(), tok.as_ref(), scale.as_ref(), expert.as_ref(), slot.as_ref(), 3, 2, 3)
-            .unwrap();
+        be.moe_pack_all(
+            ids.as_ref(),
+            w.as_ref(),
+            tok.as_ref(),
+            scale.as_ref(),
+            expert.as_ref(),
+            slot.as_ref(),
+            3,
+            2,
+            3,
+        )
+        .unwrap();
         (
             tok.as_f32_slice().unwrap(),
             expert.as_f32_slice().unwrap(),
@@ -1420,7 +1445,9 @@ fn packed_moe_and_mqa_prefill_match_cpu() {
     assert_eq!(cs, vs);
     assert_vk_matches_cpu(&cw, &vw);
 
-    let weights = [1.0f32, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 2.0, 3.0, 0.0, 0.0, 3.0];
+    let weights = [
+        1.0f32, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 2.0, 3.0, 0.0, 0.0, 3.0,
+    ];
     let x = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
     let expert = [0.0f32, 1.0, 2.0];
     let run_gemm = |be: &dyn ComputeBackend| {
@@ -1430,8 +1457,18 @@ fn packed_moe_and_mqa_prefill_match_cpu() {
         let eb = be.alloc_f32(3).unwrap();
         xb.write_f32(&x).unwrap();
         eb.write_f32(&expert).unwrap();
-        be.gemm_grouped(MatvecKind::F32, wh, eb.as_ref(), 16, xb.as_ref(), yb.as_ref(), 3, 2, 2)
-            .unwrap();
+        be.gemm_grouped(
+            MatvecKind::F32,
+            wh,
+            eb.as_ref(),
+            16,
+            xb.as_ref(),
+            yb.as_ref(),
+            3,
+            2,
+            2,
+        )
+        .unwrap();
         yb.as_f32_slice().unwrap()
     };
     assert_vk_matches_cpu(&run_gemm(&cpu), &run_gemm(&vk));
@@ -1462,9 +1499,13 @@ fn packed_moe_and_mqa_prefill_match_cpu() {
     let q: Vec<f32> = (0..n * heads * dim).map(|i| (i as f32) * 0.01).collect();
     let k: Vec<f32> = (0..n * dim).map(|i| (i as f32) * 0.02).collect();
     let v: Vec<f32> = (0..n * dim).map(|i| (i as f32) * 0.03).collect();
-    let iq: Vec<f32> = (0..n * idx_heads * idx_dim).map(|i| (i as f32) * 0.015).collect();
+    let iq: Vec<f32> = (0..n * idx_heads * idx_dim)
+        .map(|i| (i as f32) * 0.015)
+        .collect();
     let ik = k.clone();
-    let iw: Vec<f32> = (0..n * idx_heads).map(|i| 0.2 + (i as f32) * 0.01).collect();
+    let iw: Vec<f32> = (0..n * idx_heads)
+        .map(|i| 0.2 + (i as f32) * 0.01)
+        .collect();
     let scale = 1.0 / ((idx_dim * idx_heads) as f32).sqrt();
     let cpu_out = {
         let mut out = vec![0.0f32; n * heads * dim];
@@ -1481,12 +1522,25 @@ fn packed_moe_and_mqa_prefill_match_cpu() {
                 let ikb = cpu.alloc_f32(n * idx_dim).unwrap();
                 let wb = cpu.alloc_f32(idx_heads).unwrap();
                 let sb = cpu.alloc_f32(n_kv).unwrap();
-                iqb.write_f32(&iq[tok * idx_heads * idx_dim..(tok + 1) * idx_heads * idx_dim]).unwrap();
+                iqb.write_f32(&iq[tok * idx_heads * idx_dim..(tok + 1) * idx_heads * idx_dim])
+                    .unwrap();
                 ikb.write_f32(&ik).unwrap();
-                wb.write_f32(&iw[tok * idx_heads..(tok + 1) * idx_heads]).unwrap();
-                cpu.indexer_scores(iqb.as_ref(), ikb.as_ref(), wb.as_ref(), sb.as_ref(), idx_heads, idx_dim, n_kv, scale).unwrap();
+                wb.write_f32(&iw[tok * idx_heads..(tok + 1) * idx_heads])
+                    .unwrap();
+                cpu.indexer_scores(
+                    iqb.as_ref(),
+                    ikb.as_ref(),
+                    wb.as_ref(),
+                    sb.as_ref(),
+                    idx_heads,
+                    idx_dim,
+                    n_kv,
+                    scale,
+                )
+                .unwrap();
                 let ib = cpu.alloc_f32(top_k).unwrap();
-                cpu.topk_indices(sb.as_ref(), ib.as_ref(), n_kv, top_k).unwrap();
+                cpu.topk_indices(sb.as_ref(), ib.as_ref(), n_kv, top_k)
+                    .unwrap();
                 indices = ib.as_f32_slice().unwrap();
                 top_k
             };
@@ -1495,12 +1549,24 @@ fn packed_moe_and_mqa_prefill_match_cpu() {
             let vb = cpu.alloc_f32(n * dim).unwrap();
             let ib = cpu.alloc_f32(top_k).unwrap();
             let ob = cpu.alloc_f32(heads * dim).unwrap();
-            qb.write_f32(&q[tok * heads * dim..(tok + 1) * heads * dim]).unwrap();
+            qb.write_f32(&q[tok * heads * dim..(tok + 1) * heads * dim])
+                .unwrap();
             kb.write_f32(&k).unwrap();
             vb.write_f32(&v).unwrap();
             ib.write_f32(&indices).unwrap();
-            cpu.sparse_mqa(qb.as_ref(), kb.as_ref(), vb.as_ref(), ib.as_ref(), ob.as_ref(), heads, dim, ksel).unwrap();
-            out[tok * heads * dim..(tok + 1) * heads * dim].copy_from_slice(&ob.as_f32_slice().unwrap());
+            cpu.sparse_mqa(
+                qb.as_ref(),
+                kb.as_ref(),
+                vb.as_ref(),
+                ib.as_ref(),
+                ob.as_ref(),
+                heads,
+                dim,
+                ksel,
+            )
+            .unwrap();
+            out[tok * heads * dim..(tok + 1) * heads * dim]
+                .copy_from_slice(&ob.as_f32_slice().unwrap());
         }
         out
     };
@@ -1517,7 +1583,25 @@ fn packed_moe_and_mqa_prefill_match_cpu() {
     iqb.write_f32(&iq).unwrap();
     ikb.write_f32(&ik).unwrap();
     wb.write_f32(&iw).unwrap();
-    assert!(vk.mqa_prefill(qb.as_ref(), kb.as_ref(), vb.as_ref(), iqb.as_ref(), ikb.as_ref(), wb.as_ref(), ob.as_ref(), n, 0, heads, dim, idx_heads, idx_dim, top_k, scale).unwrap());
+    assert!(vk
+        .mqa_prefill(
+            qb.as_ref(),
+            kb.as_ref(),
+            vb.as_ref(),
+            iqb.as_ref(),
+            ikb.as_ref(),
+            wb.as_ref(),
+            ob.as_ref(),
+            n,
+            0,
+            heads,
+            dim,
+            idx_heads,
+            idx_dim,
+            top_k,
+            scale
+        )
+        .unwrap());
     assert_vk_matches_cpu(&cpu_out, &ob.as_f32_slice().unwrap());
 }
 
@@ -1560,7 +1644,9 @@ fn grouped_q8_and_mxfp4_gemm_match_cpu() {
     for i in 0..(experts * rows * cols) {
         vals.push(((i % 13) as f32 - 6.0) * 0.05);
     }
-    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 9) as f32 - 4.0) * 0.07).collect();
+    let x: Vec<f32> = (0..n * cols)
+        .map(|i| ((i % 9) as f32 - 4.0) * 0.07)
+        .collect();
     let expert = [0.0f32, 2.0, 2.0, 1.0, 0.0];
 
     let q8 = redpyre_formats::quant::quantize_q8_0(&vals).unwrap();
@@ -1632,7 +1718,9 @@ fn bf16_gemm_and_matvec_match_cpu() {
         let bf = (bits >> 16) as u16;
         packed.extend_from_slice(&bf.to_le_bytes());
     }
-    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
+    let x: Vec<f32> = (0..n * cols)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.2)
+        .collect();
     let run = |be: &dyn ComputeBackend| {
         let wh = be.upload_weight(&packed).unwrap();
         let xb = be.alloc_f32(cols).unwrap();
@@ -1644,8 +1732,16 @@ fn bf16_gemm_and_matvec_match_cpu() {
         let xg = be.alloc_f32(x.len()).unwrap();
         let yg = be.alloc_f32(n * rows).unwrap();
         xg.write_f32(&x).unwrap();
-        be.gemm(MatvecKind::Bf16, wh, xg.as_ref(), yg.as_ref(), n, rows, cols)
-            .unwrap();
+        be.gemm(
+            MatvecKind::Bf16,
+            wh,
+            xg.as_ref(),
+            yg.as_ref(),
+            n,
+            rows,
+            cols,
+        )
+        .unwrap();
         (mv, yg.as_f32_slice().unwrap())
     };
     let (cm, cg) = run(&cpu);
@@ -1664,9 +1760,13 @@ fn mqa_once(vk: &VulkanBackend, n: usize) -> Vec<f32> {
     let q: Vec<f32> = (0..n * heads * dim).map(|i| (i as f32) * 0.01).collect();
     let k: Vec<f32> = (0..n * dim).map(|i| (i as f32) * 0.02).collect();
     let v: Vec<f32> = (0..n * dim).map(|i| (i as f32) * 0.03).collect();
-    let iq: Vec<f32> = (0..n * idx_heads * idx_dim).map(|i| (i as f32) * 0.015).collect();
+    let iq: Vec<f32> = (0..n * idx_heads * idx_dim)
+        .map(|i| (i as f32) * 0.015)
+        .collect();
     let ik = k.clone();
-    let iw: Vec<f32> = (0..n * idx_heads).map(|i| 0.2 + (i as f32) * 0.01).collect();
+    let iw: Vec<f32> = (0..n * idx_heads)
+        .map(|i| 0.2 + (i as f32) * 0.01)
+        .collect();
     let scale = 1.0 / ((idx_dim * idx_heads) as f32).sqrt();
     let qb = vk.alloc_f32(q.len()).unwrap();
     let kb = vk.alloc_f32(k.len()).unwrap();
@@ -1734,9 +1834,15 @@ fn sparse_mqa_top_k_2048_matches_cpu() {
     let heads = 2usize;
     let dim = 8usize;
     let k = 2048usize;
-    let q: Vec<f32> = (0..heads * dim).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
-    let kc: Vec<f32> = (0..k * dim).map(|i| ((i % 11) as f32 - 5.0) * 0.03).collect();
-    let vc: Vec<f32> = (0..k * dim).map(|i| ((i % 13) as f32 - 6.0) * 0.02).collect();
+    let q: Vec<f32> = (0..heads * dim)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.05)
+        .collect();
+    let kc: Vec<f32> = (0..k * dim)
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.03)
+        .collect();
+    let vc: Vec<f32> = (0..k * dim)
+        .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+        .collect();
     let idx: Vec<f32> = (0..k).map(|i| i as f32).collect();
     let run = |be: &dyn ComputeBackend| {
         let qb = be.alloc_f32(q.len()).unwrap();
@@ -1748,8 +1854,17 @@ fn sparse_mqa_top_k_2048_matches_cpu() {
         kb.write_f32(&kc).unwrap();
         vb.write_f32(&vc).unwrap();
         ib.write_f32(&idx).unwrap();
-        be.sparse_mqa(qb.as_ref(), kb.as_ref(), vb.as_ref(), ib.as_ref(), ob.as_ref(), heads, dim, k)
-            .unwrap();
+        be.sparse_mqa(
+            qb.as_ref(),
+            kb.as_ref(),
+            vb.as_ref(),
+            ib.as_ref(),
+            ob.as_ref(),
+            heads,
+            dim,
+            k,
+        )
+        .unwrap();
         ob.as_f32_slice().unwrap()
     };
     assert_vk_matches_cpu(&run(&cpu), &run(&vk));
@@ -1787,7 +1902,9 @@ fn grouped_mxfp4_chunk_and_expert_limits_match_cpu() {
     }
     let packed = redpyre_formats::quantize_mxfp4(&vals).unwrap();
     let stride = packed.len() / experts;
-    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 9) as f32 - 4.0) * 0.05).collect();
+    let x: Vec<f32> = (0..n * cols)
+        .map(|i| ((i % 9) as f32 - 4.0) * 0.05)
+        .collect();
     let expert: Vec<f32> = (0..n).map(|i| (i % experts) as f32).collect();
     let run = |be: &dyn ComputeBackend| {
         let wh = be.upload_weight(&packed).unwrap();
@@ -1832,7 +1949,9 @@ fn grouped_mxfp4_single_expert_tiles_match_cpu() {
     }
     let packed = redpyre_formats::quantize_mxfp4(&vals).unwrap();
     let stride = packed.len() / experts;
-    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.04).collect();
+    let x: Vec<f32> = (0..n * cols)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.04)
+        .collect();
     // Two contiguous expert runs. Direct gemm_grouped calls are not packed, so
     // this stays on the scalar grouped kernel.
     let expert: Vec<f32> = (0..n).map(|i| if i < 16 { 0.0 } else { 1.0 }).collect();
@@ -1880,7 +1999,10 @@ fn packed_mxfp4_grouped_gemm_matches_cpu() {
     }
     let packed = redpyre_formats::quantize_mxfp4(&vals).unwrap();
     let stride = packed.len() / experts;
-    assert!(!stride.is_multiple_of(4), "expert stride {stride} stayed word-aligned");
+    assert!(
+        !stride.is_multiple_of(4),
+        "expert stride {stride} stayed word-aligned"
+    );
     let ids: Vec<f32> = (0..packed_n).map(|i| (i % experts) as f32).collect();
     let route_w: Vec<f32> = (0..packed_n).map(|i| 0.1 + (i % 5) as f32 * 0.01).collect();
     let x: Vec<f32> = (0..packed_n * cols)
@@ -1935,7 +2057,10 @@ fn packed_mxfp4_grouped_gemm_matches_cpu() {
             scale = scale.max(a.abs());
         }
         let tol = (scale * 2e-3).max(1e-4);
-        assert!(max < tol, "expert coop MXFP4 max abs diff {max} scale {scale}");
+        assert!(
+            max < tol,
+            "expert coop MXFP4 max abs diff {max} scale {scale}"
+        );
     } else {
         assert_vk_matches_cpu(&cpu_y, &vk_y);
     }
@@ -1955,17 +2080,40 @@ fn q8_gemm_tail_tokens_match_cpu() {
         *v = ((i % 11) as f32 - 5.0) * 0.04;
     }
     let packed = redpyre_formats::quant::quantize_q8_0(&vals).unwrap();
-    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.03).collect();
+    let x: Vec<f32> = (0..n * cols)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.03)
+        .collect();
     let run = |be: &dyn ComputeBackend| {
         let wh = be.upload_weight(&packed).unwrap();
         let xb = be.alloc_f32(x.len()).unwrap();
         let yb = be.alloc_f32(n * rows).unwrap();
         xb.write_f32(&x).unwrap();
-        be.gemm(MatvecKind::Q8_0, wh, xb.as_ref(), yb.as_ref(), n, rows, cols)
-            .unwrap();
+        be.gemm(
+            MatvecKind::Q8_0,
+            wh,
+            xb.as_ref(),
+            yb.as_ref(),
+            n,
+            rows,
+            cols,
+        )
+        .unwrap();
         yb.as_f32_slice().unwrap()
     };
-    assert_vk_matches_cpu(&run(&cpu), &run(&vk));
+    let cpu_y = run(&cpu);
+    let vk_y = run(&vk);
+    if vk.q8_gemm_coop_enabled() {
+        let mut max = 0.0f32;
+        let mut scale = 0.0f32;
+        for (a, b) in cpu_y.iter().zip(vk_y.iter()) {
+            max = max.max((a - b).abs());
+            scale = scale.max(a.abs());
+        }
+        let tol = (scale * 2e-3).max(1e-4);
+        assert!(max < tol, "q8 coop tail max abs diff {max} scale {scale}");
+    } else {
+        assert_vk_matches_cpu(&cpu_y, &vk_y);
+    }
 }
 
 #[test]
@@ -1982,14 +2130,24 @@ fn q8_gemm_sixteen_tokens_match_cpu() {
         *v = ((i % 11) as f32 - 5.0) * 0.04;
     }
     let packed = redpyre_formats::quant::quantize_q8_0(&vals).unwrap();
-    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.03).collect();
+    let x: Vec<f32> = (0..n * cols)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.03)
+        .collect();
     let run = |be: &dyn ComputeBackend| {
         let wh = be.upload_weight(&packed).unwrap();
         let xb = be.alloc_f32(x.len()).unwrap();
         let yb = be.alloc_f32(n * rows).unwrap();
         xb.write_f32(&x).unwrap();
-        be.gemm(MatvecKind::Q8_0, wh, xb.as_ref(), yb.as_ref(), n, rows, cols)
-            .unwrap();
+        be.gemm(
+            MatvecKind::Q8_0,
+            wh,
+            xb.as_ref(),
+            yb.as_ref(),
+            n,
+            rows,
+            cols,
+        )
+        .unwrap();
         yb.as_f32_slice().unwrap()
     };
     let cpu_y = run(&cpu);
@@ -2089,9 +2247,15 @@ fn gdp_prefill_24_heads_matches_cpu_reference() {
     let kn = ranks * heads * dim;
     let vn = ranks * heads * vdim;
     let channels = qn + kn + vn;
-    let q: Vec<f32> = (0..n * qn).map(|i| ((i % 17) as f32 - 8.0) * 0.02).collect();
-    let k: Vec<f32> = (0..n * kn).map(|i| ((i % 19) as f32 - 9.0) * 0.015).collect();
-    let v: Vec<f32> = (0..n * vn).map(|i| ((i % 23) as f32 - 11.0) * 0.01).collect();
+    let q: Vec<f32> = (0..n * qn)
+        .map(|i| ((i % 17) as f32 - 8.0) * 0.02)
+        .collect();
+    let k: Vec<f32> = (0..n * kn)
+        .map(|i| ((i % 19) as f32 - 9.0) * 0.015)
+        .collect();
+    let v: Vec<f32> = (0..n * vn)
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.01)
+        .collect();
     let alpha = vec![-0.2f32; n * heads];
     let beta = vec![0.4f32; n * ranks * heads];
     let gate = vec![0.1f32; n * heads * vdim];
@@ -2221,7 +2385,8 @@ fn gdp_prefill_24_heads_matches_cpu_reference() {
     let nb = vk.alloc_f32(norm.len()).unwrap();
     let tmp = vk.alloc_f32(n * channels).unwrap();
     let out = vk.alloc_f32(expect.len()).unwrap();
-    conv.write_f32(&vec![0.0; (conv_k - 1).max(1) * channels]).unwrap();
+    conv.write_f32(&vec![0.0; (conv_k - 1).max(1) * channels])
+        .unwrap();
     ssm.write_f32(&vec![0.0; state.len()]).unwrap();
     qb.write_f32(&q).unwrap();
     kb.write_f32(&k).unwrap();
@@ -2496,8 +2661,13 @@ fn barrier_elision_preserves_raw_war_and_waw_matvecs() {
 
 #[test]
 fn coop_env_overrides_disable_cooperative_paths() {
-    assert!(coop_env_allows(None));
-    assert!(coop_env_allows(Some("1")));
+    if redpyre_vk::coopmat_disabled() {
+        assert!(!coop_env_allows(None));
+        assert!(!coop_env_allows(Some("1")));
+    } else {
+        assert!(coop_env_allows(None));
+        assert!(coop_env_allows(Some("1")));
+    }
     assert!(!coop_env_allows(Some("0")));
 }
 
@@ -2573,9 +2743,180 @@ fn packed_mxfp4_coop_tail_matches_cpu_when_long_enough() {
             scale = scale.max(a.abs());
         }
         let tol = (scale * 2e-3).max(1e-4);
-        assert!(max < tol, "expert coop MXFP4 max abs diff {max} scale {scale}");
+        assert!(
+            max < tol,
+            "expert coop MXFP4 max abs diff {max} scale {scale}"
+        );
     } else {
         assert_vk_matches_cpu(&cpu_y, &vk_y);
     }
 }
 
+fn assert_close(cpu: &[f32], vk: &[f32], loose: bool, label: &str) {
+    assert_eq!(cpu.len(), vk.len(), "{label} length");
+    let mut max = 0.0f32;
+    let mut scale = 0.0f32;
+    for (a, b) in cpu.iter().zip(vk.iter()) {
+        assert!(a.is_finite() && b.is_finite(), "{label} produced NaN/Inf");
+        max = max.max((a - b).abs());
+        scale = scale.max(a.abs());
+    }
+    let tol = if loose {
+        (scale * 2e-3).max(1e-4)
+    } else {
+        1e-4
+    };
+    assert!(
+        max < tol,
+        "{label} max abs diff {max} scale {scale} tol {tol}"
+    );
+    assert!(cpu.iter().any(|v| v.abs() > 1e-6), "{label} stayed zero");
+}
+
+#[test]
+fn tiled_prefill_gemm_edge_shapes_match_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let shapes = [
+        (1usize, 17usize, 32usize),
+        (2, 17, 32),
+        (7, 19, 32),
+        (8, 19, 64),
+        (15, 16, 32),
+        (16, 16, 32),
+        (17, 33, 64),
+        (31, 20, 32),
+        (32, 32, 64),
+        (33, 24, 32),
+        (64, 40, 64),
+    ];
+    for (n, rows, cols) in shapes {
+        let mut vals = vec![0.0f32; rows * cols];
+        for (i, v) in vals.iter_mut().enumerate() {
+            *v = ((i % 13) as f32 - 6.0) * 0.03;
+        }
+        let x: Vec<f32> = (0..n * cols)
+            .map(|i| ((i % 9) as f32 - 4.0) * 0.04)
+            .collect();
+        for (kind, packed) in [
+            (
+                MatvecKind::Q8_0,
+                redpyre_formats::quant::quantize_q8_0(&vals).unwrap(),
+            ),
+            (
+                MatvecKind::Mxfp4,
+                redpyre_formats::quantize_mxfp4(&vals).unwrap(),
+            ),
+        ] {
+            let run = |be: &dyn ComputeBackend| {
+                let wh = be.upload_weight(&packed).unwrap();
+                let xb = be.alloc_f32(x.len()).unwrap();
+                let yb = be.alloc_f32(n * rows).unwrap();
+                xb.write_f32(&x).unwrap();
+                be.gemm(kind, wh, xb.as_ref(), yb.as_ref(), n, rows, cols)
+                    .unwrap();
+                yb.as_f32_slice().unwrap()
+            };
+            let loose = n >= 16
+                && ((kind == MatvecKind::Q8_0 && vk.q8_gemm_coop_enabled())
+                    || (kind == MatvecKind::Mxfp4 && vk.mxfp4_gemm_coop_enabled()));
+            assert_close(
+                &run(&cpu),
+                &run(&vk),
+                loose,
+                &format!("{kind:?} gemm n={n} rows={rows} cols={cols}"),
+            );
+        }
+        let f16: Vec<u8> = vals
+            .iter()
+            .flat_map(|v| half::f16::from_f32(*v).to_le_bytes())
+            .collect();
+        let run_f16 = |be: &dyn ComputeBackend| {
+            let wh = be.upload_weight(&f16).unwrap();
+            let xb = be.alloc_f32(x.len()).unwrap();
+            let yb = be.alloc_f32(n * rows).unwrap();
+            xb.write_f32(&x).unwrap();
+            be.gemm(MatvecKind::F16, wh, xb.as_ref(), yb.as_ref(), n, rows, cols)
+                .unwrap();
+            yb.as_f32_slice().unwrap()
+        };
+        assert_close(
+            &run_f16(&cpu),
+            &run_f16(&vk),
+            vk.f16_gemm_coop_enabled() && n >= 16,
+            &format!("F16 gemm n={n} rows={rows} cols={cols}"),
+        );
+    }
+}
+
+#[test]
+fn packed_q8_grouped_gemm_matches_cpu() {
+    let Some(vk) = vk() else {
+        return;
+    };
+    let cpu = CpuBackend::new();
+    let rows = 19usize;
+    let cols = 64usize;
+    let experts = 4usize;
+    let n = 67usize;
+    let used = 2usize;
+    let packed_n = n * used;
+    let mut vals = vec![0.0f32; experts * rows * cols];
+    for (i, v) in vals.iter_mut().enumerate() {
+        *v = ((i % 9) as f32 - 4.0) * 0.05;
+    }
+    let packed = redpyre_formats::quant::quantize_q8_0(&vals).unwrap();
+    let stride = packed.len() / experts;
+    let ids: Vec<f32> = (0..packed_n).map(|i| (i % experts) as f32).collect();
+    let route_w: Vec<f32> = (0..packed_n).map(|i| 0.1 + (i % 5) as f32 * 0.01).collect();
+    let x: Vec<f32> = (0..packed_n * cols)
+        .map(|i| ((i % 7) as f32 - 3.0) * 0.03)
+        .collect();
+    let run = |be: &dyn ComputeBackend| {
+        let wh = be.upload_weight(&packed).unwrap();
+        let idb = be.alloc_f32(packed_n).unwrap();
+        let wb = be.alloc_f32(packed_n).unwrap();
+        let tok = be.alloc_f32(packed_n).unwrap();
+        let scale = be.alloc_f32(packed_n).unwrap();
+        let expert = be.alloc_f32(packed_n).unwrap();
+        let slot = be.alloc_f32(packed_n).unwrap();
+        let xb = be.alloc_f32(x.len()).unwrap();
+        let yb = be.alloc_f32(packed_n * rows).unwrap();
+        idb.write_f32(&ids).unwrap();
+        wb.write_f32(&route_w).unwrap();
+        xb.write_f32(&x).unwrap();
+        be.moe_pack_all(
+            idb.as_ref(),
+            wb.as_ref(),
+            tok.as_ref(),
+            scale.as_ref(),
+            expert.as_ref(),
+            slot.as_ref(),
+            n,
+            used,
+            experts,
+        )
+        .unwrap();
+        be.gemm_grouped(
+            MatvecKind::Q8_0,
+            wh,
+            expert.as_ref(),
+            stride,
+            xb.as_ref(),
+            yb.as_ref(),
+            packed_n,
+            rows,
+            cols,
+        )
+        .unwrap();
+        yb.as_f32_slice().unwrap()
+    };
+    assert_close(
+        &run(&cpu),
+        &run(&vk),
+        vk.q8_grouped_coop_enabled(),
+        "packed Q8 grouped GEMM",
+    );
+}

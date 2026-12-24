@@ -371,7 +371,9 @@ fn grouped_batch_mxfp4_and_q8_match_cpu() {
     for i in 0..(experts * rows * cols) {
         vals.push(((i % 13) as f32 - 6.0) * 0.05);
     }
-    let x: Vec<f32> = (0..n * cols).map(|i| ((i % 9) as f32 - 4.0) * 0.07).collect();
+    let x: Vec<f32> = (0..n * cols)
+        .map(|i| ((i % 9) as f32 - 4.0) * 0.07)
+        .collect();
     let expert = [0.0f32, 0.0, 2.0, 2.0, 1.0, 1.0, 0.0, 2.0];
     for (kind, weights) in [
         (

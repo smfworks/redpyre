@@ -5,7 +5,7 @@ pub mod probe;
 
 pub use backend::{
     coop_env_allows, cooperative_matrix_config_supported, cooperative_pipeline_wave32,
-    VulkanBackend,
+    coopmat_disabled, VulkanBackend,
 };
 pub use probe::{probe_report, ProbeReport};
 

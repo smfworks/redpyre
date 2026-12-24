@@ -96,6 +96,8 @@ Compare `--dump-tokens` output with the llama.cpp b13517 non-MTP greedy referenc
 
 Vulkan decode records successive dispatches into one command buffer and submits when the host reads a buffer or a recorded buffer is dropped. Attention uses online softmax and is not capped at 2048 tokens.
 
+Prefill uses `VK_KHR_cooperative_matrix` 16×16×16 FP16 MMA when the device reports that shape. Set `REDPYRE_NO_COOPMAT=1` to force the tiled fallback kernels. MTP prompt priming runs as one batched NextN pass over the prompt hidden states.
+
 Mapped GGUF/Safetensors files must not be truncated or rewritten while loaded.
 
 ## Credits

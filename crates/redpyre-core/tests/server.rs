@@ -180,7 +180,11 @@ async fn health_ok_during_generation() {
             .enable_all()
             .build()
             .unwrap();
-        rt.block_on(async { client().post_json(&format!("{base2}/v1/completions"), &body).await })
+        rt.block_on(async {
+            client()
+                .post_json(&format!("{base2}/v1/completions"), &body)
+                .await
+        })
     });
     let mut saw_ok = false;
     while !gen.is_finished() {
@@ -212,7 +216,14 @@ async fn streaming_stop_holdback() {
         .await;
     let text = plain["choices"][0]["text"].as_str().unwrap().to_string();
     assert!(text.len() >= 2, "{text}");
-    let stop = text.chars().rev().take(2).collect::<String>().chars().rev().collect::<String>();
+    let stop = text
+        .chars()
+        .rev()
+        .take(2)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
     let stream = client()
         .post_text(
             &format!("{base}/v1/completions"),
@@ -305,8 +316,14 @@ fn chat_template_multiturn_and_parts() {
         &ChatTemplateKwargs::default(),
     )
     .unwrap();
-    assert!(think_ids.contains(&3), "thinking parts must emit [THINK] id");
-    assert!(think_ids.contains(&4), "thinking parts must emit [/THINK] id");
+    assert!(
+        think_ids.contains(&3),
+        "thinking parts must emit [THINK] id"
+    );
+    assert!(
+        think_ids.contains(&4),
+        "thinking parts must emit [/THINK] id"
+    );
 
     let role_tok = {
         let mut tok = redpyre_core::tokenizer::Tokenizer::from_tokens(vec![

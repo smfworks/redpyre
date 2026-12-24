@@ -78,25 +78,20 @@ impl SpeculativeEngine {
         let logits = self.runtime.prefill(tokens)?;
         if self.mtp.is_some() {
             let n = self.runtime.materialize_batch_hiddens()?;
-            let n_embd = self.runtime.model.config.n_embd;
             let embed_h = self.runtime.embed_handle();
-            let lm_head_h = self.runtime.lm_head_handle();
             if let Some(mtp) = self.mtp.as_mut() {
                 mtp.reset()?;
-                for i in 0..tokens.len().saturating_sub(1) {
-                    if i >= n {
+                if tokens.len() > 1 {
+                    if n < tokens.len() {
                         return Err(error_map("MTP prime index exceeds prompt batch"));
                     }
                     let hidden = self.runtime.batch_hidden_buffer()?;
-                    mtp.forward_hidden_buf(
+                    mtp.prime_hidden_tokens(
                         self.runtime.backend.as_ref(),
                         &self.runtime.model,
                         embed_h,
-                        lm_head_h,
                         hidden,
-                        i * n_embd,
-                        tokens[i + 1],
-                        false,
+                        tokens,
                     )?;
                 }
             }

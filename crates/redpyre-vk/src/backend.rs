@@ -74,8 +74,7 @@ const SHADER_GEMM_MXFP4_G: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped.spv"));
 const SHADER_GEMM_MXFP4_G_COOP: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped_coop.spv"));
-const SHADER_GEMM_Q8_COOP: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_0_coop.spv"));
+const SHADER_GEMM_Q8_COOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_0_coop.spv"));
 const SHADER_GEMM_Q8_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_grouped.spv"));
 const SHADER_GEMM_F32_G: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f32_grouped.spv"));
 const SHADER_GDP_CONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gdp_conv_scan.spv"));
@@ -102,11 +101,20 @@ const SHADER_GDP_DECODE_FRONT: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gdp_decode_front.spv"));
 const SHADER_MV_MXFP4_BATCH: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/matvec_mxfp4_batch.spv"));
-const SHADER_MV_Q8_BATCH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q8_0_batch.spv"));
+const SHADER_MV_Q8_BATCH: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/matvec_q8_0_batch.spv"));
 const SHADER_GEMM_MXFP4_G_BATCH: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_grouped_batch.spv"));
 const SHADER_GEMM_Q8_G_BATCH: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_grouped_batch.spv"));
+const SHADER_GEMM_MXFP4_COOP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_mxfp4_coop.spv"));
+const SHADER_GEMM_Q8_G_COOP: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_q8_grouped_coop.spv"));
+const SHADER_GEMM_F16_FALLBACK: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16_fallback.spv"));
+const SHADER_GEMM_F16_COOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gemm_f16_coop.spv"));
+const SHADER_CONCAT_EH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/concat_eh_rows.spv"));
 const SHADER_WRITE_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/write_rows.spv"));
 const SHADER_LN_ROWS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/layernorm_rows.spv"));
 
@@ -478,6 +486,11 @@ struct Pipelines {
     mv_q8_batch: Pipe,
     gemm_mxfp4_g_batch: Pipe,
     gemm_q8_g_batch: Pipe,
+    gemm_mxfp4_coop: Option<Pipe>,
+    gemm_q8_g_coop: Option<Pipe>,
+    gemm_f16: Pipe,
+    gemm_f16_coop: bool,
+    concat_eh: Pipe,
 }
 
 struct Pipe {
@@ -560,6 +573,23 @@ impl VulkanBackend {
     pub fn q8_gemm_coop_enabled(&self) -> bool {
         self.pipelines.gemm_q8_coop.is_some()
             && coop_env_allows(std::env::var("REDPYRE_Q8_COOP").ok().as_deref())
+    }
+
+    /// True when dense MXFP4 GEMM can dispatch the cooperative-matrix kernel.
+    pub fn mxfp4_gemm_coop_enabled(&self) -> bool {
+        self.pipelines.gemm_mxfp4_coop.is_some()
+            && coop_env_allows(std::env::var("REDPYRE_MXFP4_COOP").ok().as_deref())
+    }
+
+    /// True when packed grouped Q8_0 can dispatch the cooperative-matrix kernel.
+    pub fn q8_grouped_coop_enabled(&self) -> bool {
+        self.pipelines.gemm_q8_g_coop.is_some()
+            && coop_env_allows(std::env::var("REDPYRE_Q8_COOP").ok().as_deref())
+    }
+
+    /// True when F16 GEMM can dispatch the cooperative-matrix kernel.
+    pub fn f16_gemm_coop_enabled(&self) -> bool {
+        self.pipelines.gemm_f16_coop
     }
 
     /// True when decode Q8 and MXFP4 matvecs require subgroup size 32.
@@ -681,7 +711,9 @@ impl VulkanBackend {
             && coop_shape_ok;
         // The instance is Vulkan 1.2, so subgroup-size control is available only
         // through VK_EXT_subgroup_size_control.
-        let has_size_control = ext_names.iter().any(|e| e == "VK_EXT_subgroup_size_control");
+        let has_size_control = ext_names
+            .iter()
+            .any(|e| e == "VK_EXT_subgroup_size_control");
         let mut size_feat = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
         let mut size_props = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
         if has_size_control {
@@ -855,6 +887,11 @@ impl VulkanBackend {
             mv_q8_batch: create_pipe(&device, SHADER_MV_Q8_BATCH, 3, 16)?,
             gemm_mxfp4_g_batch: create_pipe(&device, SHADER_GEMM_MXFP4_G_BATCH, 4, 16)?,
             gemm_q8_g_batch: create_pipe(&device, SHADER_GEMM_Q8_G_BATCH, 4, 16)?,
+            gemm_mxfp4_coop: None,
+            gemm_q8_g_coop: None,
+            gemm_f16: create_pipe(&device, SHADER_GEMM_F16_FALLBACK, 4, 20)?,
+            gemm_f16_coop: false,
+            concat_eh: create_pipe(&device, SHADER_CONCAT_EH, 3, 8)?,
         };
         let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
         let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
@@ -870,7 +907,7 @@ impl VulkanBackend {
             wave32_control,
         );
         let require_wave32 = subgroup.subgroup_size != 32 && wave32_control;
-        let pipelines = if has_coop && coop_wave32 {
+        let pipelines = if has_coop && coop_wave32 && !coopmat_disabled() {
             match create_pipe_subgroup(&device, SHADER_GEMM_F32, 4, 20, require_wave32) {
                 Ok(coop) => {
                     destroy_pipe(&device, &pipelines.gemm_f32);
@@ -880,11 +917,30 @@ impl VulkanBackend {
                         && max_workgroup_invocations >= 128
                         && max_workgroup_x >= 128
                         && size_props.max_compute_workgroup_subgroups >= 4;
+                    let (gemm_f16, gemm_f16_coop) = if coop_shared {
+                        match create_pipe_subgroup(
+                            &device,
+                            SHADER_GEMM_F16_COOP,
+                            4,
+                            20,
+                            require_wave32,
+                        ) {
+                            Ok(pipe) => {
+                                destroy_pipe(&device, &pipelines.gemm_f16);
+                                (pipe, true)
+                            }
+                            Err(_) => (pipelines.gemm_f16, false),
+                        }
+                    } else {
+                        (pipelines.gemm_f16, false)
+                    };
                     Pipelines {
                         gemm_f32: coop,
                         gemm_bf16: pipelines.gemm_bf16,
                         gemm_coop: true,
                         gemm_bf16_coop: false,
+                        gemm_f16,
+                        gemm_f16_coop,
                         gemm_mxfp4_g_coop: if coop_shared {
                             create_pipe_subgroup(
                                 &device,
@@ -898,8 +954,38 @@ impl VulkanBackend {
                             None
                         },
                         gemm_q8_coop: if coop_shared {
-                            create_pipe_subgroup(&device, SHADER_GEMM_Q8_COOP, 4, 20, require_wave32)
-                                .ok()
+                            create_pipe_subgroup(
+                                &device,
+                                SHADER_GEMM_Q8_COOP,
+                                4,
+                                20,
+                                require_wave32,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        },
+                        gemm_mxfp4_coop: if coop_shared {
+                            create_pipe_subgroup(
+                                &device,
+                                SHADER_GEMM_MXFP4_COOP,
+                                4,
+                                20,
+                                require_wave32,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        },
+                        gemm_q8_g_coop: if coop_shared {
+                            create_pipe_subgroup(
+                                &device,
+                                SHADER_GEMM_Q8_G_COOP,
+                                5,
+                                16,
+                                require_wave32,
+                            )
+                            .ok()
                         } else {
                             None
                         },
@@ -938,7 +1024,8 @@ impl VulkanBackend {
         if max_workgroup_invocations >= 512 && max_workgroup_x >= 512 {
             pipelines.moe_route = Some(create_pipe(&device, SHADER_MOE_ROUTE, 4, 24)?);
         }
-        if max_shared_memory >= 32768 && max_workgroup_invocations >= 256 && max_workgroup_x >= 256 {
+        if max_shared_memory >= 32768 && max_workgroup_invocations >= 256 && max_workgroup_x >= 256
+        {
             pipelines.topk_sort = Some(create_pipe(&device, SHADER_TOPK_SORT, 2, 8)?);
         }
 
@@ -1254,7 +1341,10 @@ impl VulkanBackend {
                             .map_err(|_| HalError::Message("record mutex poisoned".into()))?;
                         if !rec.recording {
                             self.device
-                                .reset_command_buffer(rec.cmd(), vk::CommandBufferResetFlags::empty())
+                                .reset_command_buffer(
+                                    rec.cmd(),
+                                    vk::CommandBufferResetFlags::empty(),
+                                )
                                 .map_err(|e| HalError::Message(format!("reset cmd: {e}")))?;
                             let begin = vk::CommandBufferBeginInfo::default()
                                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
@@ -1425,9 +1515,7 @@ impl VulkanBackend {
             }
             let barrier_to_xfer = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(
-                    vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
-                );
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
             self.device.cmd_pipeline_barrier(
                 rec.cmd(),
                 vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
@@ -1563,13 +1651,27 @@ impl Drop for VulkanBackend {
             destroy_pipe(&self.device, &self.pipelines.mv_q8_batch);
             destroy_pipe(&self.device, &self.pipelines.gemm_mxfp4_g_batch);
             destroy_pipe(&self.device, &self.pipelines.gemm_q8_g_batch);
+            if let Some(pipe) = &self.pipelines.gemm_mxfp4_coop {
+                destroy_pipe(&self.device, pipe);
+            }
+            if let Some(pipe) = &self.pipelines.gemm_q8_g_coop {
+                destroy_pipe(&self.device, pipe);
+            }
+            destroy_pipe(&self.device, &self.pipelines.gemm_f16);
+            destroy_pipe(&self.device, &self.pipelines.concat_eh);
         }
     }
 }
 
-/// A cooperative path stays enabled unless the matching env var is exactly `0`.
+/// Cooperative-matrix kernels stay off when `REDPYRE_NO_COOPMAT=1`.
+pub fn coopmat_disabled() -> bool {
+    std::env::var("REDPYRE_NO_COOPMAT").ok().as_deref() == Some("1")
+}
+
+/// A cooperative path stays enabled unless the matching env var is exactly `0`
+/// or `REDPYRE_NO_COOPMAT=1`.
 pub fn coop_env_allows(value: Option<&str>) -> bool {
-    value != Some("0")
+    !coopmat_disabled() && value != Some("0")
 }
 
 /// True when a cooperative-matrix pipeline can run at subgroup size 32.
@@ -1723,8 +1825,8 @@ unsafe fn create_pipe_subgroup(
         .create_pipeline_layout(&pl_builder, None)
         .map_err(|e| HalError::Message(format!("pipeline layout: {e}")))?;
     let entry = c"main";
-    let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-        .required_subgroup_size(32);
+    let mut required =
+        vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
     let mut stage = vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::COMPUTE)
         .module(module)
@@ -2143,8 +2245,14 @@ impl ComputeBackend for VulkanBackend {
                 pc.extend_from_slice(&u32::from(count.is_some()).to_le_bytes());
                 let count_buf = self.gemm_count_buf(count)?;
                 let q8_coop = kind == MatvecKind::Q8_0
-                    && n_tokens >= 64
+                    && n_tokens >= 16
+                    && cols.is_multiple_of(32)
                     && self.q8_gemm_coop_enabled()
+                    && count.is_none();
+                let mxfp4_coop = kind == MatvecKind::Mxfp4
+                    && n_tokens >= 16
+                    && cols.is_multiple_of(32)
+                    && self.mxfp4_gemm_coop_enabled()
                     && count.is_none();
                 if kind == MatvecKind::Q8_0 && std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
                     eprintln!(
@@ -2152,8 +2260,18 @@ impl ComputeBackend for VulkanBackend {
                         if q8_coop { "coop" } else { "two_row" }
                     );
                 }
-                if q8_coop {
-                    let pipe = self.pipelines.gemm_q8_coop.as_ref().unwrap();
+                if kind == MatvecKind::Mxfp4 && std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
+                    eprintln!(
+                        "redpyre gemm mxfp4_dense_path={}",
+                        if mxfp4_coop { "coop" } else { "tile8" }
+                    );
+                }
+                if q8_coop || mxfp4_coop {
+                    let pipe = if q8_coop {
+                        self.pipelines.gemm_q8_coop.as_ref().unwrap()
+                    } else {
+                        self.pipelines.gemm_mxfp4_coop.as_ref().unwrap()
+                    };
                     return self.dispatch(
                         pipe,
                         &[
@@ -2164,8 +2282,8 @@ impl ComputeBackend for VulkanBackend {
                         ],
                         &[],
                         &pc,
-                        as_u32(rows.div_ceil(128), "q8 coop rows")?,
-                        as_u32(n_tokens.div_ceil(64), "q8 coop tokens")?,
+                        as_u32(rows.div_ceil(128), "quant coop rows")?,
+                        as_u32(n_tokens.div_ceil(64), "quant coop tokens")?,
                         1,
                     );
                 }
@@ -2180,8 +2298,40 @@ impl ComputeBackend for VulkanBackend {
                     ],
                     &[],
                     &pc,
-                    as_u32(rows.div_ceil(if kind == MatvecKind::Q8_0 { 2 } else { 1 }), "gemm rows")?,
+                    as_u32(
+                        rows.div_ceil(if kind == MatvecKind::Q8_0 { 2 } else { 1 }),
+                        "gemm rows",
+                    )?,
                     as_u32(n_tokens.div_ceil(tile), "gemm tiles")?,
+                    1,
+                )
+            }
+            MatvecKind::F16 if byte_offset.is_multiple_of(2) => {
+                let wb = self.weight_buf(weights)?;
+                let mut pc = Vec::new();
+                pc.extend_from_slice(&as_u32(n_tokens, "gemm n_tokens")?.to_le_bytes());
+                pc.extend_from_slice(&as_u32(rows, "gemm rows")?.to_le_bytes());
+                pc.extend_from_slice(&as_u32(cols, "gemm cols")?.to_le_bytes());
+                pc.extend_from_slice(&u32::from(count.is_some()).to_le_bytes());
+                pc.extend_from_slice(&as_u32(byte_offset, "gemm f16 offset")?.to_le_bytes());
+                let count_buf = self.gemm_count_buf(count)?;
+                let gx = if self.pipelines.gemm_f16_coop {
+                    rows.div_ceil(16) as u32
+                } else {
+                    rows as u32
+                };
+                let gy = if self.pipelines.gemm_f16_coop {
+                    n_tokens.div_ceil(16) as u32
+                } else {
+                    n_tokens.div_ceil(8) as u32
+                };
+                self.dispatch(
+                    &self.pipelines.gemm_f16,
+                    &[wb, self.lookup(x)?, self.lookup(y)?, count_buf],
+                    &[],
+                    &pc,
+                    gx,
+                    gy,
                     1,
                 )
             }
@@ -2251,7 +2401,15 @@ impl ComputeBackend for VulkanBackend {
                 let ys = yg.as_ref().unwrap();
                 for t in 0..n_tokens {
                     self.copy_slice(x, t * cols, xs.as_ref(), 0, cols)?;
-                    self.matvec_at(kind, weights, byte_offset, xs.as_ref(), ys.as_ref(), rows, cols)?;
+                    self.matvec_at(
+                        kind,
+                        weights,
+                        byte_offset,
+                        xs.as_ref(),
+                        ys.as_ref(),
+                        rows,
+                        cols,
+                    )?;
                     self.copy_slice(ys.as_ref(), 0, y, t * rows, rows)?;
                 }
                 Ok(())
@@ -3224,6 +3382,29 @@ impl ComputeBackend for VulkanBackend {
         self.copy_transfer(src, src_off, dst, dst_off, n)
     }
 
+    fn concat_eh_rows(
+        &self,
+        e: &dyn Buffer,
+        h: &dyn Buffer,
+        cat: &dyn Buffer,
+        n_tokens: usize,
+        n_embd: usize,
+    ) -> Result<()> {
+        let mut pc = Vec::new();
+        pc.extend_from_slice(&as_u32(n_tokens, "concat tokens")?.to_le_bytes());
+        pc.extend_from_slice(&as_u32(n_embd, "concat embd")?.to_le_bytes());
+        let total = n_tokens.saturating_mul(n_embd);
+        self.dispatch(
+            &self.pipelines.concat_eh,
+            &[self.lookup(e)?, self.lookup(h)?, self.lookup(cat)?],
+            &[self.lookup(cat)?],
+            &pc,
+            total.div_ceil(64) as u32,
+            1,
+            1,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn gather_rows(
         &self,
@@ -3387,7 +3568,10 @@ impl ComputeBackend for VulkanBackend {
         let pc1 = as_u32(n_expert, "moe prefix")?.to_le_bytes();
         self.dispatch(
             &self.pipelines.moe_prefix,
-            &[self.lookup(counts.as_ref())?, self.lookup(offsets.as_ref())?],
+            &[
+                self.lookup(counts.as_ref())?,
+                self.lookup(offsets.as_ref())?,
+            ],
             &[],
             &pc1,
             1,
@@ -3419,7 +3603,8 @@ impl ComputeBackend for VulkanBackend {
         *self
             .moe_pack_cookie
             .lock()
-            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? = Some(expert.cookie());
+            .map_err(|_| HalError::Message("moe pack mutex poisoned".into()))? =
+            Some(expert.cookie());
         *self
             .moe_pack_tokens
             .lock()
@@ -3478,25 +3663,31 @@ impl ComputeBackend for VulkanBackend {
         } else {
             0
         };
-        let expert_coop = kind == MatvecKind::Mxfp4
-            && self.mxfp4_grouped_coop_enabled()
-            && packed_cookie == Some(expert.cookie())
+        let packed_ready = packed_cookie == Some(expert.cookie())
             && packed_tokens == n_tokens
             && packed_experts > 0
-            && n_tokens >= 8192
+            && n_tokens >= 16
             && cols > 0
             && cols.is_multiple_of(32)
-            && stride > 0
-            && weight_bytes.is_multiple_of(stride)
-            && weight_bytes / stride == packed_experts;
+            && stride > 0;
+        let mxfp4_bytes_ok = kind != MatvecKind::Mxfp4
+            || (weight_bytes.is_multiple_of(stride) && weight_bytes / stride == packed_experts);
+        let expert_coop = kind == MatvecKind::Mxfp4
+            && self.mxfp4_grouped_coop_enabled()
+            && packed_ready
+            && mxfp4_bytes_ok;
+        let q8_expert_coop =
+            kind == MatvecKind::Q8_0 && self.q8_grouped_coop_enabled() && packed_ready;
         if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
             eprintln!(
-                "redpyre gemm mxfp4_path={} bf16_path=f32 f32_path={} mxfp4_coop_used={} bf16_coop_used=0",
+                "redpyre gemm mxfp4_path={} q8_grouped_path={} bf16_path=f32 f32_path={} mxfp4_coop_used={} bf16_coop_used=0",
                 if expert_coop { "expert_coop" } else { "scalar" },
+                if q8_expert_coop { "expert_coop" } else { "scalar" },
                 if self.pipelines.gemm_coop { "coop" } else { "fallback" },
                 u8::from(expert_coop)
             );
         }
+        // Keep the PR #5 small-batch grouped kernels for decode / MTP verify.
         if n_tokens <= 64 && matches!(kind, MatvecKind::Mxfp4 | MatvecKind::Q8_0) {
             let pipe = if kind == MatvecKind::Mxfp4 {
                 &self.pipelines.gemm_mxfp4_g_batch
@@ -3522,7 +3713,7 @@ impl ComputeBackend for VulkanBackend {
                 1,
             );
         }
-        if expert_coop {
+        if expert_coop || q8_expert_coop {
             let counts = self.moe_counts.lock().unwrap();
             let offsets = self.moe_offsets.lock().unwrap();
             let counts = counts.as_ref().unwrap();
@@ -3531,8 +3722,13 @@ impl ComputeBackend for VulkanBackend {
             for v in [rows, cols, stride_units, packed_experts] {
                 pc.extend_from_slice(&as_u32(v, "expert coop gemm")?.to_le_bytes());
             }
+            let pipe = if expert_coop {
+                self.pipelines.gemm_mxfp4_g_coop.as_ref().unwrap()
+            } else {
+                self.pipelines.gemm_q8_g_coop.as_ref().unwrap()
+            };
             return self.dispatch(
-                self.pipelines.gemm_mxfp4_g_coop.as_ref().unwrap(),
+                pipe,
                 &[
                     self.weight_buf(weights)?,
                     self.lookup(x)?,
@@ -4057,7 +4253,11 @@ impl ComputeBackend for VulkanBackend {
         top_k: usize,
         scale: f32,
     ) -> Result<bool> {
-        if top_k > 2048 || dim > 256 || self.max_workgroup_invocations < 256 || self.max_workgroup_x < 256 {
+        if top_k > 2048
+            || dim > 256
+            || self.max_workgroup_invocations < 256
+            || self.max_workgroup_x < 256
+        {
             return Ok(false);
         }
         let max_kv = start + n_tokens;
@@ -4117,7 +4317,15 @@ impl ComputeBackend for VulkanBackend {
         while tok0 < n_tokens {
             let chunk = (n_tokens - tok0).min(64);
             let mut pc = Vec::new();
-            for v in [n_tokens, start, heads, dim, top_k, tok0, usize::from(use_sel)] {
+            for v in [
+                n_tokens,
+                start,
+                heads,
+                dim,
+                top_k,
+                tok0,
+                usize::from(use_sel),
+            ] {
                 pc.extend_from_slice(&as_u32(v, "mqa prefill")?.to_le_bytes());
             }
             self.dispatch(

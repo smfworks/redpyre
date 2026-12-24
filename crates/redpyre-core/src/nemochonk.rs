@@ -490,11 +490,7 @@ impl NemoCache {
         Ok(())
     }
 
-    fn ensure_ckpt(
-        &mut self,
-        backend: &dyn ComputeBackend,
-        slots: usize,
-    ) -> Result<()> {
+    fn ensure_ckpt(&mut self, backend: &dyn ComputeBackend, slots: usize) -> Result<()> {
         let slots = slots.max(1);
         if self
             .dev
@@ -1712,13 +1708,7 @@ pub(crate) fn forward_tokens_trace(
             .unwrap()
             .as_f32_slice()?
     } else {
-        cache
-            .dev
-            .as_ref()
-            .unwrap()
-            .scratch
-            .logits
-            .as_f32_slice()?
+        cache.dev.as_ref().unwrap().scratch.logits.as_f32_slice()?
     };
     let vocab = n_vocab.max(1);
     let mut out = Vec::with_capacity(n);
@@ -2175,7 +2165,13 @@ fn gdp_batch(
                 return Err(error_map("verify token exceeds checkpoint slots"));
             }
             if let (Some(conv), Some(ssm)) = (&ckpt.conv[il], &ckpt.ssm[il]) {
-                backend.copy_slice(st.conv.as_ref(), 0, conv.as_ref(), t * ckpt.conv_n, ckpt.conv_n)?;
+                backend.copy_slice(
+                    st.conv.as_ref(),
+                    0,
+                    conv.as_ref(),
+                    t * ckpt.conv_n,
+                    ckpt.conv_n,
+                )?;
                 backend.copy_slice(st.ssm.as_ref(), 0, ssm.as_ref(), t * ckpt.ssm_n, ckpt.ssm_n)?;
             }
         }
