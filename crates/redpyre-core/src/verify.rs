@@ -238,25 +238,126 @@ pub fn find_text_loop(text: &str) -> Option<NgramLoop> {
     find_ngram_loop(&words, LOOP_NGRAM, LOOP_MIN_REPEATS)
 }
 
-/// Greedy-decode up to `max_tokens` tokens on `backend` and return the
-/// generated token ids (prompt ids excluded). Used by the `verify` loop gate.
+/// A distinct n-gram that occurs at least `min_repeats` times, with every
+/// occurrence in the sequence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NgramLoopDetail {
+    /// The repeated n-gram.
+    pub gram: Vec<u32>,
+    /// Start offsets of all occurrences, ascending.
+    pub positions: Vec<usize>,
+}
+
+impl NgramLoopDetail {
+    /// Total number of occurrences in the scanned sequence.
+    pub fn count(&self) -> usize {
+        self.positions.len()
+    }
+}
+
+/// Collect every distinct `n`-gram that occurs at least `min_repeats` times,
+/// scanning the whole sequence so each count is the true total. Results are
+/// ordered by first occurrence. Windows use stride 1, so overlapping repeats
+/// count. `n == 0` or `min_repeats == 0` disables detection.
+pub fn find_all_ngram_loops(tokens: &[u32], n: usize, min_repeats: usize) -> Vec<NgramLoopDetail> {
+    if n == 0 || min_repeats == 0 || tokens.len() < n {
+        return Vec::new();
+    }
+    let mut seen: std::collections::HashMap<&[u32], Vec<usize>> = std::collections::HashMap::new();
+    let mut order: Vec<&[u32]> = Vec::new();
+    for start in 0..=tokens.len() - n {
+        let gram = &tokens[start..start + n];
+        let positions = seen.entry(gram).or_insert_with(|| {
+            order.push(gram);
+            Vec::new()
+        });
+        positions.push(start);
+    }
+    order
+        .into_iter()
+        .filter_map(|gram| {
+            let positions = &seen[gram];
+            (positions.len() >= min_repeats).then(|| NgramLoopDetail {
+                gram: gram.to_vec(),
+                positions: positions.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Every distinct looping 12-gram in generated token ids, with full counts.
+pub fn find_all_token_loops(tokens: &[u32]) -> Vec<NgramLoopDetail> {
+    find_all_ngram_loops(tokens, LOOP_NGRAM, LOOP_MIN_REPEATS)
+}
+
+/// Number of (possibly overlapping) occurrences of `gram` in `tokens`.
+pub fn ngram_occurrences(tokens: &[u32], gram: &[u32]) -> usize {
+    if gram.is_empty() || tokens.len() < gram.len() {
+        return 0;
+    }
+    tokens.windows(gram.len()).filter(|w| *w == gram).count()
+}
+
+/// Candidate looping 12-grams that are new relative to `reference`: those
+/// whose own gram occurs fewer than `LOOP_MIN_REPEATS` times in the reference.
+pub fn new_token_loops(candidate: &[NgramLoopDetail], reference: &[u32]) -> Vec<NgramLoopDetail> {
+    candidate
+        .iter()
+        .filter(|hit| ngram_occurrences(reference, &hit.gram) < LOOP_MIN_REPEATS)
+        .cloned()
+        .collect()
+}
+
+/// Result of the loop gate's greedy decode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopGateDecode {
+    /// Generated token ids (prompt ids excluded).
+    pub ids: Vec<u32>,
+    /// Tokens requested.
+    pub requested: usize,
+    /// Tokens actually requested from the decoder after clamping to context.
+    pub effective: usize,
+}
+
+/// Greedy-decode up to `max_tokens` tokens on `backend` for the `verify` loop
+/// gate. The request is clamped to the context room left after the prompt
+/// (`min(n_ctx, MAX_ATTN_CTX) - prompt_len`), so small-context models with long
+/// prompts decode fewer tokens instead of failing with a context error.
 pub fn greedy_generated_ids(
     model_path: &str,
     backend: Arc<dyn ComputeBackend>,
     prompt: &str,
     max_tokens: usize,
-) -> Result<Vec<u32>> {
+) -> Result<LoopGateDecode> {
     let model = LoadedModel::load(model_path)?;
+    let mut prompt_ids = model.tokenizer.encode(prompt)?;
+    if prompt_ids.is_empty() {
+        prompt_ids.push(model.tokenizer.bos.unwrap_or(0));
+    }
+    let limit = model.config.n_ctx.min(redpyre_hal::MAX_ATTN_CTX);
+    let room = limit.saturating_sub(prompt_ids.len());
+    let effective = max_tokens.min(room);
+    if effective == 0 {
+        return Ok(LoopGateDecode {
+            ids: Vec::new(),
+            requested: max_tokens,
+            effective,
+        });
+    }
     let result = crate::generate::generate(
         backend,
         model,
         &crate::generate::GenerateRequest {
             prompt: prompt.to_string(),
-            max_tokens,
+            max_tokens: effective,
             sample: crate::sample::SampleParams::greedy(),
         },
     )?;
-    Ok(result.output_ids().to_vec())
+    Ok(LoopGateDecode {
+        ids: result.output_ids().to_vec(),
+        requested: max_tokens,
+        effective,
+    })
 }
 
 #[cfg(test)]
@@ -330,6 +431,47 @@ mod loop_gate_tests {
         let spaced = sentence.repeat(3).replace(' ', " \n\t ");
         assert_eq!(find_text_loop(&spaced), Some(hit));
         assert!(find_text_loop("a a a a a a a a a a a").is_none());
+    }
+
+    #[test]
+    fn find_all_reports_every_distinct_loop_with_full_counts() {
+        // Runs of one repeated id keep every window inside the run identical,
+        // so each run contributes exactly one distinct looping gram.
+        let mut seq = vec![7; 16]; // 5 windows
+        seq.extend([500, 501]);
+        seq.extend([9; 14]); // 3 windows
+        let loops = find_all_token_loops(&seq);
+        assert_eq!(loops.len(), 2);
+        assert_eq!(loops[0].gram, vec![7; 12]);
+        assert_eq!(loops[0].positions, vec![0, 1, 2, 3, 4]);
+        assert_eq!(loops[0].count(), 5);
+        assert_eq!(loops[1].gram, vec![9; 12]);
+        assert_eq!(loops[1].count(), 3);
+        // Identical tokens: 20 tokens -> 9 overlapping windows.
+        let ones = find_all_token_loops(&[7; 20]);
+        assert_eq!(ones.len(), 1);
+        assert_eq!(ones[0].count(), 9);
+        assert!(find_all_token_loops(&(0..200).collect::<Vec<u32>>()).is_empty());
+    }
+
+    #[test]
+    fn new_token_loops_compares_each_gram_against_reference() {
+        let mut cand = vec![7; 14]; // first looping gram: [7; 12]
+        cand.extend([500, 501]);
+        cand.extend([9; 14]); // second distinct looping gram: [9; 12]
+        let loops = find_all_token_loops(&cand);
+        assert_eq!(loops.len(), 2);
+        // Reference contains only the first looping gram: the second is new.
+        let ref_first = vec![7; 14];
+        let new = new_token_loops(&loops, &ref_first);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].gram, vec![9; 12]);
+        // Reference containing both: nothing new.
+        assert!(new_token_loops(&loops, &cand).is_empty());
+        // Two windows of [9; 12] (13 tokens) do not cover the second gram.
+        let mut ref_partial = ref_first.clone();
+        ref_partial.extend([9; 13]);
+        assert_eq!(new_token_loops(&loops, &ref_partial).len(), 1);
     }
 
     #[test]

@@ -64,6 +64,12 @@ cargo clippy --workspace --all-targets
 
 # Correctness vs CPU reference: max abs diff, cosine, KL, greedy token match
 ./target/release/redpyre verify --model model.gguf --backend vk
+
+# `verify` also greedy-decodes 96 tokens (override with `--loop-max-tokens N`,
+# `0` disables) and fails if any 12-gram of generated token ids occurs 3+ times.
+# `--loop-reference-tokens FILE` compares against reference output ids (JSON array,
+# comma/space list, or `run --dump-tokens` output); loops already in the reference
+# are reported as not new and do not fail.
 ```
 
 Supported weights: GGUF `F32` / `F16` / `BF16` / `Q8_0` / `Q4_K` / `Q5_K` / `Q6_K` / `MXFP4`, Safetensors `F32` / `F16` / `BF16` (including sharded `model.safetensors.index.json` directories). Qwen3 / Qwen3-MoE per-head Q/K RMSNorm is applied before RoPE.

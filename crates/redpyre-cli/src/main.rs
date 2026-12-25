@@ -133,9 +133,13 @@ enum Command {
         /// Greedy tokens generated for the 12-gram loop gate (0 disables it).
         #[arg(long, default_value_t = redpyre_core::verify::LOOP_GATE_MAX_TOKENS)]
         loop_max_tokens: usize,
-        /// Optional reference output token ids (JSON array or comma/space list,
-        /// as printed by `run --dump-tokens`). A loop already present in the
-        /// reference is reported but does not fail verification.
+        /// Optional reference output token ids. Accepts a JSON array
+        /// (`[1, 2, 3]`), comma- or space-separated ids (`1, 2, 3`), the
+        /// `output_token_ids [...]` line from `run --dump-tokens`, or the full
+        /// `run --dump-tokens` stdout. A candidate loop whose 12-gram already
+        /// occurs at least 3 times in the reference is reported as not new and
+        /// does not fail; every distinct candidate loop is checked. The file is
+        /// validated before verification starts.
         #[arg(long)]
         loop_reference_tokens: Option<PathBuf>,
     },
@@ -560,6 +564,8 @@ fn cmd_verify(
     loop_max_tokens: usize,
     loop_reference_tokens: Option<PathBuf>,
 ) -> Result<()> {
+    // Validate the reference file before any model work so errors are deterministic.
+    let reference_ids = load_loop_reference(loop_reference_tokens.as_deref())?;
     let other = backend_from_name(&backend)?;
     let report = verify_model(model.to_str().unwrap_or(""), other, &prompt)?;
     println!("RedPyre verify");
@@ -582,20 +588,34 @@ fn cmd_verify(
         &prompt,
         &backend,
         loop_max_tokens,
-        loop_reference_tokens.as_deref(),
+        reference_ids.as_deref(),
     )
 }
 
 /// Parse reference output token ids separated by commas, whitespace, or
-/// brackets. A JSON array, or the `output_token_ids [...]` line printed by
-/// `run --dump-tokens`, is accepted as-is.
+/// brackets. Accepted formats: a JSON array (`[1, 2, 3]`), a comma- or
+/// space-separated list (`1, 2, 3` or `1 2 3`), the `output_token_ids [...]`
+/// line printed by `run --dump-tokens`, or the full `run --dump-tokens` stdout,
+/// from which the `output_token_ids` line is extracted.
 fn parse_token_ids(text: &str) -> Result<Vec<u32>> {
     let text = text.trim();
-    let body = text
-        .strip_prefix("output_token_ids")
+    let body = if let Some(line) = text
+        .lines()
         .map(str::trim)
-        .unwrap_or(text);
-    body.trim_matches(|c| c == '[' || c == ']')
+        .find(|line| line.starts_with("output_token_ids"))
+    {
+        line.trim_start_matches("output_token_ids").trim()
+    } else {
+        text
+    };
+    let inner = body
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(body);
+    if inner.contains('[') || inner.contains(']') {
+        anyhow::bail!("invalid reference token list {body:?}: unmatched brackets");
+    }
+    inner
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|s| !s.is_empty())
         .map(|s| {
@@ -605,12 +625,31 @@ fn parse_token_ids(text: &str) -> Result<Vec<u32>> {
         .collect()
 }
 
-/// Number of (possibly overlapping) occurrences of `gram` in `tokens`.
-fn ngram_repeats(tokens: &[u32], gram: &[u32]) -> usize {
-    if gram.is_empty() || tokens.len() < gram.len() {
-        return 0;
-    }
-    tokens.windows(gram.len()).filter(|w| *w == gram).count()
+/// Load and parse `--loop-reference-tokens` eagerly so a bad path or malformed
+/// file fails the same way whether or not the candidate loops.
+fn load_loop_reference(path: Option<&std::path::Path>) -> Result<Option<Vec<u32>>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read loop reference {}", path.display()))?;
+    let ids = parse_token_ids(&text)
+        .with_context(|| format!("parse loop reference {}", path.display()))?;
+    Ok(Some(ids))
+}
+
+fn loop_detail(
+    hit: &redpyre_core::verify::NgramLoopDetail,
+    generated: usize,
+    backend: &str,
+) -> String {
+    use redpyre_core::verify::{LOOP_MIN_REPEATS, LOOP_NGRAM};
+    format!(
+        "{LOOP_NGRAM}-gram {:?} occurs {} times at output offsets {:?} ({LOOP_MIN_REPEATS} repeats = loop; {generated} greedy tokens, {backend})",
+        hit.gram,
+        hit.count(),
+        hit.positions,
+    )
 }
 
 fn check_loop_gate(
@@ -618,42 +657,142 @@ fn check_loop_gate(
     prompt: &str,
     backend: &str,
     loop_max_tokens: usize,
-    reference: Option<&std::path::Path>,
+    reference: Option<&[u32]>,
 ) -> Result<()> {
     use redpyre_core::verify::{
-        find_token_loop, greedy_generated_ids, LOOP_MIN_REPEATS, LOOP_NGRAM,
+        find_all_token_loops, greedy_generated_ids, new_token_loops, LOOP_NGRAM,
     };
     if loop_max_tokens == 0 {
         println!("  {LOOP_NGRAM}-gram loop    skipped (--loop-max-tokens 0)");
         return Ok(());
     }
     let be = backend_from_name(backend)?;
-    let ids = greedy_generated_ids(model.to_str().unwrap_or(""), be, prompt, loop_max_tokens)?;
-    let Some(hit) = find_token_loop(&ids) else {
+    let decoded = greedy_generated_ids(model.to_str().unwrap_or(""), be, prompt, loop_max_tokens)?;
+    if decoded.effective < decoded.requested {
+        if decoded.effective == 0 {
+            println!("  {LOOP_NGRAM}-gram loop    skipped (no context room left after the prompt)");
+            return Ok(());
+        }
+        println!(
+            "  {LOOP_NGRAM}-gram loop    note: clamped to {} tokens ({} requested) to fit the model context",
+            decoded.effective, decoded.requested
+        );
+    }
+    let ids = decoded.ids;
+    let loops = find_all_token_loops(&ids);
+    let Some(first) = loops.first() else {
         println!(
             "  {LOOP_NGRAM}-gram loop    none  ({} greedy tokens, {backend})",
             ids.len()
         );
         return Ok(());
     };
-    let gram = &ids[hit.first()..hit.first() + LOOP_NGRAM];
-    let detail = format!(
-        "{LOOP_NGRAM}-gram {gram:?} occurs {} times at output offsets {:?} ({LOOP_MIN_REPEATS} repeats = loop; {} greedy tokens, {backend})",
-        hit.count(),
-        hit.positions,
-        ids.len()
-    );
-    if let Some(path) = reference {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("read loop reference {}", path.display()))?;
-        let reference_ids = parse_token_ids(&text)?;
-        if ngram_repeats(&reference_ids, gram) >= LOOP_MIN_REPEATS {
-            println!("  {LOOP_NGRAM}-gram loop    present in reference, not new: {detail}");
+    if let Some(reference_ids) = reference {
+        let new = new_token_loops(&loops, reference_ids);
+        if new.is_empty() {
+            for hit in &loops {
+                println!(
+                    "  {LOOP_NGRAM}-gram loop    present in reference, not new: {}",
+                    loop_detail(hit, ids.len(), backend)
+                );
+            }
             return Ok(());
         }
-        println!("  {LOOP_NGRAM}-gram loop    NEW vs reference: {detail}");
-        anyhow::bail!("verification gate: new {LOOP_NGRAM}-gram repetition loop");
+        for hit in &new {
+            println!(
+                "  {LOOP_NGRAM}-gram loop    NEW vs reference: {}",
+                loop_detail(hit, ids.len(), backend)
+            );
+        }
+        anyhow::bail!(
+            "verification gate: {} new {LOOP_NGRAM}-gram repetition loop(s)",
+            new.len()
+        );
     }
-    println!("  {LOOP_NGRAM}-gram loop    DETECTED: {detail}");
+    println!(
+        "  {LOOP_NGRAM}-gram loop    DETECTED: {}",
+        loop_detail(first, ids.len(), backend)
+    );
     anyhow::bail!("verification gate: {LOOP_NGRAM}-gram repetition loop");
+}
+
+#[cfg(test)]
+mod verify_loop_cli_tests {
+    use super::*;
+    use redpyre_core::verify::{find_all_token_loops, new_token_loops};
+
+    #[test]
+    fn parse_token_ids_accepts_documented_formats() {
+        let want = vec![125u32, 7, 9];
+        assert_eq!(parse_token_ids("[125, 7, 9]").unwrap(), want);
+        assert_eq!(parse_token_ids("[125,7,9]").unwrap(), want);
+        assert_eq!(parse_token_ids("125, 7, 9").unwrap(), want);
+        assert_eq!(parse_token_ids("125 7 9\n").unwrap(), want);
+        assert_eq!(
+            parse_token_ids("output_token_ids [125, 7, 9]").unwrap(),
+            want
+        );
+        assert_eq!(parse_token_ids("[]").unwrap(), Vec::<u32>::new());
+        let stdout = "}}}}\n\ninput_token_ids  [1, 97, 98]\noutput_token_ids [125, 7, 9]\n\nprefill   1.0 tok/s\n";
+        assert_eq!(parse_token_ids(stdout).unwrap(), want);
+    }
+
+    #[test]
+    fn parse_token_ids_rejects_malformed_input() {
+        assert!(parse_token_ids("x1").is_err());
+        assert!(parse_token_ids("[1, 2, -3]").is_err());
+        assert!(parse_token_ids("[1, 2").is_err());
+        assert!(parse_token_ids("1, 2]").is_err());
+        assert!(parse_token_ids("4294967296").is_err());
+        assert!(parse_token_ids("output_token_ids [1, two]").is_err());
+    }
+
+    #[test]
+    fn load_loop_reference_fails_eagerly_on_bad_path_or_content() {
+        assert_eq!(load_loop_reference(None).unwrap(), None);
+        let missing = std::env::temp_dir().join("redpyre-loop-ref-does-not-exist.txt");
+        assert!(load_loop_reference(Some(&missing)).is_err());
+        let bad =
+            std::env::temp_dir().join(format!("redpyre-loop-ref-bad-{}.txt", std::process::id()));
+        std::fs::write(&bad, "1, nope").unwrap();
+        assert!(load_loop_reference(Some(&bad)).is_err());
+        std::fs::write(&bad, "output_token_ids [1, 2, 3]").unwrap();
+        assert_eq!(
+            load_loop_reference(Some(&bad)).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+        let _ = std::fs::remove_file(bad);
+    }
+
+    fn two_loop_candidate() -> Vec<u32> {
+        let mut cand = vec![7; 14];
+        cand.extend([500, 501]);
+        cand.extend([9; 14]);
+        cand
+    }
+
+    #[test]
+    fn first_loop_in_reference_but_second_new_fails() {
+        let loops = find_all_token_loops(&two_loop_candidate());
+        assert_eq!(loops.len(), 2);
+        let reference = vec![7; 20];
+        let new = new_token_loops(&loops, &reference);
+        assert_eq!(new.len(), 1);
+        assert_eq!(new[0].gram, vec![9; 12]);
+    }
+
+    #[test]
+    fn all_loops_present_in_reference_passes() {
+        let cand = two_loop_candidate();
+        let loops = find_all_token_loops(&cand);
+        assert!(new_token_loops(&loops, &cand).is_empty());
+    }
+
+    #[test]
+    fn full_counts_are_reported() {
+        let loops = find_all_token_loops(&[7; 20]);
+        assert_eq!(loops[0].count(), 9);
+        let detail = loop_detail(&loops[0], 20, "cpu");
+        assert!(detail.contains("occurs 9 times"), "{detail}");
+    }
 }
