@@ -33,6 +33,7 @@ Target decode is memory-bandwidth bound. The Phase 1 roofline uses the measured 
 - APU: AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 40 CUs, Wave32, 32 MiB Infinity Cache)
 - Memory: unified LPDDR5X-8000; keep the BIOS UMA carve-out small and size GTT for GPU-allocatable RAM
 - Host: Omarchy Linux; Mesa RADV; `glslc` or `glslangValidator` optional at build time (precompiled SPIR-V is vendored)
+- Also builds on macOS (MoltenVK) and Windows (`vulkan-1.dll`); those hosts are CI-built and awaiting hardware benchmarks. See [docs/PLATFORMS.md](docs/PLATFORMS.md).
 
 ## Build
 
@@ -41,6 +42,8 @@ cargo build --release
 ```
 
 `cargo build` and `cargo test` succeed without a Vulkan GPU. If `glslc` or `glslangValidator` is present, shaders are rebuilt; otherwise the checked-in SPIR-V blobs are used.
+
+Linux, macOS, and Windows build notes, Vulkan loader names, and UMA/GTT differences are in [docs/PLATFORMS.md](docs/PLATFORMS.md). Hardware tuning records belong in [docs/TUNING-LOG.md](docs/TUNING-LOG.md).
 
 ```bash
 cargo test --workspace

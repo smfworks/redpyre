@@ -101,7 +101,10 @@ fn every_comp_shader_compiles_to_valid_spirv() {
         let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
         assert_eq!(magic, 0x0723_0203, "{name} bad SPIR-V magic");
         if which("spirv-val") {
-            let status = Command::new("spirv-val").arg(&spv_path).status();
+            let status = Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.2"])
+                .arg(&spv_path)
+                .status();
             if let Ok(st) = status {
                 assert!(st.success(), "spirv-val failed for {name}");
             }
@@ -138,11 +141,21 @@ fn compile(src: &PathBuf, dst: &PathBuf) -> bool {
 }
 
 fn which(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(bin).is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if dir.join(format!("{bin}.exe")).is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[test]
@@ -169,7 +182,11 @@ fn every_shader_has_committed_spirv() {
         let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
         assert_eq!(magic, 0x0723_0203, "{name} committed SPIR-V bad magic");
         if which("spirv-val") {
-            let status = Command::new("spirv-val").arg(&spv).status().unwrap();
+            let status = Command::new("spirv-val")
+                .args(["--target-env", "vulkan1.2"])
+                .arg(&spv)
+                .status()
+                .unwrap();
             assert!(status.success(), "spirv-val failed for committed {name}");
         }
     }

@@ -169,7 +169,9 @@ fn force_eos_argmax(path: &std::path::Path, eos: usize, sign: f32) {
             );
         }
     }
-    std::fs::write(path, w.to_bytes().unwrap()).unwrap();
+    let bytes = w.to_bytes().unwrap();
+    drop(g);
+    std::fs::write(path, bytes).unwrap();
 }
 
 #[test]
@@ -185,6 +187,7 @@ fn generate_halts_immediately_on_eos() {
     }
     if redpyre_core::sample::argmax(&logits) != 2 {
         drop(rt);
+        drop(model);
         force_eos_argmax(&path, 2, -1.0);
     }
     let loaded = LoadedModel::load(&path).unwrap();

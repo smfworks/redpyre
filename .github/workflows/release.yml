@@ -1,0 +1,98 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: redpyre-linux-x86_64
+            archive: tar.gz
+            bin: redpyre
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: redpyre-macos-aarch64
+            archive: tar.gz
+            bin: redpyre
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: redpyre-windows-x86_64
+            archive: zip
+            bin: redpyre.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - name: cargo build --release
+        run: cargo build -p redpyre-cli --release --locked --target ${{ matrix.target }}
+      - name: smoke test
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          "$bin" --help
+          "$bin" probe
+          if python3 --version >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/write_tiny_fixture.py tiny-dense.gguf dense
+          "$bin" verify --model tiny-dense.gguf --prompt "ab" --backend cpu
+      - name: package
+        shell: bash
+        run: |
+          if python3 --version >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/package_release.py \
+            --binary "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
+            --outdir dist \
+            --name "${{ matrix.artifact }}" \
+            --format "${{ matrix.archive }}"
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  checksums:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
+        with:
+          path: artifacts
+      - name: SHA256SUMS
+        run: |
+          cd artifacts
+          find . -type f \( -name '*.tar.gz' -o -name '*.zip' \) -print0 \
+            | sort -z \
+            | xargs -0 sha256sum \
+            | sed 's|  \./.*/|  |' > SHA256SUMS
+          cat SHA256SUMS
+          test -s SHA256SUMS
+      - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: SHA256SUMS
+          path: artifacts/SHA256SUMS
+          if-no-files-found: error
+      - name: GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@6da8fa9354ddfdc4aeace5fc48d7f679b5214090 # v2.4.1
+        with:
+          files: |
+            artifacts/**/*.tar.gz
+            artifacts/**/*.zip
+            artifacts/SHA256SUMS
+          fail_on_unmatched_files: true

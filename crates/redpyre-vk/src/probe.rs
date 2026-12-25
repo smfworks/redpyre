@@ -4,6 +4,8 @@ use std::ffi::CStr;
 
 use ash::{vk, Entry, Instance};
 
+use crate::loader::{create_instance, load_entry};
+
 #[derive(Debug, Clone)]
 pub struct HeapInfo {
     pub index: u32,
@@ -68,22 +70,22 @@ pub struct ProbeReport {
 }
 
 pub fn probe_report() -> ProbeReport {
-    let host_ram_gib = read_meminfo_gib();
+    let host_ram_gib = read_host_ram_gib();
     let mut uma_notes = read_uma_notes();
     if let Some(g) = host_ram_gib {
         uma_notes.push(format!("OS-visible RAM: {g:.1} GiB"));
     }
     uma_notes.push("Strix Halo measured GPU ceiling used by bench: 210 GB/s".into());
 
-    match unsafe { Entry::load() } {
+    match load_entry() {
         Err(e) => ProbeReport {
             vulkan_available: false,
-            loader_error: Some(format!("failed to load Vulkan loader: {e}")),
+            loader_error: Some(e),
             devices: vec![],
             host_ram_gib,
             uma_notes,
         },
-        Ok(entry) => match create_instance(&entry) {
+        Ok(entry) => match create_instance(&entry, c"redpyre-probe") {
             Err(e) => ProbeReport {
                 vulkan_available: false,
                 loader_error: Some(e),
@@ -104,18 +106,6 @@ pub fn probe_report() -> ProbeReport {
             }
         },
     }
-}
-
-fn create_instance(entry: &Entry) -> Result<Instance, String> {
-    let app_name = c"redpyre-probe";
-    let app = vk::ApplicationInfo::default()
-        .application_name(app_name)
-        .application_version(1)
-        .engine_name(app_name)
-        .engine_version(1)
-        .api_version(vk::API_VERSION_1_2);
-    let info = vk::InstanceCreateInfo::default().application_info(&app);
-    unsafe { entry.create_instance(&info, None) }.map_err(|e| format!("vkCreateInstance: {e}"))
 }
 
 unsafe fn enumerate_devices(entry: &Entry, instance: &Instance) -> Vec<DeviceProbe> {
@@ -269,7 +259,53 @@ unsafe fn query_coop_shapes(
     }
 }
 
-fn read_meminfo_gib() -> Option<f64> {
+fn read_host_ram_gib() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_meminfo_gib()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        read_macos_memsize_gib()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        read_windows_mem_gib()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn read_uma_notes() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        read_linux_uma_notes()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            "macOS: Linux DRM sysfs VRAM/GTT probes are not used".into(),
+            "Apple Silicon uses unified memory; UMA/GTT notes apply to Strix Halo on Linux".into(),
+        ]
+    }
+    #[cfg(target_os = "windows")]
+    {
+        vec![
+            "Windows: Linux DRM sysfs VRAM/GTT probes are not used".into(),
+            "Query adapter memory with the vendor driver tools; RedPyre reports Vulkan heaps above"
+                .into(),
+        ]
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        vec!["host UMA/GTT probes are implemented for Linux, macOS, and Windows".into()]
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_meminfo_gib() -> Option<f64> {
     let s = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in s.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
@@ -280,7 +316,8 @@ fn read_meminfo_gib() -> Option<f64> {
     None
 }
 
-fn read_uma_notes() -> Vec<String> {
+#[cfg(target_os = "linux")]
+fn read_linux_uma_notes() -> Vec<String> {
     let mut notes = Vec::new();
     if let Ok(s) = std::fs::read_to_string("/proc/cmdline") {
         if let Some(idx) = s.find("ttm.pages_limit=") {
@@ -300,4 +337,52 @@ fn read_uma_notes() -> Vec<String> {
         }
     }
     notes
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_memsize_gib() -> Option<f64> {
+    let out = std::process::Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let bytes: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(bytes / 1024.0 / 1024.0 / 1024.0)
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_mem_gib() -> Option<f64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok == 0 || status.ull_total_phys == 0 {
+        return None;
+    }
+    Some(status.ull_total_phys as f64 / 1024.0 / 1024.0 / 1024.0)
 }
