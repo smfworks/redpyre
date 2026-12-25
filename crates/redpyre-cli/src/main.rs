@@ -121,7 +121,8 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         seed: u64,
     },
-    /// Compare backend logits against the CPU reference.
+    /// Compare backend logits against the CPU reference and check greedy output
+    /// for 12-gram repetition loops.
     Verify {
         #[arg(long)]
         model: PathBuf,
@@ -129,6 +130,14 @@ enum Command {
         prompt: String,
         #[arg(long, default_value = "cpu")]
         backend: String,
+        /// Greedy tokens generated for the 12-gram loop gate (0 disables it).
+        #[arg(long, default_value_t = redpyre_core::verify::LOOP_GATE_MAX_TOKENS)]
+        loop_max_tokens: usize,
+        /// Optional reference output token ids (JSON array or comma/space list,
+        /// as printed by `run --dump-tokens`). A loop already present in the
+        /// reference is reported but does not fail verification.
+        #[arg(long)]
+        loop_reference_tokens: Option<PathBuf>,
     },
 }
 
@@ -214,7 +223,15 @@ fn main() -> Result<()> {
             model,
             prompt,
             backend,
-        } => cmd_verify(model, prompt, backend),
+            loop_max_tokens,
+            loop_reference_tokens,
+        } => cmd_verify(
+            model,
+            prompt,
+            backend,
+            loop_max_tokens,
+            loop_reference_tokens,
+        ),
     }
 }
 
@@ -536,7 +553,13 @@ fn cmd_tokenize(
     Ok(())
 }
 
-fn cmd_verify(model: PathBuf, prompt: String, backend: String) -> Result<()> {
+fn cmd_verify(
+    model: PathBuf,
+    prompt: String,
+    backend: String,
+    loop_max_tokens: usize,
+    loop_reference_tokens: Option<PathBuf>,
+) -> Result<()> {
     let other = backend_from_name(&backend)?;
     let report = verify_model(model.to_str().unwrap_or(""), other, &prompt)?;
     println!("RedPyre verify");
@@ -554,5 +577,83 @@ fn cmd_verify(model: PathBuf, prompt: String, backend: String) -> Result<()> {
     } else {
         verify_gate(&report, VerifyThresholds::cpu_self()).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
-    Ok(())
+    check_loop_gate(
+        &model,
+        &prompt,
+        &backend,
+        loop_max_tokens,
+        loop_reference_tokens.as_deref(),
+    )
+}
+
+/// Parse reference output token ids separated by commas, whitespace, or
+/// brackets. A JSON array, or the `output_token_ids [...]` line printed by
+/// `run --dump-tokens`, is accepted as-is.
+fn parse_token_ids(text: &str) -> Result<Vec<u32>> {
+    let text = text.trim();
+    let body = text
+        .strip_prefix("output_token_ids")
+        .map(str::trim)
+        .unwrap_or(text);
+    body.trim_matches(|c| c == '[' || c == ']')
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<u32>()
+                .with_context(|| format!("invalid reference token id {s:?}"))
+        })
+        .collect()
+}
+
+/// Number of (possibly overlapping) occurrences of `gram` in `tokens`.
+fn ngram_repeats(tokens: &[u32], gram: &[u32]) -> usize {
+    if gram.is_empty() || tokens.len() < gram.len() {
+        return 0;
+    }
+    tokens.windows(gram.len()).filter(|w| *w == gram).count()
+}
+
+fn check_loop_gate(
+    model: &std::path::Path,
+    prompt: &str,
+    backend: &str,
+    loop_max_tokens: usize,
+    reference: Option<&std::path::Path>,
+) -> Result<()> {
+    use redpyre_core::verify::{
+        find_token_loop, greedy_generated_ids, LOOP_MIN_REPEATS, LOOP_NGRAM,
+    };
+    if loop_max_tokens == 0 {
+        println!("  {LOOP_NGRAM}-gram loop    skipped (--loop-max-tokens 0)");
+        return Ok(());
+    }
+    let be = backend_from_name(backend)?;
+    let ids = greedy_generated_ids(model.to_str().unwrap_or(""), be, prompt, loop_max_tokens)?;
+    let Some(hit) = find_token_loop(&ids) else {
+        println!(
+            "  {LOOP_NGRAM}-gram loop    none  ({} greedy tokens, {backend})",
+            ids.len()
+        );
+        return Ok(());
+    };
+    let gram = &ids[hit.first()..hit.first() + LOOP_NGRAM];
+    let detail = format!(
+        "{LOOP_NGRAM}-gram {gram:?} occurs {} times at output offsets {:?} ({LOOP_MIN_REPEATS} repeats = loop; {} greedy tokens, {backend})",
+        hit.count(),
+        hit.positions,
+        ids.len()
+    );
+    if let Some(path) = reference {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("read loop reference {}", path.display()))?;
+        let reference_ids = parse_token_ids(&text)?;
+        if ngram_repeats(&reference_ids, gram) >= LOOP_MIN_REPEATS {
+            println!("  {LOOP_NGRAM}-gram loop    present in reference, not new: {detail}");
+            return Ok(());
+        }
+        println!("  {LOOP_NGRAM}-gram loop    NEW vs reference: {detail}");
+        anyhow::bail!("verification gate: new {LOOP_NGRAM}-gram repetition loop");
+    }
+    println!("  {LOOP_NGRAM}-gram loop    DETECTED: {detail}");
+    anyhow::bail!("verification gate: {LOOP_NGRAM}-gram repetition loop");
 }

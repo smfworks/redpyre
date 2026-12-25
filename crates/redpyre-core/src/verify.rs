@@ -173,3 +173,168 @@ pub fn verify_gate(report: &VerifyReport, thresholds: VerifyThresholds) -> Resul
     }
     Ok(())
 }
+
+/// N-gram length of the repetition-loop gate.
+pub const LOOP_NGRAM: usize = 12;
+/// A loop is reported once any single n-gram occurs this many times.
+pub const LOOP_MIN_REPEATS: usize = 3;
+/// Default number of greedy tokens `redpyre verify` generates for the loop gate.
+pub const LOOP_GATE_MAX_TOKENS: usize = 96;
+
+/// An n-gram that occurred at least `min_repeats` times.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NgramLoop {
+    /// Start offsets of the occurrences counted, ascending. The last entry is
+    /// the occurrence that reached the threshold.
+    pub positions: Vec<usize>,
+}
+
+impl NgramLoop {
+    pub fn count(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// Start offset of the first occurrence.
+    pub fn first(&self) -> usize {
+        self.positions.first().copied().unwrap_or(0)
+    }
+}
+
+/// Return the first `n`-gram that occurs at least `min_repeats` times.
+///
+/// Every window is counted (stride 1), so overlapping repeats count too, and
+/// the scan stops at the occurrence that reaches `min_repeats`. Sequences
+/// shorter than `n` items can never loop. `n == 0` or `min_repeats == 0`
+/// disables detection and returns `None`.
+pub fn find_ngram_loop<T: std::hash::Hash + Eq>(
+    tokens: &[T],
+    n: usize,
+    min_repeats: usize,
+) -> Option<NgramLoop> {
+    if n == 0 || min_repeats == 0 || tokens.len() < n {
+        return None;
+    }
+    let mut seen: std::collections::HashMap<&[T], Vec<usize>> = std::collections::HashMap::new();
+    for start in 0..=tokens.len() - n {
+        let positions = seen.entry(&tokens[start..start + n]).or_default();
+        positions.push(start);
+        if positions.len() >= min_repeats {
+            return Some(NgramLoop {
+                positions: positions.clone(),
+            });
+        }
+    }
+    None
+}
+
+/// 12-gram loop gate over generated token ids (`n = 12`, `min_repeats = 3`).
+pub fn find_token_loop(tokens: &[u32]) -> Option<NgramLoop> {
+    find_ngram_loop(tokens, LOOP_NGRAM, LOOP_MIN_REPEATS)
+}
+
+/// 12-gram loop gate over whitespace-separated text tokens.
+pub fn find_text_loop(text: &str) -> Option<NgramLoop> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    find_ngram_loop(&words, LOOP_NGRAM, LOOP_MIN_REPEATS)
+}
+
+/// Greedy-decode up to `max_tokens` tokens on `backend` and return the
+/// generated token ids (prompt ids excluded). Used by the `verify` loop gate.
+pub fn greedy_generated_ids(
+    model_path: &str,
+    backend: Arc<dyn ComputeBackend>,
+    prompt: &str,
+    max_tokens: usize,
+) -> Result<Vec<u32>> {
+    let model = LoadedModel::load(model_path)?;
+    let result = crate::generate::generate(
+        backend,
+        model,
+        &crate::generate::GenerateRequest {
+            prompt: prompt.to_string(),
+            max_tokens,
+            sample: crate::sample::SampleParams::greedy(),
+        },
+    )?;
+    Ok(result.output_ids().to_vec())
+}
+
+#[cfg(test)]
+mod loop_gate_tests {
+    use super::*;
+
+    #[test]
+    fn fewer_than_fourteen_identical_tokens_never_loop() {
+        // Three 12-token windows need at least 14 tokens.
+        for len in 0..14 {
+            assert!(find_token_loop(&[7; 14][..len]).is_none(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn fourteen_identical_tokens_overlap_and_fail() {
+        let hit = find_token_loop(&[7; 14]).expect("overlapping repeat");
+        assert_eq!(hit.count(), 3);
+        assert_eq!(hit.positions, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn exact_twelve_gram_repeated_three_times_fails() {
+        let gram: Vec<u32> = (0..12).collect();
+        let mut twice = gram.clone();
+        twice.extend(&gram);
+        assert!(find_token_loop(&twice).is_none(), "two repeats pass");
+        let mut thrice = twice.clone();
+        thrice.extend(&gram);
+        let hit = find_token_loop(&thrice).expect("three repeats fail");
+        assert_eq!(hit.positions, vec![0, 12, 24]);
+        assert_eq!(&thrice[hit.first()..hit.first() + LOOP_NGRAM], &gram[..]);
+    }
+
+    #[test]
+    fn eleven_token_period_needs_three_full_periods_plus_window() {
+        // With period 11, a 12-gram recurs every 11 tokens: offsets 0, 11, 22.
+        // The third occurrence ends at token 34.
+        let seq: Vec<u32> = (0..64).map(|i| i % 11).collect();
+        assert!(find_token_loop(&seq[..33]).is_none(), "33 tokens");
+        let hit = find_token_loop(&seq[..34]).expect("34 tokens");
+        assert_eq!(hit.positions, vec![0, 11, 22]);
+    }
+
+    #[test]
+    fn normal_non_looping_sequence_passes() {
+        let seq: Vec<u32> = (0..512).collect();
+        assert!(find_token_loop(&seq).is_none());
+    }
+
+    #[test]
+    fn separated_repeats_count() {
+        let gram: Vec<u32> = (100..112).collect();
+        let mut seq = gram.clone();
+        seq.extend([1, 2, 3]);
+        seq.extend(&gram);
+        seq.extend([4, 5]);
+        assert!(find_token_loop(&seq).is_none());
+        seq.extend(&gram);
+        let hit = find_token_loop(&seq).expect("third separated repeat");
+        assert_eq!(hit.positions, vec![0, 15, 29]);
+    }
+
+    #[test]
+    fn whitespace_text_gate_matches_token_semantics() {
+        let sentence = "the quick brown fox jumps over the lazy dog again and again ";
+        assert!(find_text_loop(&sentence.repeat(2)).is_none());
+        let hit = find_text_loop(&sentence.repeat(3)).expect("text loop");
+        assert_eq!(hit.positions, vec![0, 12, 24]);
+        // Runs of spaces, tabs, and newlines are single separators.
+        let spaced = sentence.repeat(3).replace(' ', " \n\t ");
+        assert_eq!(find_text_loop(&spaced), Some(hit));
+        assert!(find_text_loop("a a a a a a a a a a a").is_none());
+    }
+
+    #[test]
+    fn zero_parameters_disable_detection() {
+        assert!(find_ngram_loop(&[1u32, 1, 1], 0, 3).is_none());
+        assert!(find_ngram_loop(&[1u32, 1, 1], 1, 0).is_none());
+    }
+}
