@@ -231,12 +231,103 @@ async fn streaming_stop_holdback() {
         )
         .await;
     assert!(stream.contains("data: [DONE]"));
+    // Only the generated text counts. The raw SSE bytes also carry
+    // `"created": <unix epoch>` and the completion id, so a stop string such
+    // as "88" could match the timestamp even when nothing leaked.
+    let streamed = sse_completion_text(&stream);
+    // The server truncates generation at the first occurrence of the stop
+    // string, so the stream must carry exactly the text before it.
+    let stop_at = text
+        .find(&stop)
+        .expect("stop is a suffix of the plain completion");
+    let expected = &text[..stop_at];
+    // When the stop string is also a prefix of the completion (for example the
+    // tiny fixture emits "888888" and the stop is "88"), the correct streamed
+    // text is empty, so only require non-empty output when a prefix is expected.
     assert!(
-        !stream.contains(&stop),
-        "stop sequence leaked into SSE stream: {stream}"
+        expected.is_empty() || !streamed.is_empty(),
+        "streamed text is empty but {expected:?} was expected; stop {stop:?}: {stream}"
+    );
+    assert!(
+        sse_frame_count(&stream) >= 2,
+        "expected SSE content frames plus a finish frame: {stream}"
+    );
+    assert_eq!(
+        streamed, expected,
+        "streamed text should be the plain completion before the stop {stop:?}: {stream}"
+    );
+    assert!(
+        !streamed.contains(&stop),
+        "stop sequence {stop:?} leaked into streamed text {streamed:?}: {stream}"
     );
     handle.abort();
     let _ = std::fs::remove_file(model);
+}
+
+/// Concatenate the generated text carried by SSE `data:` JSON frames:
+/// `choices[].text` for `/v1/completions` and `choices[].delta.content` for
+/// chat chunks. Only the `[DONE]` sentinel is skipped; any other `data:`
+/// line that is not valid JSON fails the test instead of being ignored.
+fn sse_completion_text(stream: &str) -> String {
+    let mut out = String::new();
+    for line in stream.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            continue;
+        }
+        let frame: Value = serde_json::from_str(data)
+            .unwrap_or_else(|e| panic!("malformed SSE data line {data:?}: {e}"));
+        for choice in frame["choices"].as_array().into_iter().flatten() {
+            if let Some(text) = choice["text"].as_str() {
+                out.push_str(text);
+            }
+            if let Some(text) = choice["delta"]["content"].as_str() {
+                out.push_str(text);
+            }
+        }
+    }
+    out
+}
+
+/// Number of JSON `data:` frames in an SSE stream, excluding `[DONE]`.
+fn sse_frame_count(stream: &str) -> usize {
+    stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter(|data| data.trim() != "[DONE]")
+        .count()
+}
+
+#[test]
+fn sse_completion_text_ignores_envelope_fields() {
+    // Epoch 1788000088 contains "88", as do the completion ids.
+    let envelope = |text: &str| {
+        format!(
+            "data: {}\n\n",
+            json!({"id": "cmpl-1788000088-1", "created": 1788000088u64, "choices": [{"index": 0, "text": text}]})
+        )
+    };
+    let delta = |text: &str| {
+        format!(
+            "data: {}\n\n",
+            json!({"id": "chatcmpl-1788000088-1", "created": 1788000088u64, "choices": [{"index": 0, "delta": {"content": text}}]})
+        )
+    };
+    let clean = format!("{}{}data: [DONE]\n\n", envelope("}"), delta("}"));
+    assert!(clean.contains("88"), "envelope carries the epoch digits");
+    assert_eq!(sse_completion_text(&clean), "}}");
+    assert!(!sse_completion_text(&clean).contains("88"));
+
+    let leaked = format!(
+        "{}{}{}data: [DONE]\n\n",
+        envelope("}"),
+        delta("8"),
+        delta("8")
+    );
+    assert_eq!(sse_completion_text(&leaked), "}88");
 }
 
 #[test]

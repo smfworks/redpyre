@@ -58,8 +58,17 @@ jobs:
           cargo build -p redpyre-cli --locked
           python3 scripts/write_tiny_fixture.py /tmp/tiny-dense.gguf dense
           python3 scripts/write_tiny_fixture.py /tmp/tiny-moe.gguf moe
-          ./target/debug/redpyre verify --model /tmp/tiny-dense.gguf --prompt "ab" --backend vk
-          ./target/debug/redpyre verify --model /tmp/tiny-moe.gguf --prompt "moe" --backend vk
+          # The untrained tiny fixtures greedily emit one repeated token, which is
+          # a genuine 12-gram loop, so this logits smoke check disables the loop gate.
+          ./target/debug/redpyre verify --model /tmp/tiny-dense.gguf --prompt "ab" --backend vk --loop-max-tokens 0
+          ./target/debug/redpyre verify --model /tmp/tiny-moe.gguf --prompt "moe" --backend vk --loop-max-tokens 0
+          if ./target/debug/redpyre verify --model /tmp/tiny-dense.gguf --prompt "ab" --backend vk > /tmp/loop-gate.log 2>&1; then
+            cat /tmp/loop-gate.log
+            echo "loop gate should reject the repeating tiny fixture"
+            exit 1
+          fi
+          cat /tmp/loop-gate.log
+          grep -q "12-gram loop    DETECTED" /tmp/loop-gate.log
           cargo test -p redpyre-core --test nemochonk --locked
       - name: probe smoke
         run: cargo run -p redpyre-cli --locked -- probe
