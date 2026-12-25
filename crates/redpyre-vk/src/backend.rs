@@ -1034,6 +1034,26 @@ impl VulkanBackend {
                     }
                 }
             }
+            if let Ok(p) = create_pipe_subgroup(&device, SHADER_MV_MXFP4, 3, 12, true) {
+                destroy_pipe(&device, &pipelines.mv_mxfp4);
+                pipelines.mv_mxfp4 = p;
+            }
+            if let Ok(p) = create_pipe_subgroup(&device, SHADER_MV_MXFP4_BATCH, 3, 16, true) {
+                destroy_pipe(&device, &pipelines.mv_mxfp4_batch);
+                pipelines.mv_mxfp4_batch = p;
+            }
+            if let Ok(p) = create_pipe_subgroup(&device, SHADER_MV_Q8_BATCH, 3, 16, true) {
+                destroy_pipe(&device, &pipelines.mv_q8_batch);
+                pipelines.mv_q8_batch = p;
+            }
+            if let Ok(p) = create_pipe_subgroup(&device, SHADER_GEMM_MXFP4_G_BATCH, 4, 16, true) {
+                destroy_pipe(&device, &pipelines.gemm_mxfp4_g_batch);
+                pipelines.gemm_mxfp4_g_batch = p;
+            }
+            if let Ok(p) = create_pipe_subgroup(&device, SHADER_GEMM_Q8_G_BATCH, 4, 16, true) {
+                destroy_pipe(&device, &pipelines.gemm_q8_g_batch);
+                pipelines.gemm_q8_g_batch = p;
+            }
         }
         if max_workgroup_invocations >= 512 && max_workgroup_x >= 512 {
             pipelines.moe_route = Some(create_pipe(&device, SHADER_MOE_ROUTE, 4, 24)?);
@@ -3622,7 +3642,13 @@ impl ComputeBackend for VulkanBackend {
             kind == MatvecKind::Mxfp4 && self.mxfp4_grouped_coop_enabled() && packed_ready;
         let q8_expert_coop =
             kind == MatvecKind::Q8_0 && self.q8_grouped_coop_enabled() && packed_ready;
-        let use_batch = n_tokens <= 64 && matches!(kind, MatvecKind::Mxfp4 | MatvecKind::Q8_0);
+        // Gate on the cooperative path actually being taken, not merely on
+        // `packed_ready`: when the grouped coop kernels are unavailable
+        // (no coopmat, or REDPYRE_NO_COOPMAT=1) a packed 65..=128 row batch
+        // still gets the tiled grouped-batch kernels instead of scalar.
+        let use_batch = n_tokens <= 128
+            && !(expert_coop || q8_expert_coop)
+            && matches!(kind, MatvecKind::Mxfp4 | MatvecKind::Q8_0);
         if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
             let mxfp4_path = if use_batch && kind == MatvecKind::Mxfp4 {
                 "batch"
@@ -3668,7 +3694,7 @@ impl ComputeBackend for VulkanBackend {
                 &[self.lookup(y)?],
                 &pc,
                 as_u32(rows, "grouped batch rows")?,
-                1,
+                as_u32(n_tokens.div_ceil(8), "grouped batch tiles")?,
                 1,
             );
         }

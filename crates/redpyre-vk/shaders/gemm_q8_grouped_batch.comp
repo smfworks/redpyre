@@ -2,8 +2,9 @@
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_basic : require
 
-// Small packed-token Q8_0 expert GEMM. Packed rows are expert-sorted, so each
-// thread dequantizes a weight block once per expert run.
+// Small packed-token Q8_0 expert GEMM tiled across 8-token slices in Y.
+// Packed rows are expert-sorted; each contiguous expert run inside a tile
+// dequantizes a weight block once and dots every token in that run.
 layout(local_size_x = 32) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };
 layout(set = 0, binding = 1) readonly buffer XBuf { float x[]; };
@@ -36,23 +37,65 @@ uint load_u32(uint byte_off) {
     return (lo >> shift) | (hi << (32u - shift));
 }
 
+void write_reduced(uint tid, uint out_idx, float val) {
+    float sum = subgroupAdd(val);
+    if (gl_NumSubgroups == 1u) {
+        if (tid == 0u) y[out_idx] = sum;
+        return;
+    }
+    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = sum;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) total += partial[s];
+        y[out_idx] = total;
+    }
+    barrier();
+}
+
 void main() {
     uint row = gl_WorkGroupID.x;
-    if (row >= pc.rows) return;
+    uint tok_base = gl_WorkGroupID.y * 8u;
+    if (row >= pc.rows || tok_base >= pc.n_tokens) return;
+    uint tile_end = min(pc.n_tokens, tok_base + 8u);
     uint tid = gl_LocalInvocationID.x;
-    uint n_tok = min(pc.n_tokens, 64u);
     uint n_blocks = pc.cols / 32u;
-    float acc[64];
-    for (uint t = 0u; t < 64u; ++t) acc[t] = 0.0;
-    for (uint b = tid; b < n_blocks; b += 32u) {
-        uint loaded = 0xFFFFFFFFu;
-        float wv[32];
-        for (uint tok = 0u; tok < n_tok; ++tok) {
-            uint expert_id = uint(expert[tok]);
-            if (expert_id != loaded) {
-                uint row_off = expert_id * pc.stride + row * n_blocks * 34u;
+
+    uint r0 = tok_base;
+    while (r0 < tile_end) {
+        uint expert_id = uint(expert[r0]);
+        uint r1 = r0 + 1u;
+        while (r1 < tile_end && uint(expert[r1]) == expert_id) {
+            r1 += 1u;
+        }
+        uint len = r1 - r0;
+        uint row_off = expert_id * pc.stride + row * n_blocks * 34u;
+
+        if (len == 1u) {
+            float acc = 0.0;
+            uint x_row = r0 * pc.cols;
+            for (uint b = tid; b < n_blocks; b += 32u) {
                 uint base = row_off + b * 34u;
                 float d = unpackHalf2x16(load_u16(base)).x;
+                uint x0 = x_row + b * 32u;
+                float block_sum = 0.0;
+                for (uint i = 0u; i < 32u; i += 4u) {
+                    uint packed = load_u32(base + 2u + i);
+                    block_sum += float(bitfieldExtract(int(packed), 0, 8)) * x[x0 + i];
+                    block_sum += float(bitfieldExtract(int(packed), 8, 8)) * x[x0 + i + 1u];
+                    block_sum += float(bitfieldExtract(int(packed), 16, 8)) * x[x0 + i + 2u];
+                    block_sum += float(bitfieldExtract(int(packed), 24, 8)) * x[x0 + i + 3u];
+                }
+                acc += d * block_sum;
+            }
+            write_reduced(tid, r0 * pc.rows + row, acc);
+        } else {
+            float acc[8];
+            for (uint t = 0u; t < 8u; ++t) acc[t] = 0.0;
+            for (uint b = tid; b < n_blocks; b += 32u) {
+                uint base = row_off + b * 34u;
+                float d = unpackHalf2x16(load_u16(base)).x;
+                float wv[32];
                 for (uint i = 0u; i < 32u; i += 4u) {
                     uint packed = load_u32(base + 2u + i);
                     wv[i] = d * float(bitfieldExtract(int(packed), 0, 8));
@@ -60,21 +103,17 @@ void main() {
                     wv[i + 2u] = d * float(bitfieldExtract(int(packed), 16, 8));
                     wv[i + 3u] = d * float(bitfieldExtract(int(packed), 24, 8));
                 }
-                loaded = expert_id;
+                for (uint t = 0u; t < len; ++t) {
+                    uint x0 = (r0 + t) * pc.cols + b * 32u;
+                    float s = 0.0;
+                    for (uint i = 0u; i < 32u; ++i) s += wv[i] * x[x0 + i];
+                    acc[t] += s;
+                }
             }
-            uint x0 = tok * pc.cols + b * 32u;
-            for (uint i = 0u; i < 32u; ++i) acc[tok] += wv[i] * x[x0 + i];
+            for (uint t = 0u; t < len; ++t) {
+                write_reduced(tid, (r0 + t) * pc.rows + row, acc[t]);
+            }
         }
-    }
-    for (uint tok = 0u; tok < n_tok; ++tok) {
-        float sum = subgroupAdd(acc[tok]);
-        if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = sum;
-        barrier();
-        if (tid == 0u) {
-            float total = 0.0;
-            for (uint s = 0u; s < gl_NumSubgroups; ++s) total += partial[s];
-            y[tok * pc.rows + row] = total;
-        }
-        barrier();
+        r0 = r1;
     }
 }

@@ -78,6 +78,15 @@ void main() {
             }
         }
     }
+    if (gl_NumSubgroups == 1u) {
+        for (uint t = 0u; t < n_tok; ++t) {
+            float sum = subgroupAdd(acc[t]);
+            if (tid == 0u) {
+                y[t * pc.rows + row] = sum;
+            }
+        }
+        return;
+    }
     for (uint t = 0u; t < n_tok; ++t) {
         float sum = subgroupAdd(acc[t]);
         if (gl_SubgroupInvocationID == 0u) {
