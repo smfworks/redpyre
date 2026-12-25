@@ -105,8 +105,10 @@ pub fn compare_logits(a: &[f32], b: &[f32]) -> VerifyReport {
         na += a[i] * a[i];
         nb += b[i] * b[i];
     }
-    let cosine = if na == 0.0 || nb == 0.0 {
+    let cosine = if na == 0.0 && nb == 0.0 {
         1.0
+    } else if na == 0.0 || nb == 0.0 {
+        0.0
     } else {
         dot / (na.sqrt() * nb.sqrt())
     };

@@ -187,6 +187,7 @@ fn generate_halts_immediately_on_eos() {
     }
     if redpyre_core::sample::argmax(&logits) != 2 {
         drop(rt);
+        drop(model);
         force_eos_argmax(&path, 2, -1.0);
     }
     let loaded = LoadedModel::load(&path).unwrap();

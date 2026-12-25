@@ -78,6 +78,24 @@ fn sign_flip_is_rejected() {
 }
 
 #[test]
+fn all_zero_candidate_against_nonzero_argmax0_is_rejected() {
+    // Reference peaks at token 0; a broken backend that returns all zeros still
+    // argmaxes to 0, so the gate must fail closed on cosine rather than treat
+    // a zero-norm candidate as a perfect match.
+    let reference = vec![4.0, 1.0, 0.5, -0.25];
+    let zeros = vec![0.0, 0.0, 0.0, 0.0];
+    assert_eq!(redpyre_core::sample::argmax(&reference), 0);
+    assert_eq!(redpyre_core::sample::argmax(&zeros), 0);
+    let report = compare_logits(&reference, &zeros);
+    assert!(report.greedy_match);
+    assert_eq!(report.cosine, 0.0);
+    assert!(
+        verify_gate(&report, VerifyThresholds::cross_backend()).is_err(),
+        "all-zero candidate must not pass cross-backend verify: {report:?}"
+    );
+}
+
+#[test]
 fn length_mismatch_is_rejected() {
     let a = vec![1.0, 0.5, 0.25, 2.0];
     let b = vec![1.0, 0.5, 0.25];

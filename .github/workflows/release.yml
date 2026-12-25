@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -44,12 +44,13 @@ jobs:
           bin="target/${{ matrix.target }}/release/${{ matrix.bin }}"
           "$bin" --help
           "$bin" probe
-          python3 scripts/write_tiny_fixture.py tiny-dense.gguf dense || python scripts/write_tiny_fixture.py tiny-dense.gguf dense
+          if python3 --version >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" scripts/write_tiny_fixture.py tiny-dense.gguf dense
           "$bin" verify --model tiny-dense.gguf --prompt "ab" --backend cpu
       - name: package
         shell: bash
         run: |
-          PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
+          if python3 --version >/dev/null 2>&1; then PY=python3; else PY=python; fi
           "$PY" scripts/package_release.py \
             --binary "target/${{ matrix.target }}/release/${{ matrix.bin }}" \
             --outdir dist \
@@ -58,12 +59,16 @@ jobs:
       - uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: ${{ matrix.artifact }}
-          path: dist/*
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
 
   checksums:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:

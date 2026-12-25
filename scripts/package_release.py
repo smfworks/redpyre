@@ -32,9 +32,11 @@ def main() -> None:
         raise SystemExit(f"missing binary: {binary}")
 
     args.outdir.mkdir(parents=True, exist_ok=True)
-    readme = Path("README.md")
-    license_file = Path("LICENSE")
-    extras = [p for p in (readme, license_file) if p.is_file()]
+    extras = [
+        p
+        for p in (Path("README.md"), Path("LICENSE"), Path("CREDITS.md"))
+        if p.is_file()
+    ]
 
     if args.format == "tar.gz":
         archive = args.outdir / f"{args.name}.tar.gz"
@@ -44,7 +46,12 @@ def main() -> None:
                 tar.add(extra, arcname=f"{args.name}/{extra.name}")
         with tarfile.open(archive, "r:gz") as tar:
             names = set(tar.getnames())
-        required = {f"{args.name}/{binary.name}", f"{args.name}/README.md", f"{args.name}/LICENSE"}
+        required = {
+            f"{args.name}/{binary.name}",
+            f"{args.name}/README.md",
+            f"{args.name}/LICENSE",
+            f"{args.name}/CREDITS.md",
+        }
     else:
         archive = args.outdir / f"{args.name}.zip"
         with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -53,7 +60,12 @@ def main() -> None:
                 zf.write(extra, arcname=f"{args.name}/{extra.name}")
         with zipfile.ZipFile(archive, "r") as zf:
             names = set(zf.namelist())
-        required = {f"{args.name}/{binary.name}", f"{args.name}/README.md", f"{args.name}/LICENSE"}
+        required = {
+            f"{args.name}/{binary.name}",
+            f"{args.name}/README.md",
+            f"{args.name}/LICENSE",
+            f"{args.name}/CREDITS.md",
+        }
 
     missing = sorted(required - names)
     if missing:
@@ -62,12 +74,8 @@ def main() -> None:
     mode = archive.stat().st_mode
     archive.chmod(mode | stat.S_IRUSR)
 
-    sums = args.outdir / "SHA256SUMS.partial"
-    line = f"{sha256_file(archive)}  {archive.name}\n"
-    with sums.open("a", encoding="utf-8") as fh:
-        fh.write(line)
     print(f"wrote {archive}")
-    print(line, end="")
+    print(f"{sha256_file(archive)}  {archive.name}")
 
 
 if __name__ == "__main__":

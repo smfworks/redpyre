@@ -48,7 +48,7 @@ jobs:
             exit 1
           fi
           for f in "${files[@]}"; do
-            spirv-val "$f"
+            spirv-val --target-env vulkan1.2 "$f"
           done
       - name: lavapipe verify tiny fixtures
         if: runner.os == 'Linux'
