@@ -22,15 +22,23 @@ layout(push_constant) uniform PC {
 
 const uint TILE_TOK = 64u;
 const uint TILE_ROW = 128u;
-const uint KPAD = 40u;
+const uint KPAD = 36u;
 shared float16_t tile_a[TILE_TOK * KPAD];
 shared float16_t tile_b[TILE_ROW * KPAD];
-shared float tile_c[8 * 256];
+shared float tile_c[2 * 256];
 const int kvalues[16] = int[](0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
 
 uint load_u8(uint byte_off) {
     uint word = w[byte_off >> 2u];
     return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+uint load_u32(uint byte_off) {
+    uint aligned = byte_off & ~3u;
+    uint shift = (byte_off & 3u) * 8u;
+    uint lo = w[aligned >> 2u];
+    if (shift == 0u) return lo;
+    uint hi = w[(aligned >> 2u) + 1u];
+    return (lo >> shift) | (hi << (32u - shift));
 }
 float e8m0_half(uint e) {
     uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
@@ -92,10 +100,14 @@ void main() {
             if (row < pc.rows) {
                 uint base = pc.w_off + row * n_blocks * 17u + b * 17u;
                 float d = e8m0_half(load_u8(base));
-                for (uint k = 0u; k < 32u; ++k) {
-                    uint byte = load_u8(base + 1u + (k % 16u));
-                    uint nib = k < 16u ? (byte & 15u) : (byte >> 4u);
-                    tile_b[dst + k] = float16_t(d * float(kvalues[nib]));
+                for (uint g = 0u; g < 4u; ++g) {
+                    uint packed = load_u32(base + 1u + g * 4u);
+                    for (uint j = 0u; j < 4u; ++j) {
+                        uint byte = (packed >> (j * 8u)) & 0xFFu;
+                        uint idx = g * 4u + j;
+                        tile_b[dst + idx] = float16_t(d * float(kvalues[byte & 15u]));
+                        tile_b[dst + idx + 16u] = float16_t(d * float(kvalues[byte >> 4u]));
+                    }
                 }
             } else {
                 for (uint k = 0u; k < 32u; ++k) tile_b[dst + k] = float16_t(0.0);
@@ -129,29 +141,35 @@ void main() {
 
     uint n_tiles = (chunk_tokens + 15u) / 16u;
     for (uint t = 0u; t < n_tiles; ++t) {
-        if (t == 0u) {
-            coopMatStore(acc00, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatStore(acc01, tile_c, (4u + sg) * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
-        } else if (t == 1u) {
-            coopMatStore(acc10, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatStore(acc11, tile_c, (4u + sg) * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
-        } else if (t == 2u) {
-            coopMatStore(acc20, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatStore(acc21, tile_c, (4u + sg) * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
-        } else {
-            coopMatStore(acc30, tile_c, sg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatStore(acc31, tile_c, (4u + sg) * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint row_half = 0u; row_half < 2u; ++row_half) {
+            for (uint sg_pair = 0u; sg_pair < 2u; ++sg_pair) {
+                uint sg_lo = sg_pair * 2u;
+                if (sg >= sg_lo && sg < sg_lo + 2u) {
+                    uint slot = (sg - sg_lo) * 256u;
+                    if (t == 0u) {
+                        if (row_half == 0u) coopMatStore(acc00, tile_c, slot, 16, gl_CooperativeMatrixLayoutRowMajor);
+                        else coopMatStore(acc01, tile_c, slot, 16, gl_CooperativeMatrixLayoutRowMajor);
+                    } else if (t == 1u) {
+                        if (row_half == 0u) coopMatStore(acc10, tile_c, slot, 16, gl_CooperativeMatrixLayoutRowMajor);
+                        else coopMatStore(acc11, tile_c, slot, 16, gl_CooperativeMatrixLayoutRowMajor);
+                    } else if (t == 2u) {
+                        if (row_half == 0u) coopMatStore(acc20, tile_c, slot, 16, gl_CooperativeMatrixLayoutRowMajor);
+                        else coopMatStore(acc21, tile_c, slot, 16, gl_CooperativeMatrixLayoutRowMajor);
+                    } else {
+                        if (row_half == 0u) coopMatStore(acc30, tile_c, slot, 16, gl_CooperativeMatrixLayoutRowMajor);
+                        else coopMatStore(acc31, tile_c, slot, 16, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                }
+                barrier();
+                for (uint i = tid; i < 2u * 256u; i += 128u) {
+                    uint s = sg_lo + (i / 256u);
+                    uint cell = i % 256u;
+                    uint tok = tile_tok + t * 16u + cell / 16u;
+                    uint row = tile_row + s * 32u + row_half * 16u + cell % 16u;
+                    if (tok < live && row < pc.rows) y[tok * pc.rows + row] = tile_c[i];
+                }
+                barrier();
+            }
         }
-        barrier();
-        for (uint i = tid; i < 8u * 256u; i += 128u) {
-            uint row_half = i / 1024u;
-            uint local = i % 1024u;
-            uint s = local / 256u;
-            uint cell = local % 256u;
-            uint tok = tile_tok + t * 16u + cell / 16u;
-            uint row = tile_row + s * 32u + row_half * 16u + cell % 16u;
-            if (tok < live && row < pc.rows) y[tok * pc.rows + row] = tile_c[i];
-        }
-        barrier();
     }
 }
