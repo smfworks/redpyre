@@ -140,7 +140,9 @@ fn rewrite_f32_as(path: &std::path::Path, dtype: GgmlType) {
             w.add_tensor(t.name.clone(), t.dims.clone(), t.dtype, data.to_vec());
         }
     }
-    std::fs::write(path, w.to_bytes().unwrap()).unwrap();
+    let bytes = w.to_bytes().unwrap();
+    drop(g);
+    std::fs::write(path, bytes).unwrap();
 }
 
 #[test]
@@ -212,7 +214,9 @@ fn packed_moe_layout_loads() {
             g.tensor_data(t).unwrap().to_vec(),
         );
     }
-    std::fs::write(&path, w.to_bytes().unwrap()).unwrap();
+    let bytes = w.to_bytes().unwrap();
+    drop(g);
+    std::fs::write(&path, bytes).unwrap();
     let model = LoadedModel::load(&path).unwrap();
     assert_eq!(model.layers[0].experts_gate.len(), spec.n_expert);
     let mut rt = Runtime::new(cpu_backend(), model, 16).unwrap();
@@ -275,7 +279,9 @@ fn qwen3_missing_qk_norm_fails_loudly() {
             g.tensor_data(t).unwrap().to_vec(),
         );
     }
-    std::fs::write(&path, w.to_bytes().unwrap()).unwrap();
+    let bytes = w.to_bytes().unwrap();
+    drop(g);
+    std::fs::write(&path, bytes).unwrap();
     let err = match LoadedModel::load(&path) {
         Err(e) => e,
         Ok(_) => panic!("expected missing Q/K norm to fail"),
@@ -311,7 +317,9 @@ fn qwen3_mismatched_qk_norm_shape_fails() {
             );
         }
     }
-    std::fs::write(&path, w.to_bytes().unwrap()).unwrap();
+    let bytes = w.to_bytes().unwrap();
+    drop(g);
+    std::fs::write(&path, bytes).unwrap();
     let err = match LoadedModel::load(&path) {
         Err(e) => e,
         Ok(_) => panic!("expected mismatched Q/K norm shape to fail"),

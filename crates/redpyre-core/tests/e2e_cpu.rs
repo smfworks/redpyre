@@ -169,7 +169,9 @@ fn force_eos_argmax(path: &std::path::Path, eos: usize, sign: f32) {
             );
         }
     }
-    std::fs::write(path, w.to_bytes().unwrap()).unwrap();
+    let bytes = w.to_bytes().unwrap();
+    drop(g);
+    std::fs::write(path, bytes).unwrap();
 }
 
 #[test]
