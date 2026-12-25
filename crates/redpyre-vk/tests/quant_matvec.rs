@@ -366,58 +366,66 @@ fn grouped_batch_mxfp4_and_q8_match_cpu() {
     let rows = 4usize;
     let cols = 32usize;
     let experts = 3usize;
-    let n = 8usize;
     let mut vals = Vec::new();
     for i in 0..(experts * rows * cols) {
         vals.push(((i % 13) as f32 - 6.0) * 0.05);
     }
-    let x: Vec<f32> = (0..n * cols)
-        .map(|i| ((i % 9) as f32 - 4.0) * 0.07)
-        .collect();
-    let expert = [0.0f32, 0.0, 2.0, 2.0, 1.0, 1.0, 0.0, 2.0];
-    for (kind, weights) in [
-        (
-            MatvecKind::Q8_0,
-            redpyre_formats::quant::quantize_q8_0(&vals).unwrap(),
-        ),
-        (
-            MatvecKind::Mxfp4,
-            redpyre_formats::quantize_mxfp4(&vals).unwrap(),
-        ),
-    ] {
-        let stride = weights.len() / experts;
-        let run = |be: &dyn ComputeBackend| {
-            let wh = be.upload_weight(&weights).unwrap();
-            let xb = be.alloc_f32(x.len()).unwrap();
-            let yb = be.alloc_f32(n * rows).unwrap();
-            let eb = be.alloc_f32(n).unwrap();
-            xb.write_f32(&x).unwrap();
-            eb.write_f32(&expert).unwrap();
-            be.gemm_grouped(
-                kind,
-                wh,
-                eb.as_ref(),
-                stride,
-                xb.as_ref(),
-                yb.as_ref(),
-                n,
-                rows,
-                cols,
-            )
-            .unwrap();
-            let out = yb.as_f32_slice().unwrap();
-            be.release_weight(wh).unwrap();
-            out
-        };
-        let cpu_y = run(&cpu);
-        let vk_y = run(&vk);
-        for i in 0..cpu_y.len() {
-            assert!(
-                (cpu_y[i] - vk_y[i]).abs() < 2e-3,
-                "{kind:?} grouped batch {i}: cpu {} vk {}",
-                cpu_y[i],
-                vk_y[i]
-            );
+    // n = 8 is one full 8-token Y-tile. n = 13 and n = 73 span several
+    // Y-tiles with a partial last tile, and n = 73 also covers 65..=128.
+    for n in [8usize, 13, 73] {
+        let x: Vec<f32> = (0..n * cols)
+            .map(|i| ((i % 9) as f32 - 4.0) * 0.07)
+            .collect();
+        // Mix contiguous expert runs with switches, including across tile edges.
+        let expert: Vec<f32> = (0..n)
+            .map(|t| [0.0f32, 0.0, 2.0, 2.0, 1.0, 1.0, 0.0, 2.0][t % 8])
+            .collect();
+        for (kind, weights) in [
+            (
+                MatvecKind::Q8_0,
+                redpyre_formats::quant::quantize_q8_0(&vals).unwrap(),
+            ),
+            (
+                MatvecKind::Mxfp4,
+                redpyre_formats::quantize_mxfp4(&vals).unwrap(),
+            ),
+        ] {
+            let stride = weights.len() / experts;
+            let run = |be: &dyn ComputeBackend| {
+                let wh = be.upload_weight(&weights).unwrap();
+                let xb = be.alloc_f32(x.len()).unwrap();
+                let yb = be.alloc_f32(n * rows).unwrap();
+                let eb = be.alloc_f32(n).unwrap();
+                xb.write_f32(&x).unwrap();
+                eb.write_f32(&expert).unwrap();
+                be.gemm_grouped(
+                    kind,
+                    wh,
+                    eb.as_ref(),
+                    stride,
+                    xb.as_ref(),
+                    yb.as_ref(),
+                    n,
+                    rows,
+                    cols,
+                )
+                .unwrap();
+                let out = yb.as_f32_slice().unwrap();
+                be.release_weight(wh).unwrap();
+                out
+            };
+            let cpu_y = run(&cpu);
+            let vk_y = run(&vk);
+            assert_eq!(cpu_y.len(), n * rows);
+            assert!(cpu_y.iter().any(|v| v.abs() > 1e-4));
+            for i in 0..cpu_y.len() {
+                assert!(
+                    (cpu_y[i] - vk_y[i]).abs() < 2e-3,
+                    "{kind:?} grouped batch n={n} {i}: cpu {} vk {}",
+                    cpu_y[i],
+                    vk_y[i]
+                );
+            }
         }
     }
 }

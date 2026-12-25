@@ -118,4 +118,4 @@ Reason:
 - `spirv-val --target-env vulkan1.2`: 85/85 SPIR-V files valid.
 - `amdgpu` kernel messages across all runs: `0`.
 
-Decision: accept Exp A + Exp B; reject Exp C (see tables below).
+Decision: accept Exp A + Exp B; reject Exp C (see tables above).

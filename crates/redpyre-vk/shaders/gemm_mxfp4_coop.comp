@@ -5,7 +5,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 
 // 64-token by 128-row MXFP4 tile. Four wave32 subgroups each own 32 rows.
-// Shared rows are padded to 40 halves. Accumulation is FP32.
+// Shared rows are padded to 36 halves. Accumulation is FP32.
 
 layout(local_size_x = 128) in;
 layout(set = 0, binding = 0) readonly buffer WBuf { uint w[]; };

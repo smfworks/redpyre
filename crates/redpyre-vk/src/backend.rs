@@ -3642,8 +3642,12 @@ impl ComputeBackend for VulkanBackend {
             kind == MatvecKind::Mxfp4 && self.mxfp4_grouped_coop_enabled() && packed_ready;
         let q8_expert_coop =
             kind == MatvecKind::Q8_0 && self.q8_grouped_coop_enabled() && packed_ready;
+        // Gate on the cooperative path actually being taken, not merely on
+        // `packed_ready`: when the grouped coop kernels are unavailable
+        // (no coopmat, or REDPYRE_NO_COOPMAT=1) a packed 65..=128 row batch
+        // still gets the tiled grouped-batch kernels instead of scalar.
         let use_batch = n_tokens <= 128
-            && !packed_ready
+            && !(expert_coop || q8_expert_coop)
             && matches!(kind, MatvecKind::Mxfp4 | MatvecKind::Q8_0);
         if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
             let mxfp4_path = if use_batch && kind == MatvecKind::Mxfp4 {
