@@ -3642,7 +3642,9 @@ impl ComputeBackend for VulkanBackend {
             kind == MatvecKind::Mxfp4 && self.mxfp4_grouped_coop_enabled() && packed_ready;
         let q8_expert_coop =
             kind == MatvecKind::Q8_0 && self.q8_grouped_coop_enabled() && packed_ready;
-        let use_batch = n_tokens <= 128 && !packed_ready && matches!(kind, MatvecKind::Mxfp4 | MatvecKind::Q8_0);
+        let use_batch = n_tokens <= 128
+            && !packed_ready
+            && matches!(kind, MatvecKind::Mxfp4 | MatvecKind::Q8_0);
         if std::env::var_os("REDPYRE_STAGE_TRACE").is_some() {
             let mxfp4_path = if use_batch && kind == MatvecKind::Mxfp4 {
                 "batch"
