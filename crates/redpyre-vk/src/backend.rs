@@ -13,6 +13,9 @@ use redpyre_hal::ops::{
     WeightHandle, MAX_ATTN_CTX,
 };
 
+use crate::caps::{cooperative_pipeline_wave32, wave32_control_available, DeviceCaps};
+use crate::loader::{create_instance, load_entry};
+
 const SHADER_RMSNORM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rmsnorm.spv"));
 const SHADER_ROPE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rope.spv"));
 const SHADER_SWIGLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/swiglu.spv"));
@@ -614,21 +617,14 @@ impl VulkanBackend {
     }
 
     unsafe fn init() -> Result<Self> {
-        let entry = Entry::load().map_err(|e| HalError::Unavailable {
+        let entry = load_entry().map_err(|e| HalError::Unavailable {
             backend: "vk".into(),
-            reason: format!("Vulkan loader: {e}"),
+            reason: e,
         })?;
-        let app_name = c"redpyre";
-        let app = vk::ApplicationInfo::default()
-            .application_name(app_name)
-            .api_version(vk::API_VERSION_1_2);
-        let ici = vk::InstanceCreateInfo::default().application_info(&app);
-        let instance = entry
-            .create_instance(&ici, None)
-            .map_err(|e| HalError::Unavailable {
-                backend: "vk".into(),
-                reason: format!("vkCreateInstance: {e}"),
-            })?;
+        let instance = create_instance(&entry, c"redpyre").map_err(|e| HalError::Unavailable {
+            backend: "vk".into(),
+            reason: e,
+        })?;
 
         let pdevs = instance
             .enumerate_physical_devices()
@@ -689,6 +685,7 @@ impl VulkanBackend {
             "VK_EXT_external_memory_host",
             "VK_KHR_shader_subgroup_extended_types",
             "VK_EXT_subgroup_size_control",
+            "VK_KHR_portability_subset",
         ] {
             if ext_names.iter().any(|e| e == want) {
                 enabled_ext_c.push(std::ffi::CString::new(want).unwrap());
@@ -724,14 +721,41 @@ impl VulkanBackend {
             let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut size_props);
             instance.get_physical_device_properties2(chosen, &mut props2);
         }
-        let wave32_control = has_size_control
-            && size_feat.subgroup_size_control != 0
-            && size_props.min_subgroup_size > 0
-            && size_props.min_subgroup_size <= 32
-            && size_props.max_subgroup_size >= 32
-            && size_props
+        let wave32_caps = DeviceCaps {
+            name: device_name.clone(),
+            api_major: vk::api_version_major(props.api_version),
+            api_minor: vk::api_version_minor(props.api_version),
+            default_subgroup_size: 0,
+            min_subgroup_size: size_props.min_subgroup_size,
+            max_subgroup_size: size_props.max_subgroup_size,
+            subgroup_size_control: has_size_control && size_feat.subgroup_size_control != 0,
+            compute_required_subgroup_size: size_props
                 .required_subgroup_size_stages
-                .contains(vk::ShaderStageFlags::COMPUTE);
+                .contains(vk::ShaderStageFlags::COMPUTE),
+            cooperative_matrix: has_coop,
+            coop_16x16x16_f16_f32: coop_shape_ok,
+            portability_subset: ext_names.iter().any(|e| e == "VK_KHR_portability_subset"),
+            shader_float16: has_f16,
+            max_shared_memory: 0,
+            max_workgroup_invocations: 0,
+            max_workgroup_x: 0,
+            max_compute_workgroup_subgroups: size_props.max_compute_workgroup_subgroups,
+        };
+        let wave32_control = wave32_control_available(&wave32_caps);
+        let mut subgroup_early = vk::PhysicalDeviceSubgroupProperties::default();
+        let mut props2_early =
+            vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_early);
+        instance.get_physical_device_properties2(chosen, &mut props2_early);
+        if subgroup_early.subgroup_size > 32 && !wave32_control {
+            instance.destroy_instance(None);
+            return Err(HalError::Unavailable {
+                backend: "vk".into(),
+                reason: format!(
+                    "device '{}' defaults to subgroup size {} and cannot require Wave32 via VK_EXT_subgroup_size_control",
+                    device_name, subgroup_early.subgroup_size
+                ),
+            });
+        }
         let mut f16 = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
         let mut s16 =
             vk::PhysicalDevice16BitStorageFeatures::default().storage_buffer16_bit_access(true);
@@ -1666,43 +1690,6 @@ pub fn coopmat_disabled() -> bool {
 /// or `REDPYRE_NO_COOPMAT=1`.
 pub fn coop_env_allows(value: Option<&str>) -> bool {
     !coopmat_disabled() && value != Some("0")
-}
-
-/// True when a cooperative-matrix pipeline can run at subgroup size 32.
-/// `default_size` is the device default. A wider default is accepted only when
-/// subgroup-size control can require 32 for compute.
-pub fn cooperative_pipeline_wave32(
-    default_size: u32,
-    min_size: u32,
-    max_size: u32,
-    compute_required_size: bool,
-) -> bool {
-    default_size == 32
-        || (compute_required_size && min_size > 0 && min_size <= 32 && max_size >= 32)
-}
-
-/// True when the device reports the cooperative-matrix shape used by `gemm_f32.comp`.
-#[allow(clippy::too_many_arguments)]
-pub fn cooperative_matrix_config_supported(
-    m: u32,
-    n: u32,
-    k: u32,
-    a_type: &str,
-    b_type: &str,
-    c_type: &str,
-    result_type: &str,
-    scope: &str,
-    subgroup_size: u32,
-) -> bool {
-    m == 16
-        && n == 16
-        && k == 16
-        && a_type.contains("FLOAT16")
-        && b_type.contains("FLOAT16")
-        && c_type.contains("FLOAT32")
-        && result_type.contains("FLOAT32")
-        && scope.to_ascii_lowercase().contains("subgroup")
-        && subgroup_size == 32
 }
 
 fn cooperative_matrix_f16_16x16x16(

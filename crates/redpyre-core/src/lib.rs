@@ -9,6 +9,7 @@ pub mod kv;
 pub mod model;
 pub mod mtp;
 pub mod nemochonk;
+pub mod paths;
 pub mod sample;
 pub mod server;
 pub mod speculative;
@@ -18,9 +19,10 @@ pub mod verify;
 pub use config::{ArchKind, ModelConfig};
 pub use generate::{generate, GenerateRequest, GenerateResult};
 pub use model::{LoadedModel, ModelSource};
+pub use paths::cache_dir;
 pub use sample::SampleParams;
 pub use tokenizer::Tokenizer;
-pub use verify::{verify_model, VerifyReport};
+pub use verify::{compare_logits, verify_gate, verify_model, VerifyReport, VerifyThresholds};
 
 use std::sync::Arc;
 

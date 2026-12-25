@@ -152,12 +152,23 @@ fn compile_shader(src: &Path, dst: &Path) -> bool {
 }
 
 fn which(bin: &str) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {bin} >/dev/null 2>&1"))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let Some(paths) = env::var_os("PATH") else {
+        return false;
+    };
+    for dir in env::split_paths(&paths) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let exe = dir.join(format!("{bin}.exe"));
+            if exe.is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn try_cmd(bin: &str, args: &[&str], src: &Path, dst: &Path) -> bool {

@@ -10,32 +10,48 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: stable
           components: clippy, rustfmt
-      - name: Install Vulkan / SPIR-V tools
+      - name: Install Vulkan / SPIR-V tools (Ubuntu)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             libvulkan1 mesa-vulkan-drivers vulkan-tools spirv-tools glslang-tools
+      - name: cargo fmt
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
       - name: cargo build
         run: cargo build --workspace --locked
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: cargo test
         env:
-          REDPYRE_REQUIRE_VULKAN: "1"
+          REDPYRE_REQUIRE_VULKAN: ${{ runner.os == 'Linux' && '1' || '0' }}
         run: cargo test --workspace --locked
       - name: spirv-val vendored shaders
+        if: runner.os == 'Linux'
         run: |
-          for f in crates/redpyre-vk/spirv/*.spv; do
+          shopt -s nullglob
+          files=(crates/redpyre-vk/spirv/*.spv)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "no SPIR-V blobs found"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
             spirv-val "$f"
           done
       - name: lavapipe verify tiny fixtures
+        if: runner.os == 'Linux'
         env:
           REDPYRE_REQUIRE_VULKAN: "1"
         run: |
@@ -45,11 +61,15 @@ jobs:
           ./target/debug/redpyre verify --model /tmp/tiny-dense.gguf --prompt "ab" --backend vk
           ./target/debug/redpyre verify --model /tmp/tiny-moe.gguf --prompt "moe" --backend vk
           cargo test -p redpyre-core --test nemochonk --locked
+      - name: probe smoke
+        run: cargo run -p redpyre-cli --locked -- probe
       - name: credits present
+        if: runner.os == 'Linux'
         run: |
           test -f CREDITS.md
           grep -q "Credits" README.md
       - name: no private home paths
+        if: runner.os == 'Linux'
         run: |
           if git grep -nE '/home/|/Users/' -- '*.md' '*.rs' '*.comp' ; then
             echo "tracked files must not contain private home paths"

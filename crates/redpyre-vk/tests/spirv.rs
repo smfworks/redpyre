@@ -138,11 +138,21 @@ fn compile(src: &PathBuf, dst: &PathBuf) -> bool {
 }
 
 fn which(bin: &str) -> bool {
-    Command::new("which")
-        .arg(bin)
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&paths) {
+        if dir.join(bin).is_file() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            if dir.join(format!("{bin}.exe")).is_file() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[test]

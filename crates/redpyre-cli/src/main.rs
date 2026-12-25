@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use redpyre_core::backend_from_name;
 use redpyre_core::generate::GenerateRequest;
 use redpyre_core::model::{LoadedModel, Runtime};
+use redpyre_core::paths::cache_dir;
 use redpyre_core::sample::SampleParams;
-use redpyre_core::verify::verify_model;
+use redpyre_core::verify::{verify_gate, verify_model, VerifyThresholds};
 use redpyre_vk::probe_report;
 
 const STRIX_HALO_GBS: f64 = 210.0;
@@ -307,6 +308,7 @@ fn cmd_probe() -> Result<()> {
         println!("  {n}");
     }
     println!("  CPU backend     always available");
+    println!("  cache dir       {}", cache_dir().display());
     Ok(())
 }
 
@@ -546,8 +548,11 @@ fn cmd_verify(model: PathBuf, prompt: String, backend: String) -> Result<()> {
         "  greedy match    {}  (cpu={}, other={})",
         report.greedy_match, report.cpu_token, report.other_token
     );
-    if backend != "cpu" && (!report.greedy_match || report.cosine < 0.99) {
-        bail!("verification failed");
+    if backend != "cpu" {
+        verify_gate(&report, VerifyThresholds::cross_backend())
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    } else {
+        verify_gate(&report, VerifyThresholds::cpu_self()).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     Ok(())
 }

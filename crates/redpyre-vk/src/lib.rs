@@ -1,11 +1,16 @@
 //! Vulkan / Mesa RADV backend for RedPyre.
 
 pub mod backend;
+pub mod caps;
+pub mod loader;
 pub mod probe;
 
-pub use backend::{
-    coop_env_allows, cooperative_matrix_config_supported, cooperative_pipeline_wave32,
-    coopmat_disabled, VulkanBackend,
+pub use backend::{coop_env_allows, coopmat_disabled, VulkanBackend};
+pub use caps::{
+    cooperative_matrix_config_supported, cooperative_pipeline_wave32, select_kernel_paths,
+    simulated_minimal_vulkan_1_2, simulated_moltenvk_apple_silicon, simulated_radv_gfx1151,
+    simulated_wave64_without_size_control, simulated_windows_amd, simulated_windows_nvidia,
+    DeviceCaps, PathSelection,
 };
 pub use probe::{probe_report, ProbeReport};
 
