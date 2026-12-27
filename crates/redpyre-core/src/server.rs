@@ -965,14 +965,10 @@ pub mod anyhow_lite {
 /// Bind an ephemeral port and return the chosen address. Used by tests.
 pub async fn bind_ephemeral(
     cfg: ServeConfig,
-) -> anyhow_lite::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    let app = app(&cfg)?;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| anyhow_lite::Error(e.to_string()))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| anyhow_lite::Error(e.to_string()))?;
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let app = app(&cfg).map_err(std::io::Error::other)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });

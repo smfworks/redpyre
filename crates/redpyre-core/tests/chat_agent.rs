@@ -110,6 +110,19 @@ fn render_includes_available_tools_before_model_settings() {
 }
 
 #[test]
+fn null_tool_fields_render_like_omitted_fields() {
+    let messages = parse_messages(&json!([{"role": "user", "content": "Hi"}])).unwrap();
+    let render =
+        |tool| render_nemochonk_chat(&messages, &kwargs_with_tools(vec![tool]), "</s>").unwrap();
+    let omitted = render(simple_tool("f"));
+    assert!(omitted.contains(r#""description": "", "parameters": {}"#));
+    let mut tool = simple_tool("f");
+    tool["function"]["description"] = Value::Null;
+    tool["function"]["parameters"] = Value::Null;
+    assert_eq!(render(tool), omitted);
+}
+
+#[test]
 fn tool_choice_none_omits_available_tools() {
     let messages = parse_messages(&json!([{"role": "user", "content": "Hi"}])).unwrap();
     let rendered = render_nemochonk_chat(
@@ -1220,7 +1233,10 @@ async fn invalid_tools_choices_budgets_and_effort_fail_before_streaming() {
         json!({"tools":[{"type":"function","function":{}}]}),
         json!({"tools":[simple_tool(" ")]}),
         json!({"tools":[simple_tool("f"),simple_tool("f")]}),
+        json!({"tools":[{"type":"function","function":{"name":"f","description":42}}]}),
         json!({"tools":[{"type":"function","function":{"name":"f","parameters":[]}}]}),
+        json!({"tools":[{"type":"function","function":{"name":"f","parameters":"bad"}}]}),
+        json!({"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"array"}}}]}),
         json!({"tools":[{"type":"custom","function":{"name":"f"}}]}),
         json!({"tool_choice":{"type":"custom","function":{"name":"f"}}}),
         json!({"tool_choice":"required","max_tokens":0}),

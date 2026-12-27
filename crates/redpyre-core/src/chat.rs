@@ -408,10 +408,11 @@ fn validate_tools(tools: &[Value]) -> redpyre_hal::Result<()> {
             return Err(error_map("duplicate tool name"));
         }
         let function = &tool["function"];
-        if function.get("description").is_some_and(|v| !v.is_string())
-            || function
-                .get("parameters")
-                .is_some_and(|v| !v.is_object() || v.get("type").is_some_and(|ty| ty != "object"))
+        let description = &function["description"];
+        let parameters = &function["parameters"];
+        if (!description.is_null() && !description.is_string())
+            || (!parameters.is_null() && !parameters.is_object())
+            || parameters.get("type").is_some_and(|ty| ty != "object")
         {
             return Err(error_map(
                 "function description must be a string and parameters an object schema",
@@ -427,8 +428,8 @@ fn normalize_tool(tool: &Value) -> Value {
         "type": "function",
         "function": {
             "name": function["name"],
-            "description": function.get("description").and_then(|v| v.as_str()).unwrap_or(""),
-            "parameters": function.get("parameters").cloned().unwrap_or_else(|| json!({})),
+            "description": function["description"].as_str().unwrap_or_default(),
+            "parameters": function["parameters"].as_object().cloned().unwrap_or_default(),
         }
     })
 }
