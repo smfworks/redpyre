@@ -6,8 +6,10 @@ use redpyre_core::chat::{
 };
 use redpyre_core::fixture::write_tiny_nemochonk_http_gguf;
 use redpyre_core::sample::SampleParams;
-use redpyre_core::server::{bind_ephemeral, ServeConfig};
+use redpyre_core::server::ServeConfig;
+mod support;
 use serde_json::{json, Value};
+use support::Client;
 
 fn weather_tool() -> Value {
     json!({
@@ -269,6 +271,38 @@ fn parse_tool_calls_after_reasoning() {
     assert_eq!(parsed.tool_calls[0].name, "terminal");
     assert_eq!(parsed.tool_calls[0].arguments, "{\"command\":\"ls\"}");
     assert_eq!(parsed.finish_reason, "tool_calls");
+}
+
+#[test]
+fn tool_calls_after_preambles_at_every_split() {
+    for (prefix, content, reasoning, args) in [
+        (
+            "Let me check.",
+            "Let me check.",
+            None,
+            r#"{"command": "ls"}"#,
+        ),
+        (
+            "[THINK]plan[/THINK]Let me check.",
+            "Let me check.",
+            Some("plan"),
+            r#"{"command": "ls"}"#,
+        ),
+        ("Sure.\n", "Sure.\n", None, "{}"),
+    ] {
+        let input = format!("{prefix}[TOOL_CALLS]terminal[ARGS]{args}");
+        for parsed in [
+            parse_chat_output(&input, true),
+            every_split(ChatOutputParser::new(true), &input, "stop"),
+        ] {
+            assert_eq!(parsed.content, content);
+            assert_eq!(parsed.reasoning_content.as_deref(), reasoning);
+            assert_eq!(parsed.finish_reason, "tool_calls");
+            assert_eq!(parsed.tool_calls.len(), 1);
+            assert_eq!(parsed.tool_calls[0].name, "terminal");
+            assert_eq!(parsed.tool_calls[0].arguments, args);
+        }
+    }
 }
 
 #[test]
@@ -546,7 +580,7 @@ fn earlier_complete_call_still_keeps_length_when_later_call_is_truncated() {
     );
     assert_eq!(parsed.tool_calls.len(), 1);
     assert_eq!(parsed.tool_calls[0].name, "terminal");
-    assert_eq!(parsed.tool_calls[0].id, "call_0");
+    assert!(parsed.tool_calls[0].id.starts_with("call_"));
     assert_eq!(parsed.finish_reason, "length");
     assert!(parsed
         .content
@@ -580,7 +614,7 @@ fn streaming_named_and_parallel_filters_match_final_parse() {
     assert_eq!(streamed[0].index, 0);
     assert_eq!(done.parsed.tool_calls.len(), 1);
     assert_eq!(done.parsed.tool_calls[0].name, "terminal");
-    assert_eq!(done.parsed.tool_calls[0].id, "call_0");
+    assert_eq!(streamed[0].id.as_ref(), Some(&done.parsed.tool_calls[0].id));
     assert!(
         !done.parsed.content.contains("[TOOL_CALLS]"),
         "filtered valid calls must be dropped, not copied into content: {}",
@@ -648,15 +682,15 @@ fn cfg(model: std::path::PathBuf) -> ServeConfig {
     }
 }
 
-async fn start(tag: &str) -> (std::path::PathBuf, String, tokio::task::JoinHandle<()>) {
+fn start(tag: &str) -> (std::path::PathBuf, Client) {
     let model = temp_model(tag);
-    let (addr, handle) = bind_ephemeral(cfg(model.clone())).await.unwrap();
-    (model, format!("http://{addr}"), handle)
+    let client = Client::new(cfg(model.clone()));
+    (model, client)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_accepts_tools_tool_results_and_top_level_effort() {
-    let (model, base, handle) = start("tools").await;
+    let (model, client) = start("tools");
     let body = json!({
         "messages": [{"role": "user", "content": "run ls"}],
         "tools": [terminal_tool()],
@@ -665,7 +699,7 @@ async fn chat_accepts_tools_tool_results_and_top_level_effort() {
         "max_tokens": 4,
         "temperature": 0.0
     });
-    let resp = post_json(&format!("{base}/v1/chat/completions"), &body).await;
+    let resp = client.post_json("/v1/chat/completions", &body).await;
     assert_eq!(resp["object"], "chat.completion");
     assert_eq!(resp["choices"][0]["message"]["role"], "assistant");
     assert!(
@@ -692,76 +726,79 @@ async fn chat_accepts_tools_tool_results_and_top_level_effort() {
         "max_tokens": 4,
         "temperature": 0.0
     });
-    let resp = post_json(&format!("{base}/v1/chat/completions"), &follow).await;
+    let resp = client.post_json("/v1/chat/completions", &follow).await;
     assert_eq!(resp["object"], "chat.completion");
 
-    let (status, err) = post_status(
-        &format!("{base}/v1/chat/completions"),
-        &json!({
-            "messages": [{"role": "user", "content": "ab"}],
-            "reasoning_effort": "unknown",
-            "max_tokens": 1
-        }),
-    )
-    .await;
+    let (status, err) = client
+        .post_status(
+            "/v1/chat/completions",
+            &json!({
+                "messages": [{"role": "user", "content": "ab"}],
+                "reasoning_effort": "unknown",
+                "max_tokens": 1
+            }),
+        )
+        .await;
     assert_eq!(status, 400);
     assert!(err["error"]["message"]
         .as_str()
         .unwrap()
         .contains("reasoning_effort"));
 
-    let (status, err) = post_status(
-        &format!("{base}/v1/chat/completions"),
-        &json!({
-            "messages": [{"role": "user", "content": "ab"}],
-            "tools": [terminal_tool()],
-            "tool_choice": {"type": "function", "function": {"name": "missing"}},
-            "max_tokens": 1
-        }),
-    )
-    .await;
+    let (status, err) = client
+        .post_status(
+            "/v1/chat/completions",
+            &json!({
+                "messages": [{"role": "user", "content": "ab"}],
+                "tools": [terminal_tool()],
+                "tool_choice": {"type": "function", "function": {"name": "missing"}},
+                "max_tokens": 1
+            }),
+        )
+        .await;
     assert_eq!(status, 400);
     assert!(err["error"]["message"]
         .as_str()
         .unwrap()
         .contains("missing"));
 
-    let (status, err) = post_status(
-        &format!("{base}/v1/chat/completions"),
-        &json!({
-            "messages": [{"role": "user", "content": "ab"}],
-            "tools": [terminal_tool()],
-            "tool_choice": "required",
-            "max_tokens": 2,
-            "temperature": 0.0
-        }),
-    )
-    .await;
+    let (status, err) = client
+        .post_status(
+            "/v1/chat/completions",
+            &json!({
+                "messages": [{"role": "user", "content": "ab"}],
+                "tools": [terminal_tool()],
+                "tool_choice": "required",
+                "max_tokens": 2,
+                "temperature": 0.0
+            }),
+        )
+        .await;
     assert_eq!(status, 500);
     assert_eq!(err["error"]["type"], "server_error");
 
-    let stream = post_text(
-        &format!("{base}/v1/chat/completions"),
-        &json!({
-            "messages": [{"role": "user", "content": "ab"}],
-            "tools": [terminal_tool()],
-            "tool_choice": "required",
-            "max_tokens": 2,
-            "temperature": 0.0,
-            "stream": true
-        }),
-    )
-    .await;
+    let stream = client
+        .post_text(
+            "/v1/chat/completions",
+            &json!({
+                "messages": [{"role": "user", "content": "ab"}],
+                "tools": [terminal_tool()],
+                "tool_choice": "required",
+                "max_tokens": 2,
+                "temperature": 0.0,
+                "stream": true
+            }),
+        )
+        .await;
     assert!(stream.contains("server_error"), "{stream}");
     assert!(stream.contains("data: [DONE]"), "{stream}");
 
-    handle.abort();
     let _ = std::fs::remove_file(model);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chat_streaming_still_completes_with_tools_and_effort() {
-    let (model, base, handle) = start("stream-tools").await;
+    let (model, client) = start("stream-tools");
     let body = json!({
         "messages": [{"role": "user", "content": "ab"}],
         "tools": [terminal_tool()],
@@ -769,75 +806,531 @@ async fn chat_streaming_still_completes_with_tools_and_effort() {
         "max_tokens": 3,
         "stream": true
     });
-    let text = post_text(&format!("{base}/v1/chat/completions"), &body).await;
+    let text = client.post_text("/v1/chat/completions", &body).await;
     assert!(text.contains("data: "));
     assert!(text.contains("data: [DONE]"));
     assert!(text.contains("chat.completion.chunk"));
-    handle.abort();
     let _ = std::fs::remove_file(model);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_completions_are_unchanged_by_chat_tool_support() {
-    let (model, base, handle) = start("raw").await;
-    let ok = post_json(
-        &format!("{base}/v1/completions"),
-        &json!({"prompt": "ab", "max_tokens": 3, "temperature": 0.0}),
-    )
-    .await;
+    let (model, client) = start("raw");
+    let ok = client
+        .post_json(
+            "/v1/completions",
+            &json!({"prompt": "ab", "max_tokens": 3, "temperature": 0.0}),
+        )
+        .await;
     assert_eq!(ok["object"], "text_completion");
     assert!(ok["choices"][0]["text"].is_string());
-    handle.abort();
     let _ = std::fs::remove_file(model);
 }
 
-async fn post_status(url: &str, body: &Value) -> (u16, Value) {
-    let (status, text) = post_raw(url, &body.to_string()).await;
-    let v = serde_json::from_str(&text).unwrap_or(Value::Null);
-    (status, v)
+// Keep inference and HTTP serialization real. Give the CPU fixture a
+// deterministic greedy path from the final ']' of [/INST] to EOS. Each
+// transition uses one distinct residual dimension in the embedding/head.
+fn scripted_model(path: &std::path::Path, controls: bool, preamble: bool) {
+    use redpyre_formats::{writer::GgufWriter, GgufFile, GgufValue};
+    let src = GgufFile::from_bytes(&std::fs::read(path).unwrap()).unwrap();
+    let mut w = GgufWriter::new();
+    let pieces = [
+        ("[THINK]", true),
+        ("plan[/THINK][TOOL_CALLS]f[ARGS]{}", false),
+        ("[/THINK]", true),
+        ("[TOOL_CALLS]", true),
+        ("[ARGS]", true),
+        ("{\"x\":\"", false),
+        ("\"}", false),
+        ("Let me check.", false),
+    ];
+    for (key, val) in &src.metadata {
+        let mut val = val.clone();
+        if let GgufValue::Array(items) = &mut val {
+            for (i, &(piece, special)) in pieces.iter().enumerate() {
+                // Replace unused non-ASCII byte slots in this ASCII prompt fixture.
+                match key.as_str() {
+                    "tokenizer.ggml.tokens" => items[240 + i] = GgufValue::String(piece.into()),
+                    "tokenizer.ggml.token_type" if controls && special => {
+                        items[240 + i] = GgufValue::I32(3)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        w.add_meta(key, val);
+    }
+    let byte = |b: u8| 3 + usize::from(b);
+    let mut path_ids = vec![
+        byte(b']'),
+        240,
+        241,
+        242,
+        243,
+        byte(b'f'),
+        244,
+        245,
+        byte(0xc3),
+        byte(0xa9),
+        246,
+        2,
+    ];
+    if preamble {
+        path_ids.insert(4, 247);
+    }
+    for t in &src.tensors {
+        let data = if matches!(t.name.as_str(), "token_embd.weight" | "output.weight") {
+            let width = t.dims[0] as usize;
+            let mut vals = vec![0.; width * t.dims[1] as usize];
+            for (i, pair) in path_ids.windows(2).enumerate() {
+                let row = pair[usize::from(t.name == "output.weight")];
+                vals[row * width + i] = 100.;
+            }
+            redpyre_formats::quant::quantize_q8_0(&vals).unwrap()
+        } else {
+            src.tensor_data(t).unwrap().to_vec()
+        };
+        w.add_tensor(&t.name, t.dims.clone(), t.dtype, data);
+    }
+    std::fs::write(path, w.to_bytes().unwrap()).unwrap();
 }
 
-async fn post_json(url: &str, body: &Value) -> Value {
-    let (status, text) = post_raw(url, &body.to_string()).await;
-    assert_eq!(status, 200, "{text}");
-    serde_json::from_str(&text).unwrap()
+fn simple_tool(name: &str) -> Value {
+    json!({"type":"function","function":{"name":name}})
 }
 
-async fn post_text(url: &str, body: &Value) -> String {
-    let (status, text) = post_raw(url, &body.to_string()).await;
-    assert_eq!(status, 200, "{text}");
-    text
+const CHAT: &str = "/v1/chat/completions";
+
+async fn compare_http(client: &Client, mut body: Value) -> Value {
+    let response = client.post_json(CHAT, &body).await;
+    let choice = &response["choices"][0];
+    let mut message = choice["message"].clone();
+    body["stream"] = json!(true);
+    let stream = client.post_text(CHAT, &body).await;
+    let mut reconstructed = json!({"content": null});
+    let mut finish = Value::Null;
+    let mut calls = vec![];
+    assert!(stream.ends_with("data: [DONE]\n\n"));
+    for event in stream.split("\n\n").take_while(|e| *e != "data: [DONE]") {
+        let chunk: Value = serde_json::from_str(event.strip_prefix("data: ").unwrap()).unwrap();
+        assert!(chunk.get("error").is_none(), "{stream}");
+        let part = &chunk["choices"][0];
+        let delta = &part["delta"];
+        if !part["finish_reason"].is_null() {
+            finish = part["finish_reason"].clone();
+        }
+        for key in ["role", "content", "reasoning_content"] {
+            if let Some(piece) = delta[key].as_str() {
+                reconstructed[key] =
+                    json!(reconstructed[key].as_str().unwrap_or_default().to_owned() + piece);
+            }
+        }
+        if let Some(entries) = delta["tool_calls"].as_array() {
+            for entry in entries {
+                let mut call = entry.clone();
+                assert_eq!(
+                    call.as_object_mut().unwrap().remove("index"),
+                    Some(json!(calls.len()))
+                );
+                let id = call["id"].as_str().unwrap();
+                assert!(id.starts_with("call_"));
+                let expected_id = &mut message["tool_calls"][calls.len()]["id"];
+                assert!(expected_id.as_str().unwrap().starts_with("call_"));
+                assert_ne!(id, expected_id.as_str().unwrap());
+                *expected_id = json!(id);
+                calls.push(call);
+            }
+        }
+    }
+    if !calls.is_empty() {
+        reconstructed["tool_calls"] = json!(calls);
+    }
+    assert_eq!(finish, choice["finish_reason"], "{stream}");
+    assert_eq!(reconstructed, message, "{stream}");
+    choice.clone()
 }
 
-async fn post_raw(url: &str, body: &str) -> (u16, String) {
-    let url = url.strip_prefix("http://").unwrap();
-    let (host, path) = url.split_once('/').unwrap();
-    let path = format!("/{path}");
-    let host = host.to_string();
-    let body = body.to_string();
-    tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Write};
-        use std::net::TcpStream;
-        let mut stream = TcpStream::connect(&host).unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
-            .unwrap();
-        let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
+#[tokio::test]
+async fn native_call_http_matches_sse_with_split_utf8_and_literal_reasoning_markers() {
+    let model = temp_model("native");
+    scripted_model(&model, true, false);
+    let client = Client::new(cfg(model.clone()));
+    let mut body = json!({
+        "messages":[{"role":"user","content":"hi"}],
+        "tools":[simple_tool("f")], "tool_choice":"required",
+        "max_tokens":12, "stop":["unused-stop"]
+    });
+    let choice = compare_http(&client, body.clone()).await;
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let message = &choice["message"];
+    assert_eq!(
+        message["reasoning_content"],
+        "plan[/THINK][TOOL_CALLS]f[ARGS]{}"
+    );
+    assert_eq!(message["tool_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        message["tool_calls"][0]["function"],
+        json!({"name":"f","arguments":"{\"x\":\"é\"}"})
+    );
+    assert!(message["content"].is_null());
+
+    body["max_tokens"] = json!(7);
+    for choice in [json!("required"), simple_tool("f")] {
+        body["tool_choice"] = choice;
+        let partial = compare_http(&client, body.clone()).await;
+        assert_eq!(partial["finish_reason"], "length");
+        assert_eq!(
+            partial["message"]["content"],
+            "[TOOL_CALLS]f[ARGS]{\"x\":\""
         );
-        stream.write_all(req.as_bytes()).unwrap();
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).unwrap();
-        let text = String::from_utf8_lossy(&buf);
-        let status = text
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-        (status, body)
-    })
-    .await
-    .unwrap()
+        assert!(partial["message"].get("tool_calls").is_none());
+    }
+    body["max_tokens"] = json!(12);
+    body["tools"] = json!([simple_tool("g")]);
+    body["tool_choice"] = json!("auto");
+    let rejected = compare_http(&client, body.clone()).await;
+    assert!(rejected["message"].get("tool_calls").is_none());
+    assert_eq!(
+        rejected["message"]["content"],
+        "[TOOL_CALLS]f[ARGS]{\"x\":\"é\"}"
+    );
+    body["tool_choice"] = json!("required");
+    assert_eq!(client.post_status(CHAT, &body).await.0, 500);
+    body["stream"] = json!(true);
+    let stream = client.post_text(CHAT, &body).await;
+    assert!(stream.contains("server_error"));
+    assert!(!stream.contains("\"tool_calls\""));
+    let _ = std::fs::remove_file(model);
+}
+
+#[tokio::test]
+async fn native_call_after_preamble_matches_sse_and_json() {
+    let model = temp_model("preamble");
+    scripted_model(&model, true, true);
+    let client = Client::new(cfg(model.clone()));
+    let body = json!({
+        "messages":[{"role":"user","content":"hi"}],
+        "tools":[simple_tool("f")], "max_tokens":12, "stop":["unused-stop"]
+    });
+    let choice = compare_http(&client, body).await;
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    let message = &choice["message"];
+    assert_eq!(message["content"], "Let me check.");
+    assert_eq!(
+        message["reasoning_content"],
+        "plan[/THINK][TOOL_CALLS]f[ARGS]{}"
+    );
+    assert_eq!(message["tool_calls"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        message["tool_calls"][0]["function"],
+        json!({"name":"f","arguments":"{\"x\":\"é\"}"})
+    );
+    let _ = std::fs::remove_file(model);
+}
+
+#[tokio::test]
+async fn ordinary_tokens_spelling_native_markers_stay_literal() {
+    let model = temp_model("literal");
+    scripted_model(&model, false, true);
+    let client = Client::new(cfg(model.clone()));
+    let body = json!({
+        "messages":[{"role":"user","content":"hi"}],
+        "tools":[simple_tool("f")],"max_tokens":12
+    });
+    let choice = compare_http(&client, body).await;
+    assert_eq!(
+        choice["message"],
+        json!({"role":"assistant",
+        "content":"[THINK]plan[/THINK][TOOL_CALLS]f[ARGS]{}[/THINK]Let me check.[TOOL_CALLS]f[ARGS]{\"x\":\"é\"}"})
+    );
+    let _ = std::fs::remove_file(model);
+}
+
+fn every_split(parser: ChatOutputParser, input: &str, finish: &str) -> ParsedChatOutput {
+    // Cloning before the first push holds the per-response ID prefix fixed.
+    let mut whole = parser.clone();
+    whole.push(input);
+    let expected = whole.finish(finish).parsed;
+    for split in (0..=input.len()).filter(|&i| input.is_char_boundary(i)) {
+        let mut streamed = parser.clone();
+        let a = streamed.push(&input[..split]);
+        let b = streamed.push(&input[split..]);
+        let end = streamed.finish(finish);
+        assert_eq!(end.parsed, expected, "{split} in {input}");
+        let mut content = String::new();
+        let mut reasoning = String::new();
+        let mut calls = vec![];
+        for delta in [a, b, end.delta] {
+            content.push_str(delta.content.as_deref().unwrap_or(""));
+            reasoning.push_str(delta.reasoning_content.as_deref().unwrap_or(""));
+            for d in delta.tool_calls {
+                assert_eq!(d.index, calls.len());
+                calls.push(redpyre_core::chat::ParsedToolCall {
+                    id: d.id.unwrap(),
+                    name: d.name.unwrap(),
+                    arguments: d.arguments.unwrap(),
+                });
+            }
+        }
+        assert_eq!(calls, expected.tool_calls, "{split} in {input}");
+        assert_eq!(content, expected.content, "{split} in {input}");
+        assert_eq!(
+            reasoning,
+            expected.reasoning_content.as_deref().unwrap_or_default()
+        );
+    }
+    expected
+}
+
+#[test]
+fn malformed_fields_never_create_calls_at_any_split() {
+    for bad in [
+        "[TOOL_CALLS]f",
+        "[TOOL_CALLS]f{}",
+        "[TOOL_CALLS][ARGS]{}",
+        "[TOOL_CALLS]  [ARGS]{}",
+        "[TOOL_CALLS]f[ARGS]",
+        "[TOOL_CALLS]f[ARGS]  ",
+        "[TOOL_CALLS]f[ARGS]null",
+        "[TOOL_CALLS]f[ARGS][]",
+        "[TOOL_CALLS]f[ARGS]{invalid}",
+        "[TOOL_CALLS]f[ARGS]{}{}",
+        "[TOOL_CALLS]f[ARGS]{} trailing prose",
+        "[TOOL_CALLS]f[ARGS]{\"x\":\"unfinished [TOOL_CALLS]g[ARGS]{}",
+        "[TOOL_CALLS]f[ARGS][ARGS]{}",
+    ] {
+        let parsed = every_split(ChatOutputParser::new(true), bad, "stop");
+        assert_eq!(parsed.content, bad);
+        assert!(parsed.tool_calls.is_empty());
+    }
+    let mixed = every_split(
+        ChatOutputParser::new(true),
+        "[TOOL_CALLS]f[TOOL_CALLS]g[ARGS]{}",
+        "stop",
+    );
+    assert_eq!(mixed.content, "[TOOL_CALLS]f");
+    assert_eq!(mixed.tool_calls.len(), 1);
+    assert_eq!(mixed.tool_calls[0].name, "g");
+    let partial = every_split(
+        ChatOutputParser::new(true),
+        "[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]g[ARGS]{\"x\":",
+        "length",
+    );
+    assert_eq!(partial.tool_calls.len(), 1);
+    assert_eq!(partial.finish_reason, "length");
+    assert_eq!(partial.content, "[TOOL_CALLS]g[ARGS]{\"x\":");
+}
+
+#[test]
+fn reasoning_parallel_calls_and_literal_examples_at_every_split() {
+    let call = "[TOOL_CALLS]f[ARGS]{}";
+    for (input, reasoning, content) in [
+        (
+            format!("[THINK]a[/THINK]answer[THINK]{call}[/THINK]"),
+            format!("a{call}"),
+            "answer",
+        ),
+        (format!("\n[THINK]{call}[/THINK]"), call.to_owned(), "\n"),
+        (
+            format!("[THINK]a[/THINK] [THINK]{call}[/THINK]ok"),
+            format!("a{call}"),
+            " ok",
+        ),
+        (
+            format!("[THINK]a[THINK]b[/THINK]{call}"),
+            format!("ab{call}"),
+            "",
+        ),
+    ] {
+        let parsed = every_split(ChatOutputParser::new(true), &input, "stop");
+        assert!(parsed.tool_calls.is_empty());
+        assert_eq!(parsed.reasoning_content, Some(reasoning));
+        assert_eq!(parsed.content, content);
+    }
+    for example in [
+        format!("Use {call} for a call"),
+        format!("{call} is an example, as is {call}"),
+        format!("[TOOL_CALLS]f[ARGS]{{\"example\": {call}"),
+        format!("[TOOL_CALLS] starts a call, for example {call}"),
+        format!("```text\n{call}\n```"),
+        format!("Example: [THINK]x[/THINK] {call}"),
+        format!("{{\"example\":\"{call}\"}}"),
+    ] {
+        let parsed = every_split(ChatOutputParser::new(true), &example, "stop");
+        assert_eq!(parsed.content, example);
+        assert!(parsed.tool_calls.is_empty());
+    }
+    assert_eq!(
+        every_split(ChatOutputParser::new(false), call, "stop").content,
+        call
+    );
+    let args = r#"{"a":["é\"[TOOL_CALLS]f[ARGS]{}",{"b":"[THINK]"}]}"#;
+    let input = format!("[THINK]x[/THINK][TOOL_CALLS]g[ARGS]{args}{call}");
+    let parsed = every_split(ChatOutputParser::new(true), &input, "stop");
+    assert_eq!(parsed.tool_calls.len(), 2);
+    assert_eq!(parsed.tool_calls[0].arguments, args);
+    assert_ne!(parsed.tool_calls[0].id, parsed.tool_calls[1].id);
+}
+
+#[test]
+fn only_offered_objects_satisfy_policy_at_every_split() {
+    let mut kwargs = kwargs_with_tools(vec![simple_tool("f")]);
+    for choice in [
+        ToolChoice::Auto,
+        ToolChoice::Required,
+        ToolChoice::Named("f".into()),
+    ] {
+        kwargs.tool_choice = choice;
+        for bad in [
+            "[TOOL_CALLS]g[ARGS][]",
+            "[TOOL_CALLS]g[ARGS]{}",
+            "[TOOL_CALLS]f[ARGS][]",
+            "[TOOL_CALLS][ARGS]{}",
+        ] {
+            let mut parsed = every_split(parser_for_kwargs(true, &kwargs), bad, "stop");
+            assert!(parsed.tool_calls.is_empty());
+            assert_eq!(parsed.content, bad);
+            assert_eq!(
+                constrain_parsed_tools(&mut parsed, &kwargs).is_ok(),
+                kwargs.tool_choice == ToolChoice::Auto
+            );
+        }
+        for input in ["[TOOL_CALLS]f[ARGS]{", "Sure.\n[TOOL_CALLS]f[ARGS]{"] {
+            let mut partial = every_split(parser_for_kwargs(true, &kwargs), input, "length");
+            constrain_parsed_tools(&mut partial, &kwargs).unwrap();
+            assert_eq!(partial.finish_reason, "length");
+            assert_eq!(partial.content, input);
+            assert!(partial.tool_calls.is_empty());
+        }
+        let mut forged = parse_chat_output("[TOOL_CALLS]f[ARGS]{}[TOOL_CALLS]g[ARGS]{}", true);
+        forged.tool_calls[0].arguments = "[]".into();
+        assert_eq!(
+            constrain_parsed_tools(&mut forged, &kwargs).is_ok(),
+            kwargs.tool_choice == ToolChoice::Auto
+        );
+        assert!(forged.tool_calls.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn invalid_tools_choices_budgets_and_effort_fail_before_streaming() {
+    let (model, client) = start("validation");
+    for extra in [
+        json!({"tools":[null],"tool_choice":"required"}),
+        json!({"tools":[{"type":"function","function":{}}]}),
+        json!({"tools":[simple_tool(" ")]}),
+        json!({"tools":[simple_tool("f"),simple_tool("f")]}),
+        json!({"tools":[{"type":"function","function":{"name":"f","parameters":[]}}]}),
+        json!({"tools":[{"type":"custom","function":{"name":"f"}}]}),
+        json!({"tool_choice":{"type":"custom","function":{"name":"f"}}}),
+        json!({"tool_choice":"required","max_tokens":0}),
+        json!({"tool_choice":simple_tool("f"),"max_completion_tokens":0}),
+        json!({"chat_template_kwargs":{"reasoning_effort":42}}),
+        json!({"reasoning_effort":false}),
+        json!({"chat_template_kwargs":{"reasoning_effort":"unknown","enable_thinking":false}}),
+    ] {
+        let mut body = json!({"messages":[{"role":"user","content":"hi"}],
+            "tools":[simple_tool("f")],"max_tokens":1,"stream":true});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, err) = client.post_status(CHAT, &body).await;
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(err["error"]["type"], "invalid_request_error");
+        if extra.get("chat_template_kwargs").is_some() || extra.get("reasoning_effort").is_some() {
+            assert!(err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("reasoning_effort"));
+        }
+    }
+    let error = map_reasoning_effort("unknown").unwrap_err().to_string();
+    for value in [
+        "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    ] {
+        assert!(error.contains(value));
+    }
+    let _ = std::fs::remove_file(model);
+}
+
+#[test]
+fn hermes_history_with_multiple_tool_rounds_and_parallel_results() {
+    let messages = parse_messages(&json!([
+        {"role":"system","content":"Be brief."},
+        {"role":"user","content":"Check the files."},
+        {"role":"assistant","content":"Let me check.","reasoning_content":"plan","tool_calls":[
+            {"id":"call_a","type":"function","function":{"name":"terminal","arguments":"{\"command\":\"ls\"}"}},
+            {"id":"call_b","type":"function","function":{"name":"terminal","arguments":"{\"command\":\"pwd\"}"}}
+        ]},
+        {"role":"tool","tool_call_id":"call_b","name":"terminal","content":"/tmp"},
+        {"role":"tool","tool_call_id":"call_a","name":"terminal","content":"notes"},
+        {"role":"assistant","content":null,"tool_calls":[
+            {"id":"call_c","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"notes\"}"}}
+        ]},
+        {"role":"tool","tool_call_id":"call_c","name":"read_file","content":"done"},
+        {"role":"assistant","content":"All done."},
+        {"role":"user","content":"What next?"}
+    ])).unwrap();
+    let kwargs = kwargs_with_tools(vec![terminal_tool(), simple_tool("read_file")]);
+    let path = temp_model("hermes-history");
+    let model = redpyre_core::LoadedModel::load(&path).unwrap();
+    let tok = &model.tokenizer;
+    let ids = encode_nemochonk_chat(tok, &messages, &kwargs).unwrap();
+    for prompt in [
+        render_nemochonk_chat(&messages, &kwargs, "</s>").unwrap(),
+        tok.decode_with_specials(&ids, true),
+    ] {
+        assert!(prompt.contains("[THINK]plan[/THINK]Let me check.[TOOL_CALLS]terminal"));
+        assert!(
+            prompt.contains("[TOOL_RESULTS]notes[/TOOL_RESULTS][TOOL_RESULTS]/tmp[/TOOL_RESULTS]")
+        );
+        assert!(prompt.contains("[TOOL_RESULTS]done[/TOOL_RESULTS]All done."));
+        assert_eq!(prompt.matches("[TOOL_RESULTS]").count(), 3);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn tool_results_must_match_the_preceding_assistant_calls_once() {
+    let call = json!({"id":"a","type":"function","function":{"name":"f","arguments":"{}"}});
+    let assistant = json!({"role":"assistant","tool_calls":[call]});
+    let result = json!({"role":"tool","tool_call_id":"a","content":"ok"});
+    for messages in [
+        json!([result]),
+        json!([assistant,{"role":"tool","content":"missing id"}]),
+        json!([assistant,{"role":"tool","tool_call_id":"b"}]),
+        json!([assistant, result, result]),
+        json!([assistant,result,{"role":"user","content":"next"},result]),
+        json!([{"role":"assistant","tool_calls":[call,call]},result]),
+        json!([{"role":"assistant","tool_calls":[{"function":{"name":"f"}}]},result]),
+        json!([{"role":"assistant","tool_calls":[call,{"id":"b","function":{"name":"g"}}]},result]),
+    ] {
+        assert!(parse_messages(&messages).is_err(), "{messages}");
+    }
+}
+
+#[tokio::test]
+async fn plain_chat_restores_part_spacing_and_ignores_effort_but_rejects_forced_calls() {
+    use redpyre_core::fixture::{write_tiny_gguf, TinySpec};
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("plain.gguf");
+    write_tiny_gguf(&model, &TinySpec::dense()).unwrap();
+    let client = Client::new(cfg(model));
+    let messages =
+        json!([{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]);
+    assert_eq!(
+        redpyre_core::chat::render_plain_chat(&parse_messages(&messages).unwrap()),
+        "user: a\n\nb"
+    );
+    let mut body = json!({"messages":[{"role":"user","content":"hello"}],
+        "reasoning_effort":"unknown","chat_template_kwargs":{"reasoning_effort":42},"max_tokens":1});
+    assert_eq!(
+        client.post_json(CHAT, &body).await["object"],
+        "chat.completion"
+    );
+    body["tools"] = json!([simple_tool("f")]);
+    for choice in [json!("required"), simple_tool("f")] {
+        body["tool_choice"] = choice;
+        assert_eq!(client.post_status(CHAT, &body).await.0, 400);
+    }
 }

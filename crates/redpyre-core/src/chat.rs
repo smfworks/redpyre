@@ -1,7 +1,10 @@
 //! NemoChonk / Mistral v15 chat rendering for OpenAI-style messages.
 
+use std::collections::HashSet;
+
 use serde_json::{json, Value};
 
+use crate::chat_output::{valid_arguments, valid_name};
 use crate::error_map::error_map;
 use crate::nemochonk::apply_chat_template;
 use crate::tokenizer::Tokenizer;
@@ -62,6 +65,10 @@ impl Default for ChatTemplateKwargs {
 
 /// Flatten OpenAI `content` that is either a string or an array of text parts.
 pub fn flatten_content(content: &Value) -> redpyre_hal::Result<String> {
+    flatten_parts(content, "")
+}
+
+fn flatten_parts(content: &Value, separator: &str) -> redpyre_hal::Result<String> {
     match content {
         Value::Null => Ok(String::new()),
         Value::String(s) => Ok(s.clone()),
@@ -73,6 +80,9 @@ pub fn flatten_content(content: &Value) -> redpyre_hal::Result<String> {
                     "text" => {
                         if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
                             if !t.is_empty() {
+                                if !out.is_empty() {
+                                    out.push_str(separator);
+                                }
                                 out.push_str(t);
                             }
                         }
@@ -110,14 +120,11 @@ pub fn parse_tool_choice(value: Option<&Value>) -> redpyre_hal::Result<ToolChoic
             "required" => Ok(ToolChoice::Required),
             other => Err(error_map(format!("unsupported tool_choice '{other}'"))),
         },
-        Some(Value::Object(map)) => {
-            let name = map
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(|v| v.as_str())
-                .or_else(|| map.get("name").and_then(|v| v.as_str()))
-                .ok_or_else(|| error_map("tool_choice object is missing function.name"))?;
-            Ok(ToolChoice::Named(name.to_string()))
+        Some(choice @ Value::Object(_)) => {
+            let name = tool_name(choice).ok_or_else(|| {
+                error_map("tool_choice must select a function with a valid function.name")
+            })?;
+            Ok(ToolChoice::Named(name.to_owned()))
         }
         Some(_) => Err(error_map("tool_choice must be a string or object")),
     }
@@ -126,7 +133,10 @@ pub fn parse_tool_choice(value: Option<&Value>) -> redpyre_hal::Result<ToolChoic
 pub fn parse_tools(value: Option<&Value>) -> redpyre_hal::Result<Vec<Value>> {
     match value {
         None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => Ok(items.clone()),
+        Some(Value::Array(items)) => {
+            validate_tools(items)?;
+            Ok(items.clone())
+        }
         Some(_) => Err(error_map("tools must be an array")),
     }
 }
@@ -142,12 +152,16 @@ fn parse_tool_calls(value: Option<&Value>) -> redpyre_hal::Result<Vec<ToolCall>>
         .as_array()
         .ok_or_else(|| error_map("tool_calls must be an array"))?;
     let mut out = Vec::with_capacity(arr.len());
-    for (i, call) in arr.iter().enumerate() {
+    for call in arr {
+        if call.get("type").is_some_and(|ty| ty != "function") {
+            return Err(error_map("unsupported tool call type"));
+        }
         let function = call.get("function").unwrap_or(call);
         let name = function
             .get("name")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| error_map("tool call is missing function.name"))?
+            .filter(|name| valid_name(name))
+            .ok_or_else(|| error_map("tool call needs a valid function.name"))?
             .to_string();
         let arguments = match function.get("arguments") {
             Some(Value::String(s)) if s.is_empty() => "{}".into(),
@@ -155,11 +169,15 @@ fn parse_tool_calls(value: Option<&Value>) -> redpyre_hal::Result<Vec<ToolCall>>
             Some(other) => tojson(other),
             None => "{}".into(),
         };
+        if !valid_arguments(&arguments) {
+            return Err(error_map("tool call arguments must be a JSON object"));
+        }
         let id = call
             .get("id")
             .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("call_{i}"));
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| error_map("tool call needs a nonempty id"))?
+            .to_owned();
         out.push(ToolCall {
             id,
             name,
@@ -208,7 +226,36 @@ pub fn parse_messages(messages: &Value) -> redpyre_hal::Result<Vec<ChatMessage>>
                 .map(ToOwned::to_owned),
         });
     }
+    validate_history(&out)?;
     Ok(out)
+}
+
+fn validate_history(messages: &[ChatMessage]) -> redpyre_hal::Result<()> {
+    let mut pending = HashSet::new();
+    let mut previous = "";
+    for msg in messages {
+        if msg.role == "tool" {
+            let id = msg
+                .tool_call_id
+                .as_deref()
+                .ok_or_else(|| error_map("tool result needs tool_call_id"))?;
+            if !pending.remove(id) {
+                return Err(error_map("unknown or duplicate tool_call_id"));
+            }
+        } else if !(previous == "assistant" && msg.role == "assistant") && !pending.is_empty() {
+            return Err(error_map("missing tool result for previous assistant call"));
+        }
+        for call in &msg.tool_calls {
+            if msg.role != "assistant" || !pending.insert(call.id.as_str()) {
+                return Err(error_map("tool calls need unique ids on an assistant turn"));
+            }
+        }
+        previous = &msg.role;
+    }
+    if previous == "tool" && !pending.is_empty() {
+        return Err(error_map("missing tool result for parallel call"));
+    }
+    Ok(())
 }
 
 /// Map OpenAI / Hermes effort labels onto NemoChonk's low / high / max.
@@ -218,7 +265,7 @@ pub fn map_reasoning_effort(value: &str) -> redpyre_hal::Result<&'static str> {
         "max" | "xhigh" | "ultra" => Ok("max"),
         "medium" | "high" => Ok("high"),
         other => Err(error_map(format!(
-            "reasoning_effort must be low, high or max (got '{other}')"
+            "reasoning_effort must be one of none, minimal, low, medium, high, xhigh, max, ultra (got '{other}')"
         ))),
     }
 }
@@ -231,16 +278,18 @@ pub fn resolve_reasoning_effort(
     top_level: Option<&str>,
     kwargs: &ChatTemplateKwargs,
 ) -> redpyre_hal::Result<String> {
-    if kwargs.enable_thinking == Some(false) {
-        return Ok("low".into());
+    let nested = kwargs
+        .reasoning_effort
+        .as_deref()
+        .map(map_reasoning_effort)
+        .transpose()?;
+    let top = top_level.map(map_reasoning_effort).transpose()?;
+    Ok(if kwargs.enable_thinking == Some(false) {
+        "low"
+    } else {
+        nested.or(top).unwrap_or("high")
     }
-    if let Some(effort) = kwargs.reasoning_effort.as_deref() {
-        return Ok(map_reasoning_effort(effort)?.into());
-    }
-    if let Some(effort) = top_level {
-        return Ok(map_reasoning_effort(effort)?.into());
-    }
-    Ok("high".into())
+    .into())
 }
 
 fn effort_from_kwargs(kwargs: &ChatTemplateKwargs) -> redpyre_hal::Result<String> {
@@ -304,6 +353,7 @@ fn write_tojson(value: &Value, out: &mut String) {
 }
 
 pub fn validate_tool_request(kwargs: &ChatTemplateKwargs) -> redpyre_hal::Result<()> {
+    validate_tools(&kwargs.tools)?;
     match &kwargs.tool_choice {
         ToolChoice::Required if kwargs.tools.is_empty() => {
             Err(error_map("tool_choice required needs at least one tool"))
@@ -312,7 +362,7 @@ pub fn validate_tool_request(kwargs: &ChatTemplateKwargs) -> redpyre_hal::Result
             if kwargs
                 .tools
                 .iter()
-                .any(|tool| tool_name(tool).as_deref() == Some(name.as_str()))
+                .any(|tool| tool_name(tool) == Some(name.as_str()))
             {
                 Ok(())
             } else {
@@ -325,33 +375,58 @@ pub fn validate_tool_request(kwargs: &ChatTemplateKwargs) -> redpyre_hal::Result
     }
 }
 
-fn selected_tools(kwargs: &ChatTemplateKwargs) -> Vec<Value> {
+fn selected_tools(kwargs: &ChatTemplateKwargs) -> &[Value] {
     match &kwargs.tool_choice {
-        ToolChoice::None => Vec::new(),
+        ToolChoice::None => &[],
         ToolChoice::Named(name) => kwargs
             .tools
             .iter()
-            .filter(|tool| tool_name(tool).as_deref() == Some(name.as_str()))
-            .cloned()
-            .collect(),
-        ToolChoice::Auto | ToolChoice::Required => kwargs.tools.clone(),
+            .find(|tool| tool_name(tool) == Some(name.as_str()))
+            .map(std::slice::from_ref)
+            .unwrap_or_default(),
+        ToolChoice::Auto | ToolChoice::Required => &kwargs.tools,
     }
 }
 
-fn tool_name(tool: &Value) -> Option<String> {
-    tool.get("function")
-        .and_then(|f| f.get("name"))
-        .and_then(|v| v.as_str())
-        .or_else(|| tool.get("name").and_then(|v| v.as_str()))
-        .map(ToOwned::to_owned)
+fn tool_name(tool: &Value) -> Option<&str> {
+    if tool.get("type")? != "function" {
+        return None;
+    }
+    tool.get("function")?
+        .get("name")?
+        .as_str()
+        .filter(|name| valid_name(name))
+}
+
+fn validate_tools(tools: &[Value]) -> redpyre_hal::Result<()> {
+    let mut names = HashSet::new();
+    for tool in tools {
+        let name = tool_name(tool).ok_or_else(|| {
+            error_map("tools must specify type function and a valid function.name")
+        })?;
+        if !names.insert(name) {
+            return Err(error_map("duplicate tool name"));
+        }
+        let function = &tool["function"];
+        if function.get("description").is_some_and(|v| !v.is_string())
+            || function
+                .get("parameters")
+                .is_some_and(|v| !v.is_object() || v.get("type").is_some_and(|ty| ty != "object"))
+        {
+            return Err(error_map(
+                "function description must be a string and parameters an object schema",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn normalize_tool(tool: &Value) -> Value {
-    let function = tool.get("function").unwrap_or(tool);
+    let function = &tool["function"];
     json!({
         "type": "function",
         "function": {
-            "name": function.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            "name": function["name"],
             "description": function.get("description").and_then(|v| v.as_str()).unwrap_or(""),
             "parameters": function.get("parameters").cloned().unwrap_or_else(|| json!({})),
         }
@@ -393,22 +468,15 @@ fn ordered_tool_results<'a>(
     results: &'a [ChatMessage],
     calls: &[ToolCall],
 ) -> Vec<&'a ChatMessage> {
-    let mut ordered = Vec::new();
-    let mut used = vec![false; results.len()];
-    for call in calls {
-        for (i, result) in results.iter().enumerate() {
-            if !used[i] && result.tool_call_id.as_deref() == Some(call.id.as_str()) {
-                ordered.push(result);
-                used[i] = true;
-            }
-        }
-    }
-    for (i, result) in results.iter().enumerate() {
-        if !used[i] {
-            ordered.push(result);
-        }
-    }
-    ordered
+    // History validation guarantees a one-to-one match for a result run.
+    calls
+        .iter()
+        .filter_map(|call| {
+            results
+                .iter()
+                .find(|result| result.tool_call_id.as_deref() == Some(call.id.as_str()))
+        })
+        .collect()
 }
 
 fn emit_tool_results_text(results: &[ChatMessage], calls: &[ToolCall]) -> String {
@@ -467,6 +535,8 @@ pub fn render_nemochonk_chat(
     kwargs: &ChatTemplateKwargs,
     eos_token: &str,
 ) -> redpyre_hal::Result<String> {
+    validate_tool_request(kwargs)?;
+    validate_history(messages)?;
     if messages.len() == 1
         && messages[0].role == "user"
         && kwargs.reasoning_effort.is_none()
@@ -476,7 +546,6 @@ pub fn render_nemochonk_chat(
         return Ok(apply_chat_template(&messages[0].content, "high"));
     }
     let effort = effort_from_kwargs(kwargs)?;
-    validate_tool_request(kwargs)?;
     let tools_block = render_available_tools(kwargs);
     let mut out = String::new();
     let mut first_user = true;
@@ -679,6 +748,7 @@ pub fn encode_nemochonk_chat(
     }
     let effort = effort_from_kwargs(kwargs)?;
     validate_tool_request(kwargs)?;
+    validate_history(messages)?;
     let mut first_user = true;
     let mut last_calls: Vec<ToolCall> = Vec::new();
     let mut i = 0;
@@ -773,7 +843,12 @@ pub fn render_plain_chat(messages: &[ChatMessage]) -> String {
         }
         out.push_str(&m.role);
         out.push_str(": ");
-        out.push_str(&m.content);
+        if let Some(parts @ Value::Array(_)) = &m.content_value {
+            let content = flatten_parts(parts, "\n\n");
+            out.push_str(content.as_deref().unwrap_or(&m.content));
+        } else {
+            out.push_str(&m.content);
+        }
         if !m.tool_calls.is_empty() {
             out.push_str(&emit_tool_calls_text(&m.tool_calls));
         }
@@ -783,7 +858,7 @@ pub fn render_plain_chat(messages: &[ChatMessage]) -> String {
 
 /// Whether generated chat text should be parsed for native tool calls.
 pub fn should_parse_tool_calls(kwargs: &ChatTemplateKwargs) -> bool {
-    kwargs.tool_choice != ToolChoice::None && !selected_tools(kwargs).is_empty()
+    !selected_tools(kwargs).is_empty()
 }
 
 /// Apply `tool_choice` and `parallel_tool_calls` to a parsed generation.
@@ -791,14 +866,30 @@ pub fn constrain_parsed_tools(
     parsed: &mut ParsedChatOutput,
     kwargs: &ChatTemplateKwargs,
 ) -> redpyre_hal::Result<()> {
-    if let ToolChoice::Named(name) = &kwargs.tool_choice {
-        parsed.tool_calls.retain(|call| call.name == *name);
-    }
-    if !kwargs.parallel_tool_calls && parsed.tool_calls.len() > 1 {
+    let selected = selected_tools(kwargs);
+    parsed.tool_calls.retain(|call| {
+        valid_arguments(&call.arguments)
+            && selected
+                .iter()
+                .any(|tool| tool_name(tool) == Some(&call.name))
+    });
+    if !kwargs.parallel_tool_calls {
         parsed.tool_calls.truncate(1);
     }
-    for (i, call) in parsed.tool_calls.iter_mut().enumerate() {
-        call.id = format!("call_{i}");
+    let partial =
+        parsed.finish_reason == "length" && crate::chat_output::partial_call_text(&parsed.content);
+    enforce_tool_choice(parsed, kwargs, partial)
+}
+
+/// The server already filtered calls before emission. Use the actual parser
+/// state here so a literal marker spelling cannot bypass required choice.
+pub(crate) fn enforce_tool_choice(
+    parsed: &mut ParsedChatOutput,
+    kwargs: &ChatTemplateKwargs,
+    partial: bool,
+) -> redpyre_hal::Result<()> {
+    if partial && parsed.finish_reason == "length" {
+        return Ok(());
     }
     if parsed.tool_calls.is_empty() {
         if parsed.finish_reason == "tool_calls" {
@@ -828,5 +919,17 @@ pub fn parser_for_kwargs(parse_tools: bool, kwargs: &ChatTemplateKwargs) -> Chat
         ToolChoice::Named(name) => Some(name.clone()),
         ToolChoice::Auto | ToolChoice::None | ToolChoice::Required => None,
     };
-    ChatOutputParser::with_policy(parse_tools, allowed, kwargs.parallel_tool_calls)
+    ChatOutputParser::with_policy(
+        parse_tools && should_parse_tool_calls(kwargs),
+        allowed,
+        kwargs.parallel_tool_calls,
+    )
+    .with_offered(
+        kwargs
+            .tools
+            .iter()
+            .filter_map(tool_name)
+            .map(str::to_owned)
+            .collect(),
+    )
 }

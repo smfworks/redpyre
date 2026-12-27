@@ -147,6 +147,26 @@ impl SpeculativeEngine {
     where
         F: FnMut(u32, &str) -> Result<bool>,
     {
+        self.decode_with_controls(logits, max_tokens, sample, |id, text, _, _| {
+            on_token(id, text)
+        })
+    }
+
+    pub(crate) fn decode_with_controls<F>(
+        &mut self,
+        logits: Vec<f32>,
+        max_tokens: usize,
+        sample: SampleParams,
+        mut emit: F,
+    ) -> Result<Vec<u32>>
+    where
+        F: FnMut(u32, &str, Option<&str>, bool) -> Result<bool>,
+    {
+        let mut decoder = crate::tokenizer::GenerationDecoder::default();
+        let mut on_token = |tok: &crate::Tokenizer, id, count| {
+            let (text, valid) = decoder.push(tok, id, count == max_tokens || tok.is_stop(id));
+            emit(id, &text, tok.control_piece(id), valid)
+        };
         let mut sampler = Sampler::new(sample.clone());
         let mut generated = Vec::new();
         let mut logits = logits;
@@ -155,8 +175,7 @@ impl SpeculativeEngine {
                 let next = sampler.sample(&logits);
                 generated.push(next);
                 let stop = self.runtime.model.tokenizer.is_stop(next);
-                let piece = self.runtime.model.tokenizer.decode_generation(&[next]);
-                if !on_token(next, &piece)? || stop {
+                if !on_token(&self.runtime.model.tokenizer, next, generated.len())? || stop {
                     break;
                 }
                 if generated.len() >= max_tokens {
@@ -171,8 +190,10 @@ impl SpeculativeEngine {
         while generated.len() < max_tokens {
             generated.push(pending);
             let stop = self.runtime.model.tokenizer.is_stop(pending);
-            let piece = self.runtime.model.tokenizer.decode_generation(&[pending]);
-            if !on_token(pending, &piece)? || stop || generated.len() >= max_tokens {
+            if !on_token(&self.runtime.model.tokenizer, pending, generated.len())?
+                || stop
+                || generated.len() >= max_tokens
+            {
                 break;
             }
 
@@ -215,8 +236,7 @@ impl SpeculativeEngine {
                 }
                 generated.push(*tok);
                 let stop = self.runtime.model.tokenizer.is_stop(*tok);
-                let piece = self.runtime.model.tokenizer.decode_generation(&[*tok]);
-                if !on_token(*tok, &piece)? || stop {
+                if !on_token(&self.runtime.model.tokenizer, *tok, generated.len())? || stop {
                     return Ok(generated);
                 }
             }

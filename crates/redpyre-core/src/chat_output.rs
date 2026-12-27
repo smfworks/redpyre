@@ -43,38 +43,91 @@ pub struct FinishedChatOutput {
     pub parsed: ParsedChatOutput,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum State {
-    Start,
-    Reasoning,
-    Content,
-    ToolName,
-    ToolArgs,
+/// A candidate is held until the next control or end of generation. This
+/// lets serde check the *whole* argument field, including trailing garbage.
+#[derive(Debug, Clone, Default)]
+struct Candidate {
+    raw: String,
+    args_at: Option<usize>,
+    invalid_utf8: bool,
+    quoted: bool,
+    escaped: bool,
+}
+
+impl Candidate {
+    fn text(&mut self, text: &str) {
+        self.raw.push_str(text);
+        // Only needed by the text-only adapter. Marker spellings inside
+        // quoted arguments are data, even across a split escape sequence.
+        if self.args_at.is_some() {
+            for byte in text.bytes() {
+                if self.escaped {
+                    self.escaped = false;
+                } else if byte == b'\\' && self.quoted {
+                    self.escaped = true;
+                } else if byte == b'"' {
+                    self.quoted = !self.quoted;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PieceKind {
+    Control,
+    Text,
+    InvalidUtf8,
+}
+
+pub(crate) const MARKERS: [&str; 4] = [THINK_START, THINK_END, TOOL_CALLS, ARGS];
+
+pub(crate) fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+fn partial_arguments(args: &str) -> bool {
+    let args = args.trim_start();
+    args.is_empty()
+        || (args.starts_with('{')
+            && serde_json::from_str::<Value>(args).is_err_and(|err| err.is_eof()))
+}
+
+pub(crate) fn partial_call_text(content: &str) -> bool {
+    // A truncated call may follow a preamble. Apply the same marker and
+    // malformed-field rules as the text adapter before checking its state.
+    let mut parser = ChatOutputParser::new(true);
+    parser.push(content);
+    let pending = std::mem::take(&mut parser.pending);
+    parser.text(&pending);
+    parser.partial_call()
+}
+
+pub(crate) fn valid_arguments(args: &str) -> bool {
+    serde_json::from_str::<Value>(args).is_ok_and(|v| v.is_object())
 }
 
 #[derive(Debug, Clone)]
 pub struct ChatOutputParser {
     parse_tools: bool,
+    offered: Option<Vec<String>>,
     allowed_tool: Option<String>,
     parallel_tool_calls: bool,
-    truncated_tool: bool,
     pending: String,
-    state: State,
+    reasoning_depth: usize,
+    saw_reasoning: bool,
+    literal_tail: bool,
+    candidate: Option<Candidate>,
     reasoning: String,
     content: String,
     tool_calls: Vec<ParsedToolCall>,
-    current_name: String,
-    current_args: String,
-    name_emitted: bool,
-    json_depth: i32,
-    json_in_string: bool,
-    json_escape: bool,
-    json_started: bool,
+    id_prefix: u64,
     emitted_reasoning: usize,
     emitted_content: usize,
-    emitted_args: usize,
     emitted_calls: usize,
-    next_index: usize,
 }
 
 impl ChatOutputParser {
@@ -89,304 +142,194 @@ impl ChatOutputParser {
     ) -> Self {
         Self {
             parse_tools,
+            offered: None,
             allowed_tool,
             parallel_tool_calls,
-            truncated_tool: false,
             pending: String::new(),
-            state: State::Start,
+            reasoning_depth: 0,
+            saw_reasoning: false,
+            literal_tail: false,
+            candidate: None,
             reasoning: String::new(),
             content: String::new(),
             tool_calls: Vec::new(),
-            current_name: String::new(),
-            current_args: String::new(),
-            name_emitted: false,
-            json_depth: 0,
-            json_in_string: false,
-            json_escape: false,
-            json_started: false,
+            id_prefix: rand::random(),
             emitted_reasoning: 0,
             emitted_content: 0,
-            emitted_args: 0,
             emitted_calls: 0,
-            next_index: 0,
         }
     }
 
+    pub(crate) fn with_offered(mut self, names: Vec<String>) -> Self {
+        self.offered = Some(names);
+        self
+    }
+
+    /// Parse a transcript without token IDs. A complete call can follow
+    /// assistant text. A literal example ending in the same bytes is
+    /// indistinguishable from a call. The server uses token IDs instead.
     pub fn push(&mut self, piece: &str) -> ChatDelta {
-        self.pending.push_str(piece);
-        self.drive(false);
+        let mut input = std::mem::take(&mut self.pending);
+        input.push_str(piece);
+        let mut rest = input.as_str();
+        while let Some(i) = rest.find('[') {
+            self.text(&rest[..i]);
+            rest = &rest[i..];
+            if let Some(marker) = MARKERS.into_iter().find(|m| rest.starts_with(m)) {
+                // Treat a first reasoning tag embedded in prose as the
+                // start of a literal example. Native controls skip this guess.
+                if marker == THINK_START
+                    && !self.saw_reasoning
+                    && !self.literal_tail
+                    && self.candidate.is_none()
+                    && !self.content.trim().is_empty()
+                {
+                    self.literal_tail = true;
+                }
+                if self.candidate.as_ref().is_some_and(|c| c.quoted)
+                    || (self.literal_tail && !self.saw_reasoning)
+                {
+                    self.text(marker);
+                } else {
+                    self.control(marker);
+                }
+                rest = &rest[marker.len()..];
+            } else if MARKERS.iter().any(|m| m.starts_with(rest)) {
+                self.pending.push_str(rest);
+                return self.take_delta();
+            } else {
+                self.text("[");
+                rest = &rest[1..];
+            }
+        }
+        self.text(rest);
         self.take_delta()
     }
 
-    pub fn finish(&mut self, model_finish: &str) -> FinishedChatOutput {
-        self.drive(true);
-        if matches!(self.state, State::ToolName | State::ToolArgs) {
-            self.preserve_truncated_tool();
+    /// Generation supplies explicit control-token boundaries. Ordinary
+    /// tokens can spell any marker, even a closing tag inside reasoning.
+    pub(crate) fn push_native(&mut self, piece: &str, kind: PieceKind) -> ChatDelta {
+        match kind {
+            PieceKind::Control => self.control(piece),
+            PieceKind::Text => self.text(piece),
+            PieceKind::InvalidUtf8 => {
+                if let Some(call) = &mut self.candidate {
+                    call.invalid_utf8 = true;
+                }
+                self.text(piece);
+            }
         }
-        let delta = self.take_delta();
+        self.take_delta()
+    }
+
+    fn text(&mut self, piece: &str) {
+        if self.reasoning_depth > 0 {
+            self.reasoning.push_str(piece);
+        } else if let Some(call) = &mut self.candidate {
+            call.text(piece);
+        } else {
+            self.content.push_str(piece);
+        }
+    }
+
+    fn control(&mut self, marker: &str) {
+        match marker {
+            THINK_START => {
+                self.end_call();
+                self.saw_reasoning = true;
+                self.reasoning_depth += 1;
+            }
+            THINK_END if self.reasoning_depth > 0 => self.reasoning_depth -= 1,
+            _ if self.reasoning_depth > 0 => self.reasoning.push_str(marker),
+            TOOL_CALLS if self.candidate.as_ref().is_some_and(|c| c.quoted) => self.text(marker),
+            TOOL_CALLS if self.parse_tools => {
+                self.end_call();
+                if self.literal_tail {
+                    self.text(marker);
+                } else {
+                    self.candidate = Some(Candidate::default());
+                }
+            }
+            ARGS => {
+                if let Some(call) = &mut self.candidate {
+                    call.args_at.get_or_insert(call.raw.len());
+                }
+                self.text(ARGS);
+            }
+            _ => self.text(marker),
+        }
+    }
+
+    fn end_call(&mut self) {
+        let Some(call) = self.candidate.take() else {
+            return;
+        };
+        if let Some(i) = call.args_at {
+            let name = &call.raw[..i];
+            let args = &call.raw[i + ARGS.len()..];
+            let object = valid_arguments(args);
+            // A broken JSON field can contain an example or an embedded
+            // marker. Do not resume execution inside that field.
+            self.literal_tail |= !object && !args.trim().is_empty();
+            if !call.invalid_utf8
+                && valid_name(name)
+                && object
+                && self
+                    .offered
+                    .as_ref()
+                    .is_none_or(|names| names.iter().any(|n| n == name))
+            {
+                if self.allowed_tool.as_deref().is_none_or(|n| n == name)
+                    && (self.parallel_tool_calls || self.tool_calls.is_empty())
+                {
+                    self.tool_calls.push(ParsedToolCall {
+                        id: format!("call_{:016x}_{}", self.id_prefix, self.tool_calls.len()),
+                        name: name.to_owned(),
+                        arguments: args.trim().to_owned(),
+                    });
+                }
+                return;
+            }
+        }
+        // A marker followed by prose is often an explanation containing
+        // further examples. Only a plausible field can precede another call.
+        let name = &call.raw[..call.args_at.unwrap_or(call.raw.len())];
+        self.literal_tail |= !name.is_empty() && !valid_name(name);
+        self.content.push_str(TOOL_CALLS);
+        self.content.push_str(&call.raw);
+    }
+
+    pub(crate) fn partial_call(&self) -> bool {
+        self.candidate
+            .as_ref()
+            .is_some_and(|call| match call.args_at {
+                None => call.raw.is_empty() || valid_name(&call.raw),
+                Some(i) => {
+                    valid_name(&call.raw[..i]) && partial_arguments(&call.raw[i + ARGS.len()..])
+                }
+            })
+    }
+
+    pub fn finish(&mut self, model_finish: &str) -> FinishedChatOutput {
+        let pending = std::mem::take(&mut self.pending);
+        self.text(&pending);
+        self.end_call();
         FinishedChatOutput {
-            delta,
+            delta: self.take_delta(),
             parsed: self.parsed(model_finish),
         }
     }
 
     pub fn parsed(&self, model_finish: &str) -> ParsedChatOutput {
-        let finish_reason = if self.truncated_tool || model_finish == "length" {
-            model_finish.to_string()
-        } else if !self.tool_calls.is_empty() {
-            "tool_calls".into()
-        } else {
-            model_finish.to_string()
-        };
         ParsedChatOutput {
-            reasoning_content: if self.reasoning.is_empty() {
-                None
-            } else {
-                Some(self.reasoning.clone())
-            },
+            reasoning_content: (!self.reasoning.is_empty()).then(|| self.reasoning.clone()),
             content: self.content.clone(),
             tool_calls: self.tool_calls.clone(),
-            finish_reason,
-        }
-    }
-
-    fn drive(&mut self, finishing: bool) {
-        loop {
-            match self.state {
-                State::Start => {
-                    if !finishing && is_marker_prefix(&self.pending, THINK_START) {
-                        return;
-                    }
-                    if self.pending.starts_with(THINK_START) {
-                        self.pending.drain(..THINK_START.len());
-                        self.state = State::Reasoning;
-                        continue;
-                    }
-                    self.state = State::Content;
-                }
-                State::Reasoning => {
-                    if let Some(idx) = self.pending.find(THINK_END) {
-                        self.reasoning.push_str(&self.pending[..idx]);
-                        self.pending.drain(..idx + THINK_END.len());
-                        self.state = State::Content;
-                        continue;
-                    }
-                    let hold = if finishing {
-                        0
-                    } else {
-                        marker_hold(&self.pending, THINK_END)
-                    };
-                    let take = self.pending.len().saturating_sub(hold);
-                    if take > 0 {
-                        self.reasoning.push_str(&self.pending[..take]);
-                        self.pending.drain(..take);
-                    }
-                    return;
-                }
-                State::Content => {
-                    if self.parse_tools {
-                        if let Some(idx) = self.pending.find(TOOL_CALLS) {
-                            self.content.push_str(&self.pending[..idx]);
-                            self.pending.drain(..idx + TOOL_CALLS.len());
-                            self.begin_tool();
-                            continue;
-                        }
-                        let hold = if finishing {
-                            0
-                        } else {
-                            marker_hold(&self.pending, TOOL_CALLS)
-                        };
-                        let take = self.pending.len().saturating_sub(hold);
-                        if take > 0 {
-                            self.content.push_str(&self.pending[..take]);
-                            self.pending.drain(..take);
-                        }
-                        return;
-                    }
-                    self.content.push_str(&self.pending);
-                    self.pending.clear();
-                    return;
-                }
-                State::ToolName => {
-                    if let Some(idx) = self.pending.find(ARGS) {
-                        self.current_name.push_str(&self.pending[..idx]);
-                        self.pending.drain(..idx + ARGS.len());
-                        self.state = State::ToolArgs;
-                        continue;
-                    }
-                    if let Some(idx) = self.pending.find('{') {
-                        self.current_name.push_str(&self.pending[..idx]);
-                        self.pending.drain(..idx);
-                        self.state = State::ToolArgs;
-                        continue;
-                    }
-                    if self.parse_tools {
-                        if let Some(idx) = self.pending.find(TOOL_CALLS) {
-                            self.current_name.push_str(&self.pending[..idx]);
-                            self.pending.drain(..idx + TOOL_CALLS.len());
-                            self.flush_open_tool();
-                            self.begin_tool();
-                            continue;
-                        }
-                    }
-                    let hold = if finishing {
-                        0
-                    } else {
-                        marker_hold(&self.pending, ARGS).max(if self.parse_tools {
-                            marker_hold(&self.pending, TOOL_CALLS)
-                        } else {
-                            0
-                        })
-                    };
-                    let take = self.pending.len().saturating_sub(hold);
-                    if take > 0 {
-                        self.current_name.push_str(&self.pending[..take]);
-                        self.pending.drain(..take);
-                    }
-                    return;
-                }
-                State::ToolArgs => {
-                    if self.consume_tool_args(finishing) {
-                        continue;
-                    }
-                    return;
-                }
-            }
-        }
-    }
-
-    fn consume_tool_args(&mut self, finishing: bool) -> bool {
-        let mut i = 0;
-        let bytes = self.pending.as_bytes();
-        while i < bytes.len() {
-            let ch = self.pending[i..].chars().next().unwrap();
-            let width = ch.len_utf8();
-            if !self.json_started {
-                if ch.is_whitespace() {
-                    self.current_args.push(ch);
-                    i += width;
-                    continue;
-                }
-                self.json_started = true;
-            }
-            if self.json_in_string {
-                self.current_args.push(ch);
-                if self.json_escape {
-                    self.json_escape = false;
-                } else if ch == '\\' {
-                    self.json_escape = true;
-                } else if ch == '"' {
-                    self.json_in_string = false;
-                }
-                i += width;
-                continue;
-            }
-            match ch {
-                '"' => {
-                    self.json_in_string = true;
-                    self.current_args.push(ch);
-                }
-                '{' | '[' => {
-                    self.json_depth += 1;
-                    self.current_args.push(ch);
-                }
-                '}' | ']' => {
-                    self.json_depth -= 1;
-                    self.current_args.push(ch);
-                    if self.json_depth <= 0 {
-                        i += width;
-                        self.pending.drain(..i);
-                        self.flush_open_tool();
-                        self.state = State::Content;
-                        return true;
-                    }
-                }
-                _ => self.current_args.push(ch),
-            }
-            i += width;
-        }
-        self.pending.clear();
-        if finishing {
-            return false;
-        }
-        false
-    }
-
-    fn begin_tool(&mut self) {
-        self.current_name.clear();
-        self.current_args.clear();
-        self.name_emitted = false;
-        self.json_depth = 0;
-        self.json_in_string = false;
-        self.json_escape = false;
-        self.json_started = false;
-        self.emitted_args = 0;
-        self.state = State::ToolName;
-    }
-
-    fn flush_open_tool(&mut self) {
-        if self.state != State::ToolName && self.state != State::ToolArgs {
-            return;
-        }
-        let name = self.current_name.trim().to_string();
-        if name.is_empty() && self.current_args.trim().is_empty() {
-            self.state = State::Content;
-            return;
-        }
-        let arguments = if self.current_args.trim().is_empty() {
-            "{}".into()
-        } else {
-            self.current_args.trim().to_string()
-        };
-        let valid_json = serde_json::from_str::<Value>(&arguments).is_ok();
-        let filtered = self
-            .allowed_tool
-            .as_deref()
-            .is_some_and(|allowed| allowed != name)
-            || (!self.parallel_tool_calls && !self.tool_calls.is_empty());
-        if !valid_json {
-            self.append_tool_text(&name, &arguments, true);
-            self.current_name.clear();
-            self.current_args.clear();
-            self.state = State::Content;
-            return;
-        }
-        if filtered {
-            self.current_name.clear();
-            self.current_args.clear();
-            self.state = State::Content;
-            return;
-        }
-        self.tool_calls.push(ParsedToolCall {
-            id: format!("call_{}", self.next_index),
-            name,
-            arguments,
-        });
-        self.next_index += 1;
-        self.current_name.clear();
-        self.current_args.clear();
-        self.state = State::Content;
-    }
-
-    fn preserve_truncated_tool(&mut self) {
-        let name = self.current_name.trim().to_string();
-        let arguments = self.current_args.clone();
-        let saw_args = self.state == State::ToolArgs;
-        self.append_tool_text(&name, &arguments, saw_args);
-        self.current_name.clear();
-        self.current_args.clear();
-        self.name_emitted = false;
-        self.emitted_args = 0;
-        self.truncated_tool = true;
-        self.state = State::Content;
-    }
-
-    fn append_tool_text(&mut self, name: &str, arguments: &str, saw_args: bool) {
-        self.content.push_str(TOOL_CALLS);
-        self.content.push_str(name);
-        if saw_args {
-            self.content.push_str(ARGS);
-            self.content.push_str(arguments);
+            finish_reason: if model_finish != "length" && !self.tool_calls.is_empty() {
+                "tool_calls".into()
+            } else {
+                model_finish.into()
+            },
         }
     }
 
@@ -400,36 +343,23 @@ impl ChatOutputParser {
             delta.content = Some(self.content[self.emitted_content..].to_string());
             self.emitted_content = self.content.len();
         }
-        while self.emitted_calls < self.tool_calls.len()
-            && !matches!(self.state, State::ToolName | State::ToolArgs)
-        {
-            let id = self.tool_calls[self.emitted_calls].id.clone();
-            let name = self.tool_calls[self.emitted_calls].name.clone();
-            let arguments = self.tool_calls[self.emitted_calls].arguments.clone();
-            if !self.name_emitted {
-                delta.tool_calls.push(ToolCallDelta {
-                    index: self.emitted_calls,
-                    id: Some(id),
-                    name: Some(name),
-                    arguments: Some(arguments),
-                });
-            } else if arguments.len() > self.emitted_args {
-                delta.tool_calls.push(ToolCallDelta {
-                    index: self.emitted_calls,
-                    id: None,
-                    name: None,
-                    arguments: Some(arguments[self.emitted_args..].to_string()),
-                });
-            }
-            self.emitted_calls += 1;
-            self.name_emitted = false;
-            self.emitted_args = 0;
+        for (index, call) in self.tool_calls.iter().enumerate().skip(self.emitted_calls) {
+            delta.tool_calls.push(ToolCallDelta {
+                index,
+                id: Some(call.id.clone()),
+                name: Some(call.name.clone()),
+                arguments: Some(call.arguments.clone()),
+            });
         }
+        self.emitted_calls = self.tool_calls.len();
         delta
     }
 }
 
 /// Parse a complete generation. `parse_tools` enables `[TOOL_CALLS]` extraction.
+/// Without token IDs, a well-formed call following a preamble is treated as
+/// intentional even if the same text could be a literal example. See
+/// [`ChatOutputParser::push`].
 pub fn parse_chat_output(text: &str, parse_tools: bool) -> ParsedChatOutput {
     parse_chat_output_with_finish(text, parse_tools, "stop")
 }
@@ -463,18 +393,124 @@ pub fn tool_calls_json(calls: &[ParsedToolCall]) -> Value {
     )
 }
 
-fn is_marker_prefix(text: &str, marker: &str) -> bool {
-    !text.is_empty() && marker.starts_with(text)
-}
+#[cfg(test)]
+mod tests {
+    use super::{ChatOutputParser, PieceKind::*};
 
-fn marker_hold(text: &str, marker: &str) -> usize {
-    let max = marker.len().saturating_sub(1).min(text.len());
-    for hold in (1..=max).rev() {
-        if text.is_char_boundary(text.len() - hold)
-            && marker.starts_with(&text[text.len() - hold..])
-        {
-            return hold;
+    #[test]
+    fn native_calls_and_literal_markers_after_prose_at_every_split() {
+        let literal = concat!(
+            "Example: `[TOOL_CALLS]f[ARGS]{}`\n",
+            r#"{"example":"[TOOL_CALLS]f[ARGS]{}"}"#,
+            "\nLet me check.[TOOL_CALLS]f[ARGS]{}"
+        );
+        let args = r#"{"key":"é"}"#;
+        for (preamble, native) in [("Let me check.", true), (literal, false), (literal, true)] {
+            let mut pieces = vec![(preamble, Text)];
+            if native {
+                pieces.extend([
+                    ("[TOOL_CALLS]", Control),
+                    ("f", Text),
+                    ("[ARGS]", Control),
+                    (args, Text),
+                ]);
+            }
+            let parser = ChatOutputParser::new(true).with_offered(vec!["f".into()]);
+            let mut whole = parser.clone();
+            for &(piece, kind) in &pieces {
+                whole.push_native(piece, kind);
+            }
+            let expected = whole.finish("stop").parsed;
+            assert_eq!(expected.content, preamble);
+            assert_eq!(expected.reasoning_content, None);
+            assert_eq!(expected.tool_calls.len(), usize::from(native));
+            assert_eq!(
+                expected.finish_reason,
+                if native { "tool_calls" } else { "stop" }
+            );
+
+            // Control IDs are atomic. Split every ordinary piece at every
+            // character boundary, including before and after the piece.
+            for (i, &(text, kind)) in pieces.iter().enumerate() {
+                if !matches!(kind, Text) {
+                    continue;
+                }
+                for split in (0..=text.len()).filter(|&n| text.is_char_boundary(n)) {
+                    let mut stream = parser.clone();
+                    let mut deltas = Vec::new();
+                    for (j, &(piece, kind)) in pieces.iter().enumerate() {
+                        if i == j {
+                            deltas.push(stream.push_native(&piece[..split], kind));
+                            deltas.push(stream.push_native(&piece[split..], kind));
+                        } else {
+                            deltas.push(stream.push_native(piece, kind));
+                        }
+                    }
+                    let done = stream.finish("stop");
+                    assert_eq!(done.parsed, expected);
+                    deltas.push(done.delta);
+                    let mut content = String::new();
+                    let mut calls = Vec::new();
+                    for delta in deltas {
+                        assert!(delta.reasoning_content.is_none());
+                        content.push_str(delta.content.as_deref().unwrap_or_default());
+                        calls.extend(delta.tool_calls);
+                    }
+                    assert_eq!(content, preamble);
+                    assert_eq!(calls.len(), usize::from(native));
+                    if native {
+                        assert_eq!(calls[0].index, 0);
+                        assert_eq!(calls[0].id.as_ref(), Some(&expected.tool_calls[0].id));
+                        assert_eq!(calls[0].name.as_deref(), Some("f"));
+                        assert_eq!(calls[0].arguments.as_deref(), Some(args));
+                    }
+                }
+            }
         }
     }
-    0
+
+    #[test]
+    fn native_reasoning_is_isolated_even_after_prose_or_an_interrupted_call() {
+        let mut parser = ChatOutputParser::new(true);
+        for (text, kind) in [
+            ("[TOOL_CALLS]", Control),
+            ("f", Text),
+            ("[ARGS]", Control),
+            ("{\"key\":\"", Text),
+            ("[THINK]", Control),
+            ("[/THINK]", Text),
+            ("[TOOL_CALLS]", Control),
+            ("g", Text),
+            ("[ARGS]", Control),
+            ("{}", Text),
+            ("[/THINK]", Control),
+            ("answer", Text),
+            ("[THINK]", Control),
+            ("more", Text),
+            ("[/THINK]", Control),
+        ] {
+            assert!(parser.push_native(text, kind).tool_calls.is_empty());
+        }
+        let done = parser.finish("stop").parsed;
+        assert!(done.tool_calls.is_empty());
+        assert_eq!(done.content, "[TOOL_CALLS]f[ARGS]{\"key\":\"answer");
+        assert_eq!(
+            done.reasoning_content.as_deref(),
+            Some("[/THINK][TOOL_CALLS]g[ARGS]{}more")
+        );
+    }
+
+    #[test]
+    fn ordinary_args_marker_and_invalid_bytes_cannot_authorize_calls() {
+        for (marker, data) in [(Text, Text), (Control, InvalidUtf8)] {
+            let mut parser = ChatOutputParser::new(true);
+            parser.push_native("[TOOL_CALLS]", Control);
+            parser.push_native("f", Text);
+            parser.push_native("[ARGS]", marker);
+            parser.push_native("{\"x\":\"�\"}", data);
+            let done = parser.finish("stop").parsed;
+            assert!(done.tool_calls.is_empty());
+            assert_eq!(done.content, "[TOOL_CALLS]f[ARGS]{\"x\":\"�\"}");
+        }
+    }
 }
