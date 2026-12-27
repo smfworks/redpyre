@@ -1,11 +1,23 @@
 //! Lossless MTP speculative decoding with GDP / KV rollback.
 
-use redpyre_hal::Result;
+use redpyre_hal::{HalError, Result};
 
+use crate::config::ArchKind;
 use crate::error_map::error_map;
 use crate::model::Runtime;
 use crate::mtp::MtpRuntime;
 use crate::sample::{residual_distribution, sample_from_probs, SampleParams, Sampler};
+
+// The Vulkan submission budget counts dispatches, not work within a dispatch.
+// Keep short prompts in one pass. For long prompts, cap both the number of
+// rows and rows * max_kv scanned by the sparse attention indexer / top-k.
+const SINGLE_BATCH_TOKENS: usize = 3072;
+const MAX_PREFILL_ROWS: usize = 512;
+const MAX_SCORE_CELLS: usize = 2 * 1024 * 1024;
+
+fn long_prefill_rows(start: usize, limit: usize) -> usize {
+    (MAX_SCORE_CELLS / (start + limit)).clamp(1, limit)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct MtpStats {
@@ -70,33 +82,58 @@ impl SpeculativeEngine {
         if tokens.is_empty() {
             return Err(error_map("empty prompt"));
         }
-        if self.mtp.is_none() {
-            return self.runtime.prefill(tokens);
-        }
-        // Materialize prompt hiddens on device once, then prime MTP without
-        // per-token host readbacks.
-        let logits = self.runtime.prefill(tokens)?;
-        if self.mtp.is_some() {
-            let n = self.runtime.materialize_batch_hiddens()?;
-            let embed_h = self.runtime.embed_handle();
-            if let Some(mtp) = self.mtp.as_mut() {
-                mtp.reset()?;
-                if tokens.len() > 1 {
-                    if n < tokens.len() {
-                        return Err(error_map("MTP prime index exceeds prompt batch"));
-                    }
-                    let hidden = self.runtime.batch_hidden_buffer()?;
-                    mtp.prime_hidden_tokens(
-                        self.runtime.backend.as_ref(),
-                        &self.runtime.model,
-                        embed_h,
-                        hidden,
-                        tokens,
-                    )?;
-                }
+        let split = tokens.len() > SINGLE_BATCH_TOKENS
+            && self.runtime.model.config.kind == ArchKind::NemoChonk
+            && self.runtime.backend.info().backend == "vk";
+        self.prefill_batches(tokens, split.then_some(MAX_PREFILL_ROWS))
+    }
+
+    fn prefill_batches(&mut self, tokens: &[u32], row_limit: Option<usize>) -> Result<Vec<f32>> {
+        if row_limit.is_some() {
+            // Reject a bad tail before advancing either cache.
+            if tokens.len() > self.runtime.kv.max_seq.saturating_sub(self.runtime.kv.len) {
+                return Err(HalError::Shape("context overflow".into()));
+            }
+            let vocab = self.runtime.model.config.n_vocab.max(1);
+            if tokens.iter().any(|&t| t as usize >= vocab) {
+                return Err(HalError::Shape(
+                    "prefill token id is outside the vocabulary".into(),
+                ));
             }
         }
-        Ok(logits)
+        let mut offset = 0;
+        loop {
+            let end = if let Some(limit) = row_limit {
+                (offset + long_prefill_rows(self.runtime.kv.len, limit)).min(tokens.len())
+            } else {
+                tokens.len()
+            };
+            // The logits readback also flushes and waits for this batch on Vulkan.
+            let logits = self.runtime.prefill(&tokens[offset..end])?;
+            if let Some(mtp) = &mut self.mtp {
+                if offset == 0 {
+                    mtp.reset()?;
+                }
+                let n = self.runtime.materialize_batch_hiddens()?;
+                // Pair h[i] with token[i+1] before the next trunk batch reuses
+                // the hidden buffer. Only the IDs for priming overlap.
+                let prime = &tokens[offset..(end + 1).min(tokens.len())];
+                if n < end - offset {
+                    return Err(error_map("MTP prime index exceeds prompt batch"));
+                }
+                mtp.prime_hidden_tokens(
+                    self.runtime.backend.as_ref(),
+                    &self.runtime.model,
+                    self.runtime.embed_handle(),
+                    self.runtime.batch_hidden_buffer()?,
+                    prime,
+                )?;
+            }
+            if end == tokens.len() {
+                return Ok(logits);
+            }
+            offset = end;
+        }
     }
 
     /// Decode up to `max_tokens` with optional MTP speculation.
@@ -367,4 +404,90 @@ fn verify_drafts(
         n_accepted: accepted,
         next_token: next,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::{write_tiny_nemochonk_gguf, write_tiny_nemochonk_mtp_gguf};
+    use crate::mtp::MtpWeights;
+    use crate::LoadedModel;
+    use redpyre_hal::cpu_backend;
+
+    #[test]
+    fn long_prefill_bounds_attention_work() {
+        for len in [SINGLE_BATCH_TOKENS + 1, 10_306, 65_535] {
+            let mut start = 0;
+            while start < len {
+                let rows = long_prefill_rows(start, MAX_PREFILL_ROWS).min(len - start);
+                assert!((1..=512).contains(&rows));
+                start += rows;
+                assert!(rows * start <= MAX_SCORE_CELLS);
+            }
+        }
+    }
+
+    #[test]
+    fn split_prefill_preserves_trunk_and_draft_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.gguf");
+        let draft = dir.path().join("draft.gguf");
+        write_tiny_nemochonk_gguf(&base).unwrap();
+        write_tiny_nemochonk_mtp_gguf(&draft).unwrap();
+        let backend = cpu_backend();
+        let rt = Runtime::new(backend.clone(), LoadedModel::load(&base).unwrap(), 64).unwrap();
+        let mtp = MtpRuntime::bind(
+            &backend,
+            MtpWeights::load(&draft).unwrap(),
+            &rt.model,
+            64,
+            rt.embed_handle(),
+            rt.lm_head_handle(),
+        )
+        .unwrap();
+        let mut engine = SpeculativeEngine::new(rt, Some(mtp), 3);
+        let tokens: Vec<_> = (3..20).collect();
+        let draft_logits = |engine: &mut SpeculativeEngine| {
+            let rt = &engine.runtime;
+            engine
+                .mtp
+                .as_mut()
+                .unwrap()
+                .forward(
+                    backend.as_ref(),
+                    &rt.model,
+                    rt.embed_handle(),
+                    rt.lm_head_handle(),
+                    rt.last_hidden(),
+                    42,
+                    true,
+                )
+                .unwrap()
+        };
+        let expected = engine.prefill(&tokens).unwrap();
+        let hidden = engine.runtime.last_hidden().to_vec();
+        let draft_expected = draft_logits(&mut engine);
+        engine.reset().unwrap();
+        let mut invalid = tokens.clone();
+        *invalid.last_mut().unwrap() = u32::MAX;
+        assert!(engine.prefill_batches(&invalid, Some(8)).is_err());
+        assert!(engine.prefill_batches(&[1; 65], Some(8)).is_err());
+        assert_eq!(engine.runtime.kv.len, 0);
+        assert_eq!(engine.mtp_cache_len(), Some(0));
+
+        // Cover a single-token tail, a partial batch, and exact boundaries.
+        for limit in [8, 6, 1] {
+            engine.reset().unwrap();
+            let actual = engine.prefill_batches(&tokens, Some(limit)).unwrap();
+            assert_eq!(engine.runtime.kv.len, tokens.len());
+            assert_eq!(engine.mtp_cache_len(), Some(tokens.len() - 1));
+            assert_eq!(actual, expected);
+            assert_eq!(engine.runtime.last_hidden(), hidden);
+            assert_eq!(draft_logits(&mut engine), draft_expected);
+        }
+
+        engine.mtp = None;
+        engine.reset().unwrap();
+        assert_eq!(engine.prefill_batches(&tokens, Some(8)).unwrap(), expected);
+    }
 }
