@@ -1,10 +1,22 @@
 //! NemoChonk / Mistral v15 chat rendering for OpenAI-style messages.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::error_map::error_map;
 use crate::nemochonk::apply_chat_template;
 use crate::tokenizer::Tokenizer;
+
+pub use crate::chat_output::{
+    parse_chat_output, tool_calls_json, ChatDelta, ChatOutputParser, FinishedChatOutput,
+    ParsedChatOutput, ParsedToolCall, ToolCallDelta,
+};
+
+#[derive(Debug, Clone)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
@@ -13,12 +25,26 @@ pub struct ChatMessage {
     pub reasoning_content: Option<String>,
     /// Original OpenAI content value so structured `thinking` parts keep control IDs.
     pub content_value: Option<Value>,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+    Required,
+    Named(String),
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ChatTemplateKwargs {
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    pub tools: Vec<Value>,
+    pub tool_choice: ToolChoice,
 }
 
 /// Flatten OpenAI `content` that is either a string or an array of text parts.
@@ -68,6 +94,73 @@ pub fn flatten_content(content: &Value) -> redpyre_hal::Result<String> {
     }
 }
 
+pub fn parse_tool_choice(value: Option<&Value>) -> redpyre_hal::Result<ToolChoice> {
+    match value {
+        None | Some(Value::Null) => Ok(ToolChoice::Auto),
+        Some(Value::String(s)) => match s.as_str() {
+            "auto" => Ok(ToolChoice::Auto),
+            "none" => Ok(ToolChoice::None),
+            "required" => Ok(ToolChoice::Required),
+            other => Err(error_map(format!("unsupported tool_choice '{other}'"))),
+        },
+        Some(Value::Object(map)) => {
+            let name = map
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|v| v.as_str())
+                .or_else(|| map.get("name").and_then(|v| v.as_str()))
+                .ok_or_else(|| error_map("tool_choice object is missing function.name"))?;
+            Ok(ToolChoice::Named(name.to_string()))
+        }
+        Some(_) => Err(error_map("tool_choice must be a string or object")),
+    }
+}
+
+pub fn parse_tools(value: Option<&Value>) -> redpyre_hal::Result<Vec<Value>> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => Ok(items.clone()),
+        Some(_) => Err(error_map("tools must be an array")),
+    }
+}
+
+fn parse_tool_calls(value: Option<&Value>) -> redpyre_hal::Result<Vec<ToolCall>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = value
+        .as_array()
+        .ok_or_else(|| error_map("tool_calls must be an array"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (i, call) in arr.iter().enumerate() {
+        let function = call.get("function").unwrap_or(call);
+        let name = function
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| error_map("tool call is missing function.name"))?
+            .to_string();
+        let arguments = match function.get("arguments") {
+            Some(Value::String(s)) => s.clone(),
+            Some(other) => other.to_string(),
+            None => "{}".into(),
+        };
+        let id = call
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("call_{i}"));
+        out.push(ToolCall {
+            id,
+            name,
+            arguments,
+        });
+    }
+    Ok(out)
+}
+
 pub fn parse_messages(messages: &Value) -> redpyre_hal::Result<Vec<ChatMessage>> {
     let arr = messages
         .as_array()
@@ -82,12 +175,13 @@ pub fn parse_messages(messages: &Value) -> redpyre_hal::Result<Vec<ChatMessage>>
             .and_then(|v| v.as_str())
             .ok_or_else(|| error_map("message is missing role"))?
             .to_string();
-        if !matches!(role.as_str(), "system" | "user" | "assistant") {
+        if !matches!(role.as_str(), "system" | "user" | "assistant" | "tool") {
             return Err(error_map(format!("unsupported message role '{role}'")));
         }
         let content = flatten_content(m.get("content").unwrap_or(&Value::Null))?;
         let reasoning_content = m
             .get("reasoning_content")
+            .or_else(|| m.get("reasoning"))
             .and_then(|v| v.as_str())
             .map(ToOwned::to_owned);
         out.push(ChatMessage {
@@ -95,19 +189,145 @@ pub fn parse_messages(messages: &Value) -> redpyre_hal::Result<Vec<ChatMessage>>
             content,
             reasoning_content,
             content_value: m.get("content").cloned(),
+            tool_calls: parse_tool_calls(m.get("tool_calls"))?,
+            tool_call_id: m
+                .get("tool_call_id")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned),
+            name: m
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned),
         });
     }
     Ok(out)
 }
 
-fn effort_from_kwargs(kwargs: &ChatTemplateKwargs) -> String {
+/// Map OpenAI / Hermes effort labels onto NemoChonk's low / high / max.
+pub fn map_reasoning_effort(value: &str) -> &'static str {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "none" | "minimal" | "low" => "low",
+        "max" | "xhigh" | "ultra" => "max",
+        "medium" | "high" => "high",
+        _ => "high",
+    }
+}
+
+/// Resolve the effort written into `[MODEL_SETTINGS]`.
+///
+/// `chat_template_kwargs.reasoning_effort` wins over the top-level field.
+/// `enable_thinking: false` maps to low because the model has no thinking-off mode.
+pub fn resolve_reasoning_effort(top_level: Option<&str>, kwargs: &ChatTemplateKwargs) -> String {
     if kwargs.enable_thinking == Some(false) {
         return "low".into();
     }
-    match kwargs.reasoning_effort.as_deref() {
-        Some("low" | "high" | "max") => kwargs.reasoning_effort.clone().unwrap(),
-        _ => "high".into(),
+    if let Some(effort) = kwargs.reasoning_effort.as_deref() {
+        return map_reasoning_effort(effort).into();
     }
+    if let Some(effort) = top_level {
+        return map_reasoning_effort(effort).into();
+    }
+    "high".into()
+}
+
+fn effort_from_kwargs(kwargs: &ChatTemplateKwargs) -> String {
+    resolve_reasoning_effort(None, kwargs)
+}
+
+fn selected_tools(kwargs: &ChatTemplateKwargs) -> Vec<Value> {
+    match &kwargs.tool_choice {
+        ToolChoice::None => Vec::new(),
+        ToolChoice::Named(name) => kwargs
+            .tools
+            .iter()
+            .filter(|tool| tool_name(tool).as_deref() == Some(name.as_str()))
+            .cloned()
+            .collect(),
+        ToolChoice::Auto | ToolChoice::Required => kwargs.tools.clone(),
+    }
+}
+
+fn tool_name(tool: &Value) -> Option<String> {
+    tool.get("function")
+        .and_then(|f| f.get("name"))
+        .and_then(|v| v.as_str())
+        .or_else(|| tool.get("name").and_then(|v| v.as_str()))
+        .map(ToOwned::to_owned)
+}
+
+fn normalize_tool(tool: &Value) -> Value {
+    let function = tool.get("function").unwrap_or(tool);
+    json!({
+        "type": "function",
+        "function": {
+            "name": function.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+            "description": function.get("description").and_then(|v| v.as_str()).unwrap_or(""),
+            "parameters": function.get("parameters").cloned().unwrap_or_else(|| json!({})),
+        }
+    })
+}
+
+fn render_available_tools(kwargs: &ChatTemplateKwargs) -> Option<String> {
+    let tools = selected_tools(kwargs);
+    if tools.is_empty() {
+        return None;
+    }
+    let rendered: Vec<Value> = tools.iter().map(normalize_tool).collect();
+    Some(format!(
+        "[AVAILABLE_TOOLS]{}[/AVAILABLE_TOOLS]",
+        Value::Array(rendered)
+    ))
+}
+
+fn emit_tool_calls_text(calls: &[ToolCall]) -> String {
+    let mut out = String::new();
+    for call in calls {
+        out.push_str("[TOOL_CALLS]");
+        out.push_str(&call.name);
+        out.push_str("[ARGS]");
+        out.push_str(&call.arguments);
+    }
+    out
+}
+
+fn ordered_tool_results<'a>(
+    results: &'a [ChatMessage],
+    calls: &[ToolCall],
+) -> Vec<&'a ChatMessage> {
+    let mut ordered = Vec::new();
+    let mut used = vec![false; results.len()];
+    for call in calls {
+        for (i, result) in results.iter().enumerate() {
+            if !used[i] && result.tool_call_id.as_deref() == Some(call.id.as_str()) {
+                ordered.push(result);
+                used[i] = true;
+            }
+        }
+    }
+    for (i, result) in results.iter().enumerate() {
+        if !used[i] {
+            ordered.push(result);
+        }
+    }
+    ordered
+}
+
+fn emit_tool_results_text(results: &[ChatMessage], calls: &[ToolCall]) -> String {
+    let mut out = String::new();
+    for result in ordered_tool_results(results, calls) {
+        out.push_str("[TOOL_RESULTS]");
+        out.push_str(&result.content);
+        out.push_str("[/TOOL_RESULTS]");
+    }
+    out
+}
+
+fn take_tool_run(messages: &[ChatMessage], start: usize) -> usize {
+    let mut j = start;
+    while j < messages.len() && messages[j].role == "tool" {
+        j += 1;
+    }
+    j
 }
 
 /// Render a multi-turn NemoChonk prompt. BOS is left to the tokenizer.
@@ -120,12 +340,15 @@ pub fn render_nemochonk_chat(
         && messages[0].role == "user"
         && kwargs.reasoning_effort.is_none()
         && kwargs.enable_thinking != Some(false)
+        && selected_tools(kwargs).is_empty()
     {
         return Ok(apply_chat_template(&messages[0].content, "high"));
     }
     let effort = effort_from_kwargs(kwargs);
+    let tools_block = render_available_tools(kwargs);
     let mut out = String::new();
     let mut first_user = true;
+    let mut last_calls: Vec<ToolCall> = Vec::new();
     let mut i = 0;
     while i < messages.len() {
         let msg = &messages[i];
@@ -139,6 +362,9 @@ pub fn render_nemochonk_chat(
             "user" => {
                 if first_user {
                     first_user = false;
+                    if let Some(tools) = &tools_block {
+                        out.push_str(tools);
+                    }
                     out.push_str("[MODEL_SETTINGS]{\"reasoning_effort\": \"");
                     out.push_str(&effort);
                     out.push_str("\"}[/MODEL_SETTINGS]");
@@ -165,8 +391,20 @@ pub fn render_nemochonk_chat(
                     out.push_str("[/THINK]");
                 }
                 out.push_str(&msg.content);
+                out.push_str(&emit_tool_calls_text(&msg.tool_calls));
                 out.push_str(eos_token);
+                last_calls = msg.tool_calls.clone();
                 i += 1;
+                let end = take_tool_run(messages, i);
+                if end > i {
+                    out.push_str(&emit_tool_results_text(&messages[i..end], &last_calls));
+                    i = end;
+                }
+            }
+            "tool" => {
+                let end = take_tool_run(messages, i);
+                out.push_str(&emit_tool_results_text(&messages[i..end], &last_calls));
+                i = end;
             }
             other => {
                 return Err(error_map(format!("unsupported message role '{other}'")));
@@ -241,6 +479,50 @@ fn push_content(
     push_text(tok, ids, &msg.content)
 }
 
+fn push_available_tools(
+    tok: &Tokenizer,
+    ids: &mut Vec<u32>,
+    kwargs: &ChatTemplateKwargs,
+) -> redpyre_hal::Result<()> {
+    let tools = selected_tools(kwargs);
+    if tools.is_empty() {
+        return Ok(());
+    }
+    let rendered: Vec<Value> = tools.iter().map(normalize_tool).collect();
+    push_control(tok, ids, "[AVAILABLE_TOOLS]")?;
+    push_text(tok, ids, &Value::Array(rendered).to_string())?;
+    push_control(tok, ids, "[/AVAILABLE_TOOLS]")?;
+    Ok(())
+}
+
+fn push_tool_calls(
+    tok: &Tokenizer,
+    ids: &mut Vec<u32>,
+    calls: &[ToolCall],
+) -> redpyre_hal::Result<()> {
+    for call in calls {
+        push_control(tok, ids, "[TOOL_CALLS]")?;
+        push_text(tok, ids, &call.name)?;
+        push_control(tok, ids, "[ARGS]")?;
+        push_text(tok, ids, &call.arguments)?;
+    }
+    Ok(())
+}
+
+fn push_tool_results(
+    tok: &Tokenizer,
+    ids: &mut Vec<u32>,
+    results: &[ChatMessage],
+    calls: &[ToolCall],
+) -> redpyre_hal::Result<()> {
+    for result in ordered_tool_results(results, calls) {
+        push_control(tok, ids, "[TOOL_RESULTS]")?;
+        push_content(tok, ids, result, false)?;
+        push_control(tok, ids, "[/TOOL_RESULTS]")?;
+    }
+    Ok(())
+}
+
 /// Encode a NemoChonk chat turn with explicit control-token IDs. User/assistant
 /// text is encoded without special-token injection.
 pub fn encode_nemochonk_chat(
@@ -256,6 +538,7 @@ pub fn encode_nemochonk_chat(
     }
     let effort = effort_from_kwargs(kwargs);
     let mut first_user = true;
+    let mut last_calls: Vec<ToolCall> = Vec::new();
     let mut i = 0;
     while i < messages.len() {
         let msg = &messages[i];
@@ -269,6 +552,7 @@ pub fn encode_nemochonk_chat(
             "user" => {
                 if first_user {
                     first_user = false;
+                    push_available_tools(tok, &mut ids, kwargs)?;
                     push_control(tok, &mut ids, "[MODEL_SETTINGS]")?;
                     push_text(
                         tok,
@@ -299,12 +583,24 @@ pub fn encode_nemochonk_chat(
                     push_control(tok, &mut ids, "[/THINK]")?;
                 }
                 push_content(tok, &mut ids, msg, true)?;
+                push_tool_calls(tok, &mut ids, &msg.tool_calls)?;
                 if let Some(eos) = tok.eos {
                     ids.push(eos);
                 } else {
                     push_control(tok, &mut ids, "</s>")?;
                 }
+                last_calls = msg.tool_calls.clone();
                 i += 1;
+                let end = take_tool_run(messages, i);
+                if end > i {
+                    push_tool_results(tok, &mut ids, &messages[i..end], &last_calls)?;
+                    i = end;
+                }
+            }
+            "tool" => {
+                let end = take_tool_run(messages, i);
+                push_tool_results(tok, &mut ids, &messages[i..end], &last_calls)?;
+                i = end;
             }
             other => {
                 return Err(error_map(format!("unsupported message role '{other}'")));
@@ -323,6 +619,14 @@ pub fn render_plain_chat(messages: &[ChatMessage]) -> String {
         out.push_str(&m.role);
         out.push_str(": ");
         out.push_str(&m.content);
+        if !m.tool_calls.is_empty() {
+            out.push_str(&emit_tool_calls_text(&m.tool_calls));
+        }
     }
     out
+}
+
+/// Whether generated chat text should be parsed for native tool calls.
+pub fn should_parse_tool_calls(kwargs: &ChatTemplateKwargs) -> bool {
+    kwargs.tool_choice != ToolChoice::None && !selected_tools(kwargs).is_empty()
 }

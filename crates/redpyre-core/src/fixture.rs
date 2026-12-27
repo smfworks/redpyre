@@ -505,7 +505,7 @@ fn tiny_nemochonk_gguf_bytes_ex_vocab(
     w.add_meta("general.alignment", GgufValue::U32(32));
     w.add_meta("nemochonk.embedding_length", GgufValue::U32(n_embd as u32));
     w.add_meta("nemochonk.block_count", GgufValue::U32(n_layer as u32));
-    w.add_meta("nemochonk.context_length", GgufValue::U32(256));
+    w.add_meta("nemochonk.context_length", GgufValue::U32(2048));
     w.add_meta(
         "nemochonk.attention.head_count",
         GgufValue::U32(n_head as u32),

@@ -18,7 +18,11 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, Semaphore};
 use tokio_stream::StreamExt;
 
-use crate::chat::{encode_nemochonk_chat, parse_messages, render_plain_chat, ChatTemplateKwargs};
+use crate::chat::{
+    encode_nemochonk_chat, parse_messages, parse_tool_choice, parse_tools, render_plain_chat,
+    resolve_reasoning_effort, should_parse_tool_calls, tool_calls_json, ChatOutputParser,
+    ChatTemplateKwargs, ParsedChatOutput,
+};
 use crate::config::ArchKind;
 use crate::model::{LoadedModel, Runtime};
 use crate::mtp::{MtpRuntime, MtpWeights};
@@ -190,6 +194,9 @@ struct ChatRequest {
     stream: Option<bool>,
     stream_options: Option<StreamOptions>,
     chat_template_kwargs: Option<Value>,
+    tools: Option<Value>,
+    tool_choice: Option<Value>,
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,7 +251,32 @@ async fn chat_completions(State(state): State<AppState>, body: Body) -> Response
             )
         }
     };
-    let kwargs = parse_kwargs(req.chat_template_kwargs.as_ref());
+    let mut kwargs = parse_kwargs(req.chat_template_kwargs.as_ref());
+    kwargs.reasoning_effort = Some(resolve_reasoning_effort(
+        req.reasoning_effort.as_deref(),
+        &kwargs,
+    ));
+    match parse_tools(req.tools.as_ref()) {
+        Ok(tools) => kwargs.tools = tools,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                &e.to_string(),
+                "invalid_request_error",
+            )
+        }
+    }
+    match parse_tool_choice(req.tool_choice.as_ref()) {
+        Ok(choice) => kwargs.tool_choice = choice,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                &e.to_string(),
+                "invalid_request_error",
+            )
+        }
+    }
+    let parse_tools = should_parse_tool_calls(&kwargs);
     let stream = req.stream.unwrap_or(false);
     let include_usage = req
         .stream_options
@@ -271,6 +303,7 @@ async fn chat_completions(State(state): State<AppState>, body: Body) -> Response
         stream,
         include_usage,
         true,
+        parse_tools,
     )
     .await
 }
@@ -323,6 +356,7 @@ async fn completions(State(state): State<AppState>, body: Body) -> Response {
         stream,
         include_usage,
         false,
+        false,
     )
     .await
 }
@@ -357,6 +391,7 @@ fn parse_kwargs(v: Option<&Value>) -> ChatTemplateKwargs {
             .get("reasoning_effort")
             .and_then(|x| x.as_str())
             .map(ToOwned::to_owned),
+        ..ChatTemplateKwargs::default()
     }
 }
 
@@ -381,6 +416,7 @@ async fn run_completion<F>(
     stream: bool,
     include_usage: bool,
     chat: bool,
+    parse_tools: bool,
 ) -> Response
 where
     F: FnOnce(&Engine) -> redpyre_hal::Result<Vec<u32>> + Send + 'static,
@@ -411,6 +447,7 @@ where
                     max_tokens,
                     &stop,
                     chat,
+                    parse_tools,
                     Some(&tx),
                     req_id,
                 )
@@ -458,7 +495,15 @@ where
         let _permit = permit;
         let mut guard = engine.blocking_lock();
         complete_locked(
-            &mut guard, prompt_fn, sample, max_tokens, &stop, chat, None, req_id,
+            &mut guard,
+            prompt_fn,
+            sample,
+            max_tokens,
+            &stop,
+            chat,
+            parse_tools,
+            None,
+            req_id,
         )
     })
     .await;
@@ -478,6 +523,7 @@ struct Usage {
     created: u64,
     model: String,
     text: String,
+    parsed: Option<ParsedChatOutput>,
     prompt_tokens: usize,
     completion_tokens: usize,
     finish_reason: String,
@@ -498,6 +544,7 @@ fn complete_locked<F>(
     max_tokens: Option<usize>,
     stop: &[String],
     chat: bool,
+    parse_tools: bool,
     tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
     req_id: u64,
 ) -> Result<Usage, ApiError>
@@ -535,6 +582,7 @@ where
             created,
             model: engine.served_model_name.clone(),
             text: String::new(),
+            parsed: None,
             prompt_tokens: tokens.len(),
             completion_tokens: 0,
             finish_reason: "length".into(),
@@ -569,6 +617,8 @@ where
     let mut completion_tokens = 0usize;
     let prompt_tokens = tokens.len();
     let stop_ids = engine.spec.runtime.model.tokenizer.stop_ids().to_vec();
+    let parse_chat = chat && engine.spec.runtime.model.config.kind == ArchKind::NemoChonk;
+    let mut parser = parse_chat.then(|| ChatOutputParser::new(parse_tools));
     let hold = stop
         .iter()
         .map(|s| s.len())
@@ -592,20 +642,64 @@ where
                 text.truncate(hit);
                 finish = "stop".into();
                 if let Some(tx) = tx {
-                    flush_stream(tx, &id, created, &model, &text, &mut emitted, chat, 0)?;
+                    flush_chat_or_raw(
+                        tx,
+                        &id,
+                        created,
+                        &model,
+                        &text,
+                        &mut emitted,
+                        chat,
+                        0,
+                        parser.as_mut(),
+                    )?;
                 }
                 return Ok(false);
             }
             if let Some(tx) = tx {
-                flush_stream(tx, &id, created, &model, &text, &mut emitted, chat, hold)?;
+                flush_chat_or_raw(
+                    tx,
+                    &id,
+                    created,
+                    &model,
+                    &text,
+                    &mut emitted,
+                    chat,
+                    hold,
+                    parser.as_mut(),
+                )?;
             }
             Ok(true)
         })
         .map_err(internal)?;
     let _ = generated;
     if let Some(tx) = tx {
-        let _ = flush_stream(tx, &id, created, &model, &text, &mut emitted, chat, 0);
+        let _ = flush_chat_or_raw(
+            tx,
+            &id,
+            created,
+            &model,
+            &text,
+            &mut emitted,
+            chat,
+            0,
+            parser.as_mut(),
+        );
     }
+    let parsed = if parse_chat {
+        let mut parser = parser.unwrap_or_else(|| ChatOutputParser::new(parse_tools));
+        if tx.is_none() {
+            let _ = parser.push(&text);
+        }
+        let finished = parser.finish(&finish);
+        if let Some(tx) = tx {
+            emit_chat_delta(tx, &id, created, &model, &finished.delta);
+        }
+        finish = finished.parsed.finish_reason.clone();
+        Some(finished.parsed)
+    } else {
+        None
+    };
     if let Some(tx) = tx {
         let last = if chat {
             json!({
@@ -631,6 +725,7 @@ where
         created,
         model,
         text,
+        parsed,
         prompt_tokens,
         completion_tokens,
         finish_reason: finish,
@@ -639,7 +734,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn flush_stream(
+fn flush_chat_or_raw(
     tx: &tokio::sync::mpsc::UnboundedSender<String>,
     id: &str,
     created: u64,
@@ -648,19 +743,76 @@ fn flush_stream(
     emitted: &mut usize,
     chat: bool,
     hold: usize,
+    parser: Option<&mut ChatOutputParser>,
 ) -> redpyre_hal::Result<()> {
     let mut end = text.len().saturating_sub(hold);
     while end > *emitted && !text.is_char_boundary(end) {
         end -= 1;
     }
     if end > *emitted {
-        emit_delta(tx, id, created, model, &text[*emitted..end], chat);
+        if let Some(parser) = parser {
+            let delta = parser.push(&text[*emitted..end]);
+            emit_chat_delta(tx, id, created, model, &delta);
+        } else {
+            emit_delta(tx, id, created, model, &text[*emitted..end], chat);
+        }
         *emitted = end;
     }
     if tx.is_closed() {
         return Err(redpyre_hal::HalError::Message("client disconnected".into()));
     }
     Ok(())
+}
+
+fn emit_chat_delta(
+    tx: &tokio::sync::mpsc::UnboundedSender<String>,
+    id: &str,
+    created: u64,
+    model: &str,
+    delta: &crate::chat::ChatDelta,
+) {
+    if delta.reasoning_content.is_none() && delta.content.is_none() && delta.tool_calls.is_empty() {
+        return;
+    }
+    let mut payload = serde_json::Map::new();
+    if let Some(reasoning) = &delta.reasoning_content {
+        payload.insert("reasoning_content".into(), json!(reasoning));
+    }
+    if let Some(content) = &delta.content {
+        payload.insert("content".into(), json!(content));
+    }
+    if !delta.tool_calls.is_empty() {
+        let calls: Vec<Value> = delta
+            .tool_calls
+            .iter()
+            .map(|call| {
+                let mut function = serde_json::Map::new();
+                if let Some(name) = &call.name {
+                    function.insert("name".into(), json!(name));
+                }
+                if let Some(arguments) = &call.arguments {
+                    function.insert("arguments".into(), json!(arguments));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("index".into(), json!(call.index));
+                if let Some(id) = &call.id {
+                    obj.insert("id".into(), json!(id));
+                    obj.insert("type".into(), json!("function"));
+                }
+                obj.insert("function".into(), Value::Object(function));
+                Value::Object(obj)
+            })
+            .collect();
+        payload.insert("tool_calls".into(), Value::Array(calls));
+    }
+    let chunk = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": Value::Object(payload), "finish_reason": null}]
+    });
+    let _ = tx.send(format!("data: {chunk}\n\n"));
 }
 
 fn emit_delta(
@@ -700,6 +852,20 @@ fn stop_hit(text: &str, stop: &[String]) -> Option<usize> {
 
 fn completion_json(usage: &Usage, chat: bool) -> Value {
     let mut v = if chat {
+        let mut message = json!({"role": "assistant", "content": usage.text});
+        if let Some(parsed) = &usage.parsed {
+            message["content"] = if parsed.tool_calls.is_empty() || !parsed.content.is_empty() {
+                json!(parsed.content)
+            } else {
+                Value::Null
+            };
+            if let Some(reasoning) = &parsed.reasoning_content {
+                message["reasoning_content"] = json!(reasoning);
+            }
+            if !parsed.tool_calls.is_empty() {
+                message["tool_calls"] = tool_calls_json(&parsed.tool_calls);
+            }
+        }
         json!({
             "id": usage.id,
             "object": "chat.completion",
@@ -707,7 +873,7 @@ fn completion_json(usage: &Usage, chat: bool) -> Value {
             "model": usage.model,
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": usage.text},
+                "message": message,
                 "finish_reason": usage.finish_reason,
             }],
             "usage": {

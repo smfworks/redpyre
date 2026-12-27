@@ -395,6 +395,7 @@ fn chat_template_multiturn_and_parts() {
         &ChatTemplateKwargs {
             enable_thinking: Some(false),
             reasoning_effort: None,
+            ..ChatTemplateKwargs::default()
         },
         "</s>",
     )
