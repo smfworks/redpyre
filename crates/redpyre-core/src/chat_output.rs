@@ -106,7 +106,9 @@ impl ChatOutputParser {
 
     pub fn finish(&mut self, model_finish: &str) -> FinishedChatOutput {
         self.drive(true);
-        self.flush_open_tool();
+        if matches!(self.state, State::ToolName | State::ToolArgs) {
+            self.discard_open_tool();
+        }
         let delta = self.take_delta();
         FinishedChatOutput {
             delta,
@@ -115,7 +117,10 @@ impl ChatOutputParser {
     }
 
     pub fn parsed(&self, model_finish: &str) -> ParsedChatOutput {
-        let finish_reason = if !self.tool_calls.is_empty() {
+        let incomplete = matches!(self.state, State::ToolName | State::ToolArgs);
+        let finish_reason = if incomplete {
+            model_finish.to_string()
+        } else if !self.tool_calls.is_empty() {
             "tool_calls".into()
         } else {
             model_finish.to_string()
@@ -320,6 +325,19 @@ impl ChatOutputParser {
         } else {
             self.current_args.trim().to_string()
         };
+        if serde_json::from_str::<Value>(&arguments).is_err() {
+            if !self.content.is_empty() {
+                self.content.push_str("");
+            }
+            self.content.push_str(TOOL_CALLS);
+            self.content.push_str(&name);
+            self.content.push_str(ARGS);
+            self.content.push_str(&arguments);
+            self.current_name.clear();
+            self.current_args.clear();
+            self.state = State::Content;
+            return;
+        }
         self.tool_calls.push(ParsedToolCall {
             id: format!("call_{}", self.next_index),
             name,
@@ -328,6 +346,14 @@ impl ChatOutputParser {
         self.next_index += 1;
         self.current_name.clear();
         self.current_args.clear();
+        self.state = State::Content;
+    }
+
+    fn discard_open_tool(&mut self) {
+        self.current_name.clear();
+        self.current_args.clear();
+        self.name_emitted = false;
+        self.emitted_args = 0;
         self.state = State::Content;
     }
 
@@ -340,30 +366,6 @@ impl ChatOutputParser {
         if self.content.len() > self.emitted_content {
             delta.content = Some(self.content[self.emitted_content..].to_string());
             self.emitted_content = self.content.len();
-        }
-        if matches!(self.state, State::ToolName | State::ToolArgs) {
-            let name = self.current_name.trim();
-            if !self.name_emitted && !name.is_empty() && self.state == State::ToolArgs {
-                delta.tool_calls.push(ToolCallDelta {
-                    index: self.next_index,
-                    id: Some(format!("call_{}", self.next_index)),
-                    name: Some(name.to_string()),
-                    arguments: Some(String::new()),
-                });
-                self.name_emitted = true;
-            }
-            if self.current_args.len() > self.emitted_args {
-                let piece = self.current_args[self.emitted_args..].to_string();
-                self.emitted_args = self.current_args.len();
-                if self.name_emitted {
-                    delta.tool_calls.push(ToolCallDelta {
-                        index: self.next_index,
-                        id: None,
-                        name: None,
-                        arguments: Some(piece),
-                    });
-                }
-            }
         }
         while self.emitted_calls < self.tool_calls.len()
             && !matches!(self.state, State::ToolName | State::ToolArgs)
@@ -396,9 +398,18 @@ impl ChatOutputParser {
 
 /// Parse a complete generation. `parse_tools` enables `[TOOL_CALLS]` extraction.
 pub fn parse_chat_output(text: &str, parse_tools: bool) -> ParsedChatOutput {
+    parse_chat_output_with_finish(text, parse_tools, "stop")
+}
+
+/// Parse a generation and keep `model_finish` when a tool call is truncated.
+pub fn parse_chat_output_with_finish(
+    text: &str,
+    parse_tools: bool,
+    model_finish: &str,
+) -> ParsedChatOutput {
     let mut parser = ChatOutputParser::new(parse_tools);
     let _ = parser.push(text);
-    parser.finish("stop").parsed
+    parser.finish(model_finish).parsed
 }
 
 pub fn tool_calls_json(calls: &[ParsedToolCall]) -> Value {

@@ -92,11 +92,11 @@ NemoChonk Nano (`general.architecture = nemochonk`) loads from the ggml-org MXFP
 
 The OpenAI-compatible `/v1/chat/completions` endpoint is usable by agents such as Hermes Agent. For NemoChonk it speaks the model's native Tekken / Mistral v15 format:
 
-- Request `tools` are rendered as `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]` before `[MODEL_SETTINGS]`. `tool_choice` may be `auto`, `none`, `required`, or a named function.
-- Assistant tool calls are parsed from `[TOOL_CALLS]name[ARGS]{json}` into OpenAI `tool_calls`. Multiple calls are supported. When the model calls a tool, `finish_reason` is `tool_calls`.
-- Multi-turn history may include assistant `tool_calls` and `role: "tool"` results, which are rendered as `[TOOL_RESULTS]...[/TOOL_RESULTS]` in call-id order.
+- Request `tools` are rendered as `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]` before `[MODEL_SETTINGS]`, using Hugging Face / llama.cpp `tojson` spacing and insertion order. `tool_choice` may be `auto`, `none`, `required`, or a named function. `required` and named choices are validated and enforced; `parallel_tool_calls: false` keeps only the first call.
+- Assistant tool calls are parsed from `[TOOL_CALLS]name[ARGS]{json}` into OpenAI `tool_calls`. Multiple calls are supported. When the model calls a tool, `finish_reason` is `tool_calls`. Truncated or invalid-JSON calls are not returned as executable tool calls, and a length stop stays `length`.
+- Multi-turn history may include assistant `tool_calls` and `role: "tool"` results, which are rendered as `[TOOL_RESULTS]...[/TOOL_RESULTS]` in call-id order. Consecutive assistant messages share one `</s>`.
 - `[THINK]...[/THINK]` reasoning is returned in `reasoning_content` and is not treated as a tool call. Streaming holds back markers that are split across chunks.
-- Top-level `reasoning_effort` is accepted, as is `chat_template_kwargs.reasoning_effort`. OpenAI-style values map onto the model's `low` / `high` / `max` levels: `none`/`minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max`/`ultra` → `max`. Unset effort stays `high`.
+- Top-level `reasoning_effort` is accepted, as is `chat_template_kwargs.reasoning_effort`. OpenAI-style values map onto the model's `low` / `high` / `max` levels: `none`/`minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max`/`ultra` → `max`. Unset effort stays `high`. Unknown values are rejected.
 
 Raw `/v1/completions`, non-NemoChonk chat, and MTP speculative decoding keep their previous behavior.
 

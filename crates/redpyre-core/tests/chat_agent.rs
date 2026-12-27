@@ -1,6 +1,7 @@
 use redpyre_core::chat::{
-    encode_nemochonk_chat, map_reasoning_effort, parse_chat_output, parse_messages,
-    render_nemochonk_chat, resolve_reasoning_effort, ChatOutputParser, ChatTemplateKwargs,
+    constrain_parsed_tools, encode_nemochonk_chat, map_reasoning_effort, parse_chat_output,
+    parse_chat_output_with_finish, parse_messages, render_nemochonk_chat, resolve_reasoning_effort,
+    tojson, validate_tool_request, ChatOutputParser, ChatTemplateKwargs, ParsedChatOutput,
     ToolChoice,
 };
 use redpyre_core::fixture::write_tiny_nemochonk_http_gguf;
@@ -48,30 +49,37 @@ fn kwargs_with_tools(tools: Vec<Value>) -> ChatTemplateKwargs {
 
 #[test]
 fn maps_common_openai_reasoning_effort_values() {
-    assert_eq!(map_reasoning_effort("low"), "low");
-    assert_eq!(map_reasoning_effort("minimal"), "low");
-    assert_eq!(map_reasoning_effort("none"), "low");
-    assert_eq!(map_reasoning_effort("medium"), "high");
-    assert_eq!(map_reasoning_effort("high"), "high");
-    assert_eq!(map_reasoning_effort("xhigh"), "max");
-    assert_eq!(map_reasoning_effort("max"), "max");
-    assert_eq!(map_reasoning_effort("ultra"), "max");
-    assert_eq!(map_reasoning_effort("unknown"), "high");
+    assert_eq!(map_reasoning_effort("low").unwrap(), "low");
+    assert_eq!(map_reasoning_effort("minimal").unwrap(), "low");
+    assert_eq!(map_reasoning_effort("none").unwrap(), "low");
+    assert_eq!(map_reasoning_effort("medium").unwrap(), "high");
+    assert_eq!(map_reasoning_effort("high").unwrap(), "high");
+    assert_eq!(map_reasoning_effort("xhigh").unwrap(), "max");
+    assert_eq!(map_reasoning_effort("max").unwrap(), "max");
+    assert_eq!(map_reasoning_effort("ultra").unwrap(), "max");
+    assert!(map_reasoning_effort("unknown").is_err());
 }
 
 #[test]
 fn top_level_reasoning_effort_is_used_when_kwargs_omit_it() {
     let kwargs = ChatTemplateKwargs::default();
-    assert_eq!(resolve_reasoning_effort(Some("medium"), &kwargs), "high");
-    assert_eq!(resolve_reasoning_effort(Some("max"), &kwargs), "max");
-    assert_eq!(resolve_reasoning_effort(None, &kwargs), "high");
+    assert_eq!(
+        resolve_reasoning_effort(Some("medium"), &kwargs).unwrap(),
+        "high"
+    );
+    assert_eq!(
+        resolve_reasoning_effort(Some("max"), &kwargs).unwrap(),
+        "max"
+    );
+    assert_eq!(resolve_reasoning_effort(None, &kwargs).unwrap(), "high");
+    assert!(resolve_reasoning_effort(Some("unknown"), &kwargs).is_err());
 
     let kwargs = ChatTemplateKwargs {
         reasoning_effort: Some("low".into()),
         ..ChatTemplateKwargs::default()
     };
     assert_eq!(
-        resolve_reasoning_effort(Some("max"), &kwargs),
+        resolve_reasoning_effort(Some("max"), &kwargs).unwrap(),
         "low",
         "chat_template_kwargs.reasoning_effort stays more specific than the top-level field"
     );
@@ -92,10 +100,9 @@ fn render_includes_available_tools_before_model_settings() {
         tools_at < settings_at,
         "AVAILABLE_TOOLS must precede MODEL_SETTINGS: {rendered}"
     );
-    assert!(
-        rendered.contains("\"name\":\"get_weather\"")
-            || rendered.contains("\"name\": \"get_weather\"")
-    );
+    assert!(rendered.contains(
+        "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}][/AVAILABLE_TOOLS]"
+    ));
     assert!(rendered.contains("[/AVAILABLE_TOOLS]"));
     assert!(rendered.contains("[INST]Weather in Paris?[/INST]"));
 }
@@ -373,6 +380,170 @@ fn streaming_plain_text_without_markers_stays_in_content() {
     assert!(done.parsed.tool_calls.is_empty());
 }
 
+#[test]
+fn available_tools_tojson_matches_hf_and_llama_cpp() {
+    let tool = json!({
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "description": "Café lookup",
+            "parameters": {
+                "z_first": true,
+                "a_second": {"type": "string"}
+            }
+        }
+    });
+    let rendered = render_nemochonk_chat(
+        &parse_messages(&json!([{"role": "user", "content": "Hi"}])).unwrap(),
+        &kwargs_with_tools(vec![tool]),
+        "</s>",
+    )
+    .unwrap();
+    assert!(rendered.contains(
+        "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"lookup\", \"description\": \"Café lookup\", \"parameters\": {\"z_first\": true, \"a_second\": {\"type\": \"string\"}}}}][/AVAILABLE_TOOLS]"
+    ));
+    assert_eq!(
+        tojson(&json!({"b": 1, "a": "é"})),
+        "{\"b\": 1, \"a\": \"é\"}"
+    );
+}
+
+#[test]
+fn consecutive_assistants_share_one_eos_and_join_with_blank_line() {
+    let rendered = render_nemochonk_chat(
+        &parse_messages(&json!([
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello"},
+            {"role": "assistant", "content": "Again"}
+        ]))
+        .unwrap(),
+        &ChatTemplateKwargs::default(),
+        "</s>",
+    )
+    .unwrap();
+    assert!(
+        rendered.contains("[INST]Hi[/INST]Hello\n\nAgain</s>"),
+        "{rendered}"
+    );
+    assert_eq!(rendered.matches("</s>").count(), 1);
+}
+
+#[test]
+fn adjacent_text_parts_concatenate_directly() {
+    let rendered = render_nemochonk_chat(
+        &parse_messages(&json!([{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Hello"},
+                {"type": "text", "text": "world"}
+            ]
+        }]))
+        .unwrap(),
+        &ChatTemplateKwargs::default(),
+        "</s>",
+    )
+    .unwrap();
+    assert!(rendered.contains("[INST]Helloworld[/INST]"), "{rendered}");
+}
+
+#[test]
+fn historical_tool_arguments_use_tojson_and_empty_becomes_object() {
+    let rendered = render_nemochonk_chat(
+        &parse_messages(&json!([
+            {"role": "user", "content": "Hi"},
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": {"city": "Paris", "units": "C"}}},
+                    {"id": "call_2", "type": "function", "function": {"name": "noop", "arguments": ""}}
+                ]
+            }
+        ]))
+        .unwrap(),
+        &ChatTemplateKwargs::default(),
+        "</s>",
+    )
+    .unwrap();
+    assert!(
+        rendered.contains("[TOOL_CALLS]lookup[ARGS]{\"city\": \"Paris\", \"units\": \"C\"}"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("[TOOL_CALLS]noop[ARGS]{}"), "{rendered}");
+}
+
+#[test]
+fn named_tool_choice_missing_from_tools_is_rejected() {
+    let err = validate_tool_request(&ChatTemplateKwargs {
+        tools: vec![weather_tool()],
+        tool_choice: ToolChoice::Named("terminal".into()),
+        ..ChatTemplateKwargs::default()
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("terminal"));
+}
+
+#[test]
+fn required_tool_choice_without_tools_is_rejected() {
+    let err = validate_tool_request(&ChatTemplateKwargs {
+        tool_choice: ToolChoice::Required,
+        ..ChatTemplateKwargs::default()
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("required"));
+}
+
+#[test]
+fn required_and_named_choices_are_enforced_on_output() {
+    let mut parsed = ParsedChatOutput {
+        reasoning_content: None,
+        content: "no tool".into(),
+        tool_calls: Vec::new(),
+        finish_reason: "stop".into(),
+    };
+    let required = ChatTemplateKwargs {
+        tools: vec![weather_tool()],
+        tool_choice: ToolChoice::Required,
+        ..ChatTemplateKwargs::default()
+    };
+    assert!(constrain_parsed_tools(&mut parsed, &required).is_err());
+
+    let mut parsed = parse_chat_output(
+        "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}[TOOL_CALLS]terminal[ARGS]{\"command\": \"ls\"}",
+        true,
+    );
+    let named = ChatTemplateKwargs {
+        tools: vec![weather_tool(), terminal_tool()],
+        tool_choice: ToolChoice::Named("terminal".into()),
+        parallel_tool_calls: false,
+        ..ChatTemplateKwargs::default()
+    };
+    constrain_parsed_tools(&mut parsed, &named).unwrap();
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "terminal");
+}
+
+#[test]
+fn truncated_tool_call_is_not_emitted_and_keeps_length() {
+    let parsed = parse_chat_output_with_finish(
+        "[THINK]need a tool[/THINK][TOOL_CALLS]terminal[ARGS]{\"command\":",
+        true,
+        "length",
+    );
+    assert!(parsed.tool_calls.is_empty());
+    assert_eq!(parsed.finish_reason, "length");
+    assert_eq!(parsed.reasoning_content.as_deref(), Some("need a tool"));
+}
+
+#[test]
+fn invalid_tool_arguments_are_not_executable_calls() {
+    let parsed = parse_chat_output("[TOOL_CALLS]terminal[ARGS]{not-json}", true);
+    assert!(parsed.tool_calls.is_empty());
+    assert!(parsed
+        .content
+        .contains("[TOOL_CALLS]terminal[ARGS]{not-json}"));
+    assert_eq!(parsed.finish_reason, "stop");
+}
+
 fn temp_model(tag: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "redpyre-chat-agent-{}-{tag}.gguf",
@@ -444,6 +615,37 @@ async fn chat_accepts_tools_tool_results_and_top_level_effort() {
     let resp = post_json(&format!("{base}/v1/chat/completions"), &follow).await;
     assert_eq!(resp["object"], "chat.completion");
 
+    let (status, err) = post_status(
+        &format!("{base}/v1/chat/completions"),
+        &json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "reasoning_effort": "unknown",
+            "max_tokens": 1
+        }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("reasoning_effort"));
+
+    let (status, err) = post_status(
+        &format!("{base}/v1/chat/completions"),
+        &json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "tools": [terminal_tool()],
+            "tool_choice": {"type": "function", "function": {"name": "missing"}},
+            "max_tokens": 1
+        }),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("missing"));
+
     handle.abort();
     let _ = std::fs::remove_file(model);
 }
@@ -478,6 +680,12 @@ async fn raw_completions_are_unchanged_by_chat_tool_support() {
     assert!(ok["choices"][0]["text"].is_string());
     handle.abort();
     let _ = std::fs::remove_file(model);
+}
+
+async fn post_status(url: &str, body: &Value) -> (u16, Value) {
+    let (status, text) = post_raw(url, &body.to_string()).await;
+    let v = serde_json::from_str(&text).unwrap_or(Value::Null);
+    (status, v)
 }
 
 async fn post_json(url: &str, body: &Value) -> Value {

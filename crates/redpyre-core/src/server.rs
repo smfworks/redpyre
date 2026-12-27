@@ -19,9 +19,9 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio_stream::StreamExt;
 
 use crate::chat::{
-    encode_nemochonk_chat, parse_messages, parse_tool_choice, parse_tools, render_plain_chat,
-    resolve_reasoning_effort, should_parse_tool_calls, tool_calls_json, ChatOutputParser,
-    ChatTemplateKwargs, ParsedChatOutput,
+    constrain_parsed_tools, encode_nemochonk_chat, parse_messages, parse_tool_choice, parse_tools,
+    render_plain_chat, resolve_reasoning_effort, should_parse_tool_calls, tool_calls_json,
+    validate_tool_request, ChatOutputParser, ChatTemplateKwargs, ParsedChatOutput,
 };
 use crate::config::ArchKind;
 use crate::model::{LoadedModel, Runtime};
@@ -197,6 +197,7 @@ struct ChatRequest {
     tools: Option<Value>,
     tool_choice: Option<Value>,
     reasoning_effort: Option<String>,
+    parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -252,10 +253,16 @@ async fn chat_completions(State(state): State<AppState>, body: Body) -> Response
         }
     };
     let mut kwargs = parse_kwargs(req.chat_template_kwargs.as_ref());
-    kwargs.reasoning_effort = Some(resolve_reasoning_effort(
-        req.reasoning_effort.as_deref(),
-        &kwargs,
-    ));
+    match resolve_reasoning_effort(req.reasoning_effort.as_deref(), &kwargs) {
+        Ok(effort) => kwargs.reasoning_effort = Some(effort),
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                &e.to_string(),
+                "invalid_request_error",
+            )
+        }
+    }
     match parse_tools(req.tools.as_ref()) {
         Ok(tools) => kwargs.tools = tools,
         Err(e) => {
@@ -276,7 +283,18 @@ async fn chat_completions(State(state): State<AppState>, body: Body) -> Response
             )
         }
     }
+    if let Some(parallel) = req.parallel_tool_calls {
+        kwargs.parallel_tool_calls = parallel;
+    }
+    if let Err(e) = validate_tool_request(&kwargs) {
+        return openai_error(
+            StatusCode::BAD_REQUEST,
+            &e.to_string(),
+            "invalid_request_error",
+        );
+    }
     let parse_tools = should_parse_tool_calls(&kwargs);
+    let tool_kwargs = kwargs.clone();
     let stream = req.stream.unwrap_or(false);
     let include_usage = req
         .stream_options
@@ -304,6 +322,7 @@ async fn chat_completions(State(state): State<AppState>, body: Body) -> Response
         include_usage,
         true,
         parse_tools,
+        Some(tool_kwargs),
     )
     .await
 }
@@ -357,6 +376,7 @@ async fn completions(State(state): State<AppState>, body: Body) -> Response {
         include_usage,
         false,
         false,
+        None,
     )
     .await
 }
@@ -417,6 +437,7 @@ async fn run_completion<F>(
     include_usage: bool,
     chat: bool,
     parse_tools: bool,
+    tool_kwargs: Option<ChatTemplateKwargs>,
 ) -> Response
 where
     F: FnOnce(&Engine) -> redpyre_hal::Result<Vec<u32>> + Send + 'static,
@@ -448,6 +469,7 @@ where
                     &stop,
                     chat,
                     parse_tools,
+                    tool_kwargs.as_ref(),
                     Some(&tx),
                     req_id,
                 )
@@ -502,6 +524,7 @@ where
             &stop,
             chat,
             parse_tools,
+            tool_kwargs.as_ref(),
             None,
             req_id,
         )
@@ -545,6 +568,7 @@ fn complete_locked<F>(
     stop: &[String],
     chat: bool,
     parse_tools: bool,
+    tool_kwargs: Option<&ChatTemplateKwargs>,
     tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
     req_id: u64,
 ) -> Result<Usage, ApiError>
@@ -691,7 +715,14 @@ where
         if tx.is_none() {
             let _ = parser.push(&text);
         }
-        let finished = parser.finish(&finish);
+        let mut finished = parser.finish(&finish);
+        if let Some(kwargs) = tool_kwargs {
+            constrain_parsed_tools(&mut finished.parsed, kwargs).map_err(|e| ApiError {
+                status: StatusCode::BAD_REQUEST,
+                message: e.to_string(),
+                kind: "invalid_request_error",
+            })?;
+        }
         if let Some(tx) = tx {
             emit_chat_delta(tx, &id, created, &model, &finished.delta);
         }

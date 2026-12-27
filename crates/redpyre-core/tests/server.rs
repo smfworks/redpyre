@@ -288,7 +288,7 @@ fn chat_template_multiturn_and_parts() {
         {"type": "text", "text": "world"}
     ]))
     .unwrap();
-    assert_eq!(parts, "Hello\n\nworld");
+    assert_eq!(parts, "Helloworld");
 
     let think_ids = encode_nemochonk_chat(
         &{
