@@ -89,7 +89,25 @@ NemoChonk Nano (`general.architecture = nemochonk`) loads from the ggml-org MXFP
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --mtp-model /path/to/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --host 127.0.0.1 --port 8080 --backend vk
+```
 
+### Chat, reasoning and tools
+
+The OpenAI-compatible `/v1/chat/completions` endpoint supports Hermes Agent with NemoChonk's native Tekken / Mistral v15 format.
+
+- Supply OpenAI function definitions in `tools`. Each function needs a unique name of 1–64 ASCII letters, digits, underscores or hyphens. The prompt places `[AVAILABLE_TOOLS]...[/AVAILABLE_TOOLS]` before `[MODEL_SETTINGS]` and preserves JSON key order and Hugging Face / llama.cpp spacing.
+- Set `tool_choice` to `auto`, `none`, `required` or a named function such as `{"type":"function","function":{"name":"lookup"}}`. Required and named choices need a positive token budget and a model that supports tools. Invalid requests return HTTP 400 before streaming begins.
+- A response may start with whitespace and `[THINK]...[/THINK]` blocks. Their text goes to `reasoning_content`. The server recognizes native control tokens by tokenizer metadata. Ordinary tokens spelling markers remain literal text.
+- The server accepts `[TOOL_CALLS]name[ARGS]{...}` for offered functions, including after an assistant preamble. Both JSON and SSE preserve the preamble in `content` alongside `tool_calls`. The server waits for a complete JSON object and the next control or end of generation before sending a call. Parallel calls have distinct IDs. With `parallel_tool_calls: false` the server returns only the first eligible call.
+- Normal tool completion sets `finish_reason` to `tool_calls`. Malformed or incomplete calls stay in `content`. A token limit interrupting a call keeps `length`, including for required and named choices. If the model otherwise fails to make a required or named call, the server returns HTTP 500 with `server_error` or an SSE error event.
+- In multi-turn history, identify each assistant call with an `id` and each following tool result with the matching `tool_call_id`. Results are rendered once each in call order as `[TOOL_RESULTS]...[/TOOL_RESULTS]`. Consecutive assistant messages share one `</s>`.
+- NemoChonk accepts `reasoning_effort` at the top level or in `chat_template_kwargs`. The nested value takes precedence. `none`, `minimal` and `low` map to `low`. `medium` and `high` map to `high` (the default). `xhigh`, `max` and `ultra` map to `max`. Plain chat models ignore effort settings.
+
+The Rust helper `parse_chat_output(text, true)` has no token IDs. It treats a complete call at the end of a preamble as intentional. A literal example with identical text can therefore parse as a call. Use `false` to disable call extraction when reading plain text.
+
+### Verify a checkpoint
+
+```bash
 ./target/release/redpyre verify \
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --prompt "Hello" --backend vk

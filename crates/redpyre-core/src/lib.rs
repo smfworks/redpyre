@@ -1,6 +1,7 @@
 //! Dense Llama/Qwen-style and MoE transformer runtime.
 
 pub mod chat;
+mod chat_output;
 pub mod config;
 mod error_map;
 pub mod fixture;

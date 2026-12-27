@@ -36,6 +36,8 @@ pub struct Tokenizer {
     /// Special / added tokens matched atomically before BPE/SPM.
     specials: Vec<(String, u32)>,
     special_ids: Vec<bool>,
+    // Explicit metadata only. Vocabulary spelling heuristics are insufficient for chat.
+    control_ids: Vec<bool>,
     stop_ids: Vec<u32>,
 }
 
@@ -59,6 +61,7 @@ impl Tokenizer {
             byte_decoder,
             specials: Vec::new(),
             special_ids: Vec::new(),
+            control_ids: Vec::new(),
             stop_ids: Vec::new(),
         };
         tok.rebuild_specials_from_vocab();
@@ -205,7 +208,9 @@ impl Tokenizer {
         tok.add_bos = false;
         tok.bos = None;
         tok.eos = None;
+        tok.control_ids.resize(tok.tokens.len(), false);
         for (content, id, special) in added_specials {
+            tok.control_ids[id as usize] = special;
             if special || is_special_piece(&content) {
                 tok.mark_special(id, &content);
             }
@@ -438,7 +443,7 @@ impl Tokenizer {
     pub fn decode_with_specials(&self, ids: &[u32], keep_specials: bool) -> String {
         match self.kind {
             TokenizerKind::ByteBpe | TokenizerKind::Tekken { .. } => {
-                self.decode_byte_bpe(ids, keep_specials)
+                self.decode_bytes(ids, keep_specials)
             }
             TokenizerKind::SentencePiece => self.decode_spm(ids, keep_specials),
             TokenizerKind::Vocab => self.decode_vocab(ids, keep_specials),
@@ -471,45 +476,44 @@ impl Tokenizer {
         s
     }
 
-    fn decode_byte_bpe(&self, ids: &[u32], keep_specials: bool) -> String {
-        let mut bytes = Vec::new();
-        for &id in ids {
-            if self.skip_id(id, keep_specials) {
-                continue;
-            }
-            if let Some(tok) = self.tokens.get(id as usize) {
-                if self.special_ids.get(id as usize).copied().unwrap_or(false) {
-                    bytes.extend(tok.as_bytes());
-                    continue;
+    fn append_bytes(&self, id: u32, bytes: &mut Vec<u8>) {
+        let Some(tok) = self.tokens.get(id as usize) else {
+            return;
+        };
+        match self.kind {
+            TokenizerKind::SentencePiece => {
+                if let Some(b) = parse_byte_token(tok) {
+                    bytes.push(b);
+                } else {
+                    bytes.extend(tok.replace('▁', " ").as_bytes());
                 }
+            }
+            TokenizerKind::Vocab => bytes.extend(tok.as_bytes()),
+            _ if self.special_ids[id as usize] => bytes.extend(tok.as_bytes()),
+            _ => {
                 for ch in tok.chars() {
                     if let Some(&b) = self.byte_decoder.get(&ch) {
                         bytes.push(b);
                     } else {
-                        bytes.extend(ch.to_string().into_bytes());
+                        bytes.extend(ch.encode_utf8(&mut [0; 4]).as_bytes());
                     }
                 }
+            }
+        }
+    }
+
+    fn decode_bytes(&self, ids: &[u32], keep_specials: bool) -> String {
+        let mut bytes = Vec::new();
+        for &id in ids {
+            if !self.skip_id(id, keep_specials) {
+                self.append_bytes(id, &mut bytes);
             }
         }
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
     fn decode_spm(&self, ids: &[u32], keep_specials: bool) -> String {
-        let mut bytes = Vec::new();
-        for &id in ids {
-            if self.skip_id(id, keep_specials) {
-                continue;
-            }
-            let Some(tok) = self.tokens.get(id as usize) else {
-                continue;
-            };
-            if let Some(b) = parse_byte_token(tok) {
-                bytes.push(b);
-            } else {
-                bytes.extend(tok.replace('▁', " ").into_bytes());
-            }
-        }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let text = self.decode_bytes(ids, keep_specials);
         text.strip_prefix(' ').unwrap_or(&text).to_string()
     }
 
@@ -523,7 +527,16 @@ impl Tokenizer {
                 self.special_ids[i] = true;
             }
         }
+        self.control_ids.clone_from(&self.special_ids);
         self.rebuild_specials_from_vocab();
+    }
+
+    pub(crate) fn control_piece(&self, id: u32) -> Option<&str> {
+        if self.control_ids.get(id as usize).copied()? {
+            self.tokens.get(id as usize).map(String::as_str)
+        } else {
+            None
+        }
     }
 
     fn rebuild_specials_from_vocab(&mut self) {
@@ -642,6 +655,48 @@ impl Tokenizer {
 enum TextPiece<'a> {
     Special(u32),
     Raw(&'a str),
+}
+
+/// Hold an incomplete UTF-8 suffix across accepted tokens. Invalid byte
+/// sequences retain the usual lossy rendering, but cannot authorize a call.
+#[derive(Default)]
+pub(crate) struct GenerationDecoder {
+    pending: Vec<u8>,
+    started: bool,
+}
+
+impl GenerationDecoder {
+    pub(crate) fn push(&mut self, tok: &Tokenizer, id: u32, last: bool) -> (String, bool) {
+        if Some(id) != tok.bos && !tok.is_stop(id) {
+            tok.append_bytes(id, &mut self.pending);
+        }
+        let mut end = self.pending.len();
+        let mut valid = true;
+        let mut offset = 0;
+        while let Err(err) = std::str::from_utf8(&self.pending[offset..]) {
+            offset += err.valid_up_to();
+            if let Some(n) = err.error_len() {
+                valid = false;
+                offset += n;
+            } else {
+                if last {
+                    valid = false;
+                } else {
+                    end = offset;
+                }
+                break;
+            }
+        }
+        let mut text = String::from_utf8_lossy(&self.pending[..end]).into_owned();
+        self.pending.drain(..end);
+        if !self.started && !text.is_empty() {
+            self.started = true;
+            if tok.kind == TokenizerKind::SentencePiece && text.starts_with(' ') {
+                text.remove(0);
+            }
+        }
+        (text, valid)
+    }
 }
 
 fn is_special_piece(tok: &str) -> bool {

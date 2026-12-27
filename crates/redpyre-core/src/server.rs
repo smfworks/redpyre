@@ -1,5 +1,6 @@
 //! OpenAI-compatible HTTP server (`redpyre serve`).
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +19,12 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, Semaphore};
 use tokio_stream::StreamExt;
 
-use crate::chat::{encode_nemochonk_chat, parse_messages, render_plain_chat, ChatTemplateKwargs};
+use crate::chat::{
+    encode_nemochonk_chat, enforce_tool_choice, parse_messages, parse_tool_choice, parse_tools,
+    parser_for_kwargs, render_plain_chat, resolve_reasoning_effort, tool_calls_json,
+    validate_tool_request, ChatTemplateKwargs, ParsedChatOutput, ToolChoice,
+};
+use crate::chat_output::{PieceKind, MARKERS};
 use crate::config::ArchKind;
 use crate::model::{LoadedModel, Runtime};
 use crate::mtp::{MtpRuntime, MtpWeights};
@@ -57,6 +63,7 @@ pub(crate) struct Engine {
 
 #[derive(Clone)]
 struct AppState {
+    nemochonk: bool,
     engine: Arc<Mutex<Engine>>,
     infer: Arc<Semaphore>,
     served_model_name: String,
@@ -67,6 +74,7 @@ struct AppState {
 
 pub(crate) fn router(state_engine: Engine, max_request_bytes: usize) -> Router {
     let state = AppState {
+        nemochonk: state_engine.spec.runtime.model.config.kind == ArchKind::NemoChonk,
         served_model_name: state_engine.served_model_name.clone(),
         defaults: state_engine.defaults.clone(),
         engine: Arc::new(Mutex::new(state_engine)),
@@ -112,9 +120,14 @@ pub(crate) fn load_engine(cfg: &ServeConfig) -> redpyre_hal::Result<Engine> {
     })
 }
 
+/// Build the HTTP application without binding a listener.
+pub fn app(cfg: &ServeConfig) -> anyhow_lite::Result<Router> {
+    let engine = load_engine(cfg).map_err(|e| anyhow_lite::Error(e.to_string()))?;
+    Ok(router(engine, cfg.max_request_bytes))
+}
+
 pub async fn serve(cfg: ServeConfig) -> anyhow_lite::Result<()> {
-    let engine = load_engine(&cfg).map_err(|e| anyhow_lite::Error(e.to_string()))?;
-    let app = router(engine, cfg.max_request_bytes);
+    let app = app(&cfg)?;
     let addr: SocketAddr = format!("{}:{}", cfg.host, cfg.port)
         .parse()
         .map_err(|e| anyhow_lite::Error(format!("bind address: {e}")))?;
@@ -190,6 +203,10 @@ struct ChatRequest {
     stream: Option<bool>,
     stream_options: Option<StreamOptions>,
     chat_template_kwargs: Option<Value>,
+    tools: Option<Value>,
+    tool_choice: Option<Value>,
+    reasoning_effort: Option<Value>,
+    parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,7 +261,17 @@ async fn chat_completions(State(state): State<AppState>, body: Body) -> Response
             )
         }
     };
-    let kwargs = parse_kwargs(req.chat_template_kwargs.as_ref());
+    let kwargs = match parse_kwargs(&req, state.nemochonk) {
+        Ok(kwargs) => kwargs,
+        Err(e) => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                &e.to_string(),
+                "invalid_request_error",
+            )
+        }
+    };
+    let tool_kwargs = kwargs.clone();
     let stream = req.stream.unwrap_or(false);
     let include_usage = req
         .stream_options
@@ -271,6 +298,7 @@ async fn chat_completions(State(state): State<AppState>, body: Body) -> Response
         stream,
         include_usage,
         true,
+        Some(tool_kwargs),
     )
     .await
 }
@@ -323,6 +351,7 @@ async fn completions(State(state): State<AppState>, body: Body) -> Response {
         stream,
         include_usage,
         false,
+        None,
     )
     .await
 }
@@ -347,17 +376,49 @@ fn sample_from_comp(req: &CompletionsRequest, defaults: &SampleParams) -> Sample
     }
 }
 
-fn parse_kwargs(v: Option<&Value>) -> ChatTemplateKwargs {
-    let Some(v) = v else {
-        return ChatTemplateKwargs::default();
+fn parse_kwargs(req: &ChatRequest, nemochonk: bool) -> redpyre_hal::Result<ChatTemplateKwargs> {
+    use crate::error_map::error_map;
+
+    let mut kwargs = ChatTemplateKwargs {
+        tools: parse_tools(req.tools.as_ref())?,
+        tool_choice: parse_tool_choice(req.tool_choice.as_ref())?,
+        parallel_tool_calls: req.parallel_tool_calls.unwrap_or(true),
+        ..ChatTemplateKwargs::default()
     };
-    ChatTemplateKwargs {
-        enable_thinking: v.get("enable_thinking").and_then(|x| x.as_bool()),
-        reasoning_effort: v
-            .get("reasoning_effort")
-            .and_then(|x| x.as_str())
-            .map(ToOwned::to_owned),
+    validate_tool_request(&kwargs)?;
+    if matches!(
+        kwargs.tool_choice,
+        ToolChoice::Required | ToolChoice::Named(_)
+    ) {
+        if !nemochonk {
+            return Err(error_map(
+                "this model does not support required or named tool_choice",
+            ));
+        }
+        if req.max_completion_tokens.or(req.max_tokens) == Some(0) {
+            return Err(error_map(
+                "required or named tool_choice needs a positive token budget",
+            ));
+        }
     }
+    if nemochonk {
+        let nested = req.chat_template_kwargs.as_ref();
+        kwargs.enable_thinking = nested
+            .and_then(|v| v.get("enable_thinking"))
+            .and_then(Value::as_bool);
+        let effort = |v: &Value| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| error_map("reasoning_effort must be a string"))
+        };
+        kwargs.reasoning_effort = nested
+            .and_then(|v| v.get("reasoning_effort"))
+            .map(effort)
+            .transpose()?;
+        let top = req.reasoning_effort.as_ref().map(effort).transpose()?;
+        kwargs.reasoning_effort = Some(resolve_reasoning_effort(top.as_deref(), &kwargs)?);
+    }
+    Ok(kwargs)
 }
 
 fn parse_stop(v: Option<&Value>) -> Vec<String> {
@@ -381,6 +442,7 @@ async fn run_completion<F>(
     stream: bool,
     include_usage: bool,
     chat: bool,
+    tool_kwargs: Option<ChatTemplateKwargs>,
 ) -> Response
 where
     F: FnOnce(&Engine) -> redpyre_hal::Result<Vec<u32>> + Send + 'static,
@@ -411,6 +473,7 @@ where
                     max_tokens,
                     &stop,
                     chat,
+                    tool_kwargs.as_ref(),
                     Some(&tx),
                     req_id,
                 )
@@ -458,7 +521,15 @@ where
         let _permit = permit;
         let mut guard = engine.blocking_lock();
         complete_locked(
-            &mut guard, prompt_fn, sample, max_tokens, &stop, chat, None, req_id,
+            &mut guard,
+            prompt_fn,
+            sample,
+            max_tokens,
+            &stop,
+            chat,
+            tool_kwargs.as_ref(),
+            None,
+            req_id,
         )
     })
     .await;
@@ -478,6 +549,7 @@ struct Usage {
     created: u64,
     model: String,
     text: String,
+    parsed: Option<ParsedChatOutput>,
     prompt_tokens: usize,
     completion_tokens: usize,
     finish_reason: String,
@@ -498,6 +570,7 @@ fn complete_locked<F>(
     max_tokens: Option<usize>,
     stop: &[String],
     chat: bool,
+    tool_kwargs: Option<&ChatTemplateKwargs>,
     tx: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
     req_id: u64,
 ) -> Result<Usage, ApiError>
@@ -535,6 +608,7 @@ where
             created,
             model: engine.served_model_name.clone(),
             text: String::new(),
+            parsed: None,
             prompt_tokens: tokens.len(),
             completion_tokens: 0,
             finish_reason: "length".into(),
@@ -564,48 +638,111 @@ where
         let _ = tx.send(format!("data: {role_chunk}\n\n"));
     }
     let mut text = String::new();
-    let mut emitted = 0usize;
     let mut finish = "length".to_string();
     let mut completion_tokens = 0usize;
     let prompt_tokens = tokens.len();
     let stop_ids = engine.spec.runtime.model.tokenizer.stop_ids().to_vec();
+    let mut parser = tool_kwargs
+        .filter(|_| engine.spec.runtime.model.config.kind == ArchKind::NemoChonk)
+        .map(|kwargs| parser_for_kwargs(true, kwargs));
     let hold = stop
         .iter()
-        .map(|s| s.len())
+        .map(String::len)
         .max()
         .unwrap_or(0)
         .saturating_sub(1);
-    let generated = engine
+    // Stop strings may cross token boundaries. Keep token metadata until
+    // the corresponding bytes are safe to publish, even for non-SSE JSON.
+    let mut queue = VecDeque::new();
+    let mut emitted = 0;
+    let mut flush = |text: &str, queue: &mut VecDeque<(usize, PieceKind)>, last: bool| {
+        let safe = if last {
+            text.len()
+        } else {
+            text.len().saturating_sub(hold)
+        };
+        while let Some(&(end, kind)) = queue.front() {
+            if !last && end > safe {
+                break;
+            }
+            queue.pop_front();
+            if emitted == text.len() {
+                break;
+            }
+            let slice = &text[emitted..end.min(text.len())];
+            if let Some(parser) = &mut parser {
+                // A stop string can cut through the middle of a control token.
+                let kind = if end > text.len() && matches!(kind, PieceKind::Control) {
+                    PieceKind::Text
+                } else {
+                    kind
+                };
+                let delta = parser.push_native(slice, kind);
+                if let Some(tx) = tx {
+                    emit_chat_delta(tx, &id, created, &model, &delta);
+                }
+            } else if let Some(tx) = tx {
+                emit_delta(tx, &id, created, &model, slice, chat);
+            }
+            emitted = end.min(text.len());
+        }
+    };
+    engine
         .spec
-        .decode(logits, max_tokens, sample, |tok, piece| {
+        .decode_with_controls(logits, max_tokens, sample, |tok, piece, control, valid| {
             if tx.is_some_and(|t| t.is_closed()) {
                 finish = "stop".into();
                 return Ok(false);
             }
             completion_tokens += 1;
+            text.push_str(piece);
+            if !piece.is_empty() {
+                let kind = if valid {
+                    PieceKind::Text
+                } else {
+                    PieceKind::InvalidUtf8
+                };
+                let marker = control.filter(|m| MARKERS.contains(m) && piece.ends_with(m));
+                if let Some(m) = marker {
+                    // An incomplete UTF-8 sequence before a control is text.
+                    if piece.len() > m.len() {
+                        queue.push_back((text.len() - m.len(), kind));
+                    }
+                    queue.push_back((text.len(), PieceKind::Control));
+                } else {
+                    queue.push_back((text.len(), kind));
+                }
+            }
+            if let Some(hit) = stop_hit(&text, stop) {
+                text.truncate(hit);
+                finish = "stop".into();
+                return Ok(false);
+            }
             if stop_ids.contains(&tok) {
                 finish = "stop".into();
                 return Ok(false);
             }
-            text.push_str(piece);
-            if let Some(hit) = stop_hit(&text, stop) {
-                text.truncate(hit);
-                finish = "stop".into();
-                if let Some(tx) = tx {
-                    flush_stream(tx, &id, created, &model, &text, &mut emitted, chat, 0)?;
-                }
-                return Ok(false);
-            }
-            if let Some(tx) = tx {
-                flush_stream(tx, &id, created, &model, &text, &mut emitted, chat, hold)?;
-            }
+            flush(&text, &mut queue, false);
             Ok(true)
         })
         .map_err(internal)?;
-    let _ = generated;
-    if let Some(tx) = tx {
-        let _ = flush_stream(tx, &id, created, &model, &text, &mut emitted, chat, 0);
-    }
+    flush(&text, &mut queue, true);
+    let parsed = if let (Some(mut parser), Some(kwargs)) = (parser, tool_kwargs) {
+        let partial = finish == "length" && parser.partial_call();
+        let mut finished = parser.finish(&finish);
+        enforce_tool_choice(&mut finished.parsed, kwargs, partial).map_err(|e| ApiError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: e.to_string(),
+            kind: "server_error",
+        })?;
+        if let Some(tx) = tx {
+            emit_chat_delta(tx, &id, created, &model, &finished.delta);
+        }
+        finish = finished.parsed.finish_reason.clone();
+        Some(finished.parsed)
+    } else {
+        None
+    };
     if let Some(tx) = tx {
         let last = if chat {
             json!({
@@ -631,6 +768,7 @@ where
         created,
         model,
         text,
+        parsed,
         prompt_tokens,
         completion_tokens,
         finish_reason: finish,
@@ -638,29 +776,55 @@ where
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn flush_stream(
+fn emit_chat_delta(
     tx: &tokio::sync::mpsc::UnboundedSender<String>,
     id: &str,
     created: u64,
     model: &str,
-    text: &str,
-    emitted: &mut usize,
-    chat: bool,
-    hold: usize,
-) -> redpyre_hal::Result<()> {
-    let mut end = text.len().saturating_sub(hold);
-    while end > *emitted && !text.is_char_boundary(end) {
-        end -= 1;
+    delta: &crate::chat::ChatDelta,
+) {
+    if delta.reasoning_content.is_none() && delta.content.is_none() && delta.tool_calls.is_empty() {
+        return;
     }
-    if end > *emitted {
-        emit_delta(tx, id, created, model, &text[*emitted..end], chat);
-        *emitted = end;
+    let mut payload = serde_json::Map::new();
+    if let Some(reasoning) = &delta.reasoning_content {
+        payload.insert("reasoning_content".into(), json!(reasoning));
     }
-    if tx.is_closed() {
-        return Err(redpyre_hal::HalError::Message("client disconnected".into()));
+    if let Some(content) = &delta.content {
+        payload.insert("content".into(), json!(content));
     }
-    Ok(())
+    if !delta.tool_calls.is_empty() {
+        let calls: Vec<Value> = delta
+            .tool_calls
+            .iter()
+            .map(|call| {
+                let mut function = serde_json::Map::new();
+                if let Some(name) = &call.name {
+                    function.insert("name".into(), json!(name));
+                }
+                if let Some(arguments) = &call.arguments {
+                    function.insert("arguments".into(), json!(arguments));
+                }
+                let mut obj = serde_json::Map::new();
+                obj.insert("index".into(), json!(call.index));
+                if let Some(id) = &call.id {
+                    obj.insert("id".into(), json!(id));
+                    obj.insert("type".into(), json!("function"));
+                }
+                obj.insert("function".into(), Value::Object(function));
+                Value::Object(obj)
+            })
+            .collect();
+        payload.insert("tool_calls".into(), Value::Array(calls));
+    }
+    let chunk = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{"index": 0, "delta": Value::Object(payload), "finish_reason": null}]
+    });
+    let _ = tx.send(format!("data: {chunk}\n\n"));
 }
 
 fn emit_delta(
@@ -700,6 +864,20 @@ fn stop_hit(text: &str, stop: &[String]) -> Option<usize> {
 
 fn completion_json(usage: &Usage, chat: bool) -> Value {
     let mut v = if chat {
+        let mut message = json!({"role": "assistant", "content": usage.text});
+        if let Some(parsed) = &usage.parsed {
+            message["content"] = if parsed.tool_calls.is_empty() || !parsed.content.is_empty() {
+                json!(parsed.content)
+            } else {
+                Value::Null
+            };
+            if let Some(reasoning) = &parsed.reasoning_content {
+                message["reasoning_content"] = json!(reasoning);
+            }
+            if !parsed.tool_calls.is_empty() {
+                message["tool_calls"] = tool_calls_json(&parsed.tool_calls);
+            }
+        }
         json!({
             "id": usage.id,
             "object": "chat.completion",
@@ -707,7 +885,7 @@ fn completion_json(usage: &Usage, chat: bool) -> Value {
             "model": usage.model,
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": usage.text},
+                "message": message,
                 "finish_reason": usage.finish_reason,
             }],
             "usage": {
@@ -787,15 +965,10 @@ pub mod anyhow_lite {
 /// Bind an ephemeral port and return the chosen address. Used by tests.
 pub async fn bind_ephemeral(
     cfg: ServeConfig,
-) -> anyhow_lite::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
-    let engine = load_engine(&cfg).map_err(|e| anyhow_lite::Error(e.to_string()))?;
-    let app = router(engine, cfg.max_request_bytes);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| anyhow_lite::Error(e.to_string()))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| anyhow_lite::Error(e.to_string()))?;
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
+    let app = app(&cfg).map_err(std::io::Error::other)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
