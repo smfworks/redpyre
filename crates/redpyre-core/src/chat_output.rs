@@ -338,14 +338,20 @@ impl ChatOutputParser {
         } else {
             self.current_args.trim().to_string()
         };
-        if serde_json::from_str::<Value>(&arguments).is_err()
-            || self
-                .allowed_tool
-                .as_deref()
-                .is_some_and(|allowed| allowed != name)
-            || (!self.parallel_tool_calls && !self.tool_calls.is_empty())
-        {
+        let valid_json = serde_json::from_str::<Value>(&arguments).is_ok();
+        let filtered = self
+            .allowed_tool
+            .as_deref()
+            .is_some_and(|allowed| allowed != name)
+            || (!self.parallel_tool_calls && !self.tool_calls.is_empty());
+        if !valid_json {
             self.append_tool_text(&name, &arguments, true);
+            self.current_name.clear();
+            self.current_args.clear();
+            self.state = State::Content;
+            return;
+        }
+        if filtered {
             self.current_name.clear();
             self.current_args.clear();
             self.state = State::Content;

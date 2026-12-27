@@ -581,6 +581,37 @@ fn streaming_named_and_parallel_filters_match_final_parse() {
     assert_eq!(done.parsed.tool_calls.len(), 1);
     assert_eq!(done.parsed.tool_calls[0].name, "terminal");
     assert_eq!(done.parsed.tool_calls[0].id, "call_0");
+    assert!(
+        !done.parsed.content.contains("[TOOL_CALLS]"),
+        "filtered valid calls must be dropped, not copied into content: {}",
+        done.parsed.content
+    );
+}
+
+#[test]
+fn filtered_valid_calls_are_dropped_while_invalid_calls_stay_in_content() {
+    let kwargs = ChatTemplateKwargs {
+        tools: vec![weather_tool(), terminal_tool()],
+        tool_choice: ToolChoice::Named("terminal".into()),
+        parallel_tool_calls: false,
+        ..ChatTemplateKwargs::default()
+    };
+    let mut parser = parser_for_kwargs(true, &kwargs);
+    let _ = parser.push(concat!(
+        "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}",
+        "[TOOL_CALLS]terminal[ARGS]{\"command\": \"ls\"}",
+        "[TOOL_CALLS]terminal[ARGS]{\"command\": \"pwd\"}",
+        "[TOOL_CALLS]terminal[ARGS]{not-json}"
+    ));
+    let parsed = parser.finish("stop").parsed;
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "terminal");
+    assert_eq!(parsed.tool_calls[0].arguments, "{\"command\": \"ls\"}");
+    assert!(!parsed.content.contains("get_weather"));
+    assert!(!parsed.content.contains("pwd"));
+    assert!(parsed
+        .content
+        .contains("[TOOL_CALLS]terminal[ARGS]{not-json}"));
 }
 
 #[test]
