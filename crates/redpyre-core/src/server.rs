@@ -20,8 +20,8 @@ use tokio_stream::StreamExt;
 
 use crate::chat::{
     constrain_parsed_tools, encode_nemochonk_chat, parse_messages, parse_tool_choice, parse_tools,
-    render_plain_chat, resolve_reasoning_effort, should_parse_tool_calls, tool_calls_json,
-    validate_tool_request, ChatOutputParser, ChatTemplateKwargs, ParsedChatOutput,
+    parser_for_kwargs, render_plain_chat, resolve_reasoning_effort, should_parse_tool_calls,
+    tool_calls_json, validate_tool_request, ChatOutputParser, ChatTemplateKwargs, ParsedChatOutput,
 };
 use crate::config::ArchKind;
 use crate::model::{LoadedModel, Runtime};
@@ -642,7 +642,10 @@ where
     let prompt_tokens = tokens.len();
     let stop_ids = engine.spec.runtime.model.tokenizer.stop_ids().to_vec();
     let parse_chat = chat && engine.spec.runtime.model.config.kind == ArchKind::NemoChonk;
-    let mut parser = parse_chat.then(|| ChatOutputParser::new(parse_tools));
+    let mut parser = parse_chat.then(|| match tool_kwargs {
+        Some(kwargs) => parser_for_kwargs(parse_tools, kwargs),
+        None => ChatOutputParser::new(parse_tools),
+    });
     let hold = stop
         .iter()
         .map(|s| s.len())
@@ -711,16 +714,19 @@ where
         );
     }
     let parsed = if parse_chat {
-        let mut parser = parser.unwrap_or_else(|| ChatOutputParser::new(parse_tools));
+        let mut parser = parser.unwrap_or_else(|| match tool_kwargs {
+            Some(kwargs) => parser_for_kwargs(parse_tools, kwargs),
+            None => ChatOutputParser::new(parse_tools),
+        });
         if tx.is_none() {
             let _ = parser.push(&text);
         }
         let mut finished = parser.finish(&finish);
         if let Some(kwargs) = tool_kwargs {
             constrain_parsed_tools(&mut finished.parsed, kwargs).map_err(|e| ApiError {
-                status: StatusCode::BAD_REQUEST,
+                status: StatusCode::INTERNAL_SERVER_ERROR,
                 message: e.to_string(),
-                kind: "invalid_request_error",
+                kind: "server_error",
             })?;
         }
         if let Some(tx) = tx {

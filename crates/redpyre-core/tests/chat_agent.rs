@@ -1,8 +1,8 @@
 use redpyre_core::chat::{
     constrain_parsed_tools, encode_nemochonk_chat, map_reasoning_effort, parse_chat_output,
-    parse_chat_output_with_finish, parse_messages, render_nemochonk_chat, resolve_reasoning_effort,
-    tojson, validate_tool_request, ChatOutputParser, ChatTemplateKwargs, ParsedChatOutput,
-    ToolChoice,
+    parse_chat_output_with_finish, parse_messages, parser_for_kwargs, render_nemochonk_chat,
+    resolve_reasoning_effort, tojson, validate_tool_request, ChatOutputParser, ChatTemplateKwargs,
+    ParsedChatOutput, ToolChoice,
 };
 use redpyre_core::fixture::write_tiny_nemochonk_http_gguf;
 use redpyre_core::sample::SampleParams;
@@ -532,6 +532,55 @@ fn truncated_tool_call_is_not_emitted_and_keeps_length() {
     assert!(parsed.tool_calls.is_empty());
     assert_eq!(parsed.finish_reason, "length");
     assert_eq!(parsed.reasoning_content.as_deref(), Some("need a tool"));
+    assert!(parsed
+        .content
+        .contains("[TOOL_CALLS]terminal[ARGS]{\"command\":"));
+}
+
+#[test]
+fn earlier_complete_call_still_keeps_length_when_later_call_is_truncated() {
+    let parsed = parse_chat_output_with_finish(
+        "[TOOL_CALLS]terminal[ARGS]{\"command\": \"ls\"}[TOOL_CALLS]get_weather[ARGS]{\"city\":",
+        true,
+        "length",
+    );
+    assert_eq!(parsed.tool_calls.len(), 1);
+    assert_eq!(parsed.tool_calls[0].name, "terminal");
+    assert_eq!(parsed.tool_calls[0].id, "call_0");
+    assert_eq!(parsed.finish_reason, "length");
+    assert!(parsed
+        .content
+        .contains("[TOOL_CALLS]get_weather[ARGS]{\"city\":"));
+}
+
+#[test]
+fn streaming_named_and_parallel_filters_match_final_parse() {
+    let kwargs = ChatTemplateKwargs {
+        tools: vec![weather_tool(), terminal_tool()],
+        tool_choice: ToolChoice::Named("terminal".into()),
+        parallel_tool_calls: false,
+        ..ChatTemplateKwargs::default()
+    };
+    let mut parser = parser_for_kwargs(true, &kwargs);
+    let mut streamed = Vec::new();
+    for chunk in [
+        "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}",
+        "[TOOL_CALLS]terminal[ARGS]{\"command\": \"ls\"}",
+        "[TOOL_CALLS]terminal[ARGS]{\"command\": \"pwd\"}",
+    ] {
+        streamed.extend(parser.push(chunk).tool_calls);
+    }
+    let done = parser.finish("stop");
+    streamed.extend(done.delta.tool_calls);
+    let names: Vec<_> = streamed
+        .iter()
+        .filter_map(|call| call.name.clone())
+        .collect();
+    assert_eq!(names, vec!["terminal".to_string()]);
+    assert_eq!(streamed[0].index, 0);
+    assert_eq!(done.parsed.tool_calls.len(), 1);
+    assert_eq!(done.parsed.tool_calls[0].name, "terminal");
+    assert_eq!(done.parsed.tool_calls[0].id, "call_0");
 }
 
 #[test]
@@ -645,6 +694,35 @@ async fn chat_accepts_tools_tool_results_and_top_level_effort() {
         .as_str()
         .unwrap()
         .contains("missing"));
+
+    let (status, err) = post_status(
+        &format!("{base}/v1/chat/completions"),
+        &json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "tools": [terminal_tool()],
+            "tool_choice": "required",
+            "max_tokens": 2,
+            "temperature": 0.0
+        }),
+    )
+    .await;
+    assert_eq!(status, 500);
+    assert_eq!(err["error"]["type"], "server_error");
+
+    let stream = post_text(
+        &format!("{base}/v1/chat/completions"),
+        &json!({
+            "messages": [{"role": "user", "content": "ab"}],
+            "tools": [terminal_tool()],
+            "tool_choice": "required",
+            "max_tokens": 2,
+            "temperature": 0.0,
+            "stream": true
+        }),
+    )
+    .await;
+    assert!(stream.contains("server_error"), "{stream}");
+    assert!(stream.contains("data: [DONE]"), "{stream}");
 
     handle.abort();
     let _ = std::fs::remove_file(model);

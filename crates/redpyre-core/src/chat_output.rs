@@ -55,6 +55,9 @@ enum State {
 #[derive(Debug, Clone)]
 pub struct ChatOutputParser {
     parse_tools: bool,
+    allowed_tool: Option<String>,
+    parallel_tool_calls: bool,
+    truncated_tool: bool,
     pending: String,
     state: State,
     reasoning: String,
@@ -76,8 +79,19 @@ pub struct ChatOutputParser {
 
 impl ChatOutputParser {
     pub fn new(parse_tools: bool) -> Self {
+        Self::with_policy(parse_tools, None, true)
+    }
+
+    pub fn with_policy(
+        parse_tools: bool,
+        allowed_tool: Option<String>,
+        parallel_tool_calls: bool,
+    ) -> Self {
         Self {
             parse_tools,
+            allowed_tool,
+            parallel_tool_calls,
+            truncated_tool: false,
             pending: String::new(),
             state: State::Start,
             reasoning: String::new(),
@@ -107,7 +121,7 @@ impl ChatOutputParser {
     pub fn finish(&mut self, model_finish: &str) -> FinishedChatOutput {
         self.drive(true);
         if matches!(self.state, State::ToolName | State::ToolArgs) {
-            self.discard_open_tool();
+            self.preserve_truncated_tool();
         }
         let delta = self.take_delta();
         FinishedChatOutput {
@@ -117,8 +131,7 @@ impl ChatOutputParser {
     }
 
     pub fn parsed(&self, model_finish: &str) -> ParsedChatOutput {
-        let incomplete = matches!(self.state, State::ToolName | State::ToolArgs);
-        let finish_reason = if incomplete {
+        let finish_reason = if self.truncated_tool || model_finish == "length" {
             model_finish.to_string()
         } else if !self.tool_calls.is_empty() {
             "tool_calls".into()
@@ -325,14 +338,14 @@ impl ChatOutputParser {
         } else {
             self.current_args.trim().to_string()
         };
-        if serde_json::from_str::<Value>(&arguments).is_err() {
-            if !self.content.is_empty() {
-                self.content.push_str("");
-            }
-            self.content.push_str(TOOL_CALLS);
-            self.content.push_str(&name);
-            self.content.push_str(ARGS);
-            self.content.push_str(&arguments);
+        if serde_json::from_str::<Value>(&arguments).is_err()
+            || self
+                .allowed_tool
+                .as_deref()
+                .is_some_and(|allowed| allowed != name)
+            || (!self.parallel_tool_calls && !self.tool_calls.is_empty())
+        {
+            self.append_tool_text(&name, &arguments, true);
             self.current_name.clear();
             self.current_args.clear();
             self.state = State::Content;
@@ -349,12 +362,26 @@ impl ChatOutputParser {
         self.state = State::Content;
     }
 
-    fn discard_open_tool(&mut self) {
+    fn preserve_truncated_tool(&mut self) {
+        let name = self.current_name.trim().to_string();
+        let arguments = self.current_args.clone();
+        let saw_args = self.state == State::ToolArgs;
+        self.append_tool_text(&name, &arguments, saw_args);
         self.current_name.clear();
         self.current_args.clear();
         self.name_emitted = false;
         self.emitted_args = 0;
+        self.truncated_tool = true;
         self.state = State::Content;
+    }
+
+    fn append_tool_text(&mut self, name: &str, arguments: &str, saw_args: bool) {
+        self.content.push_str(TOOL_CALLS);
+        self.content.push_str(name);
+        if saw_args {
+            self.content.push_str(ARGS);
+            self.content.push_str(arguments);
+        }
     }
 
     fn take_delta(&mut self) -> ChatDelta {

@@ -797,6 +797,9 @@ pub fn constrain_parsed_tools(
     if !kwargs.parallel_tool_calls && parsed.tool_calls.len() > 1 {
         parsed.tool_calls.truncate(1);
     }
+    for (i, call) in parsed.tool_calls.iter_mut().enumerate() {
+        call.id = format!("call_{i}");
+    }
     if parsed.tool_calls.is_empty() {
         if parsed.finish_reason == "tool_calls" {
             parsed.finish_reason = "stop".into();
@@ -814,8 +817,16 @@ pub fn constrain_parsed_tools(
             }
             ToolChoice::Auto | ToolChoice::None => {}
         }
-    } else {
+    } else if parsed.finish_reason != "length" {
         parsed.finish_reason = "tool_calls".into();
     }
     Ok(())
+}
+
+pub fn parser_for_kwargs(parse_tools: bool, kwargs: &ChatTemplateKwargs) -> ChatOutputParser {
+    let allowed = match &kwargs.tool_choice {
+        ToolChoice::Named(name) => Some(name.clone()),
+        ToolChoice::Auto | ToolChoice::None | ToolChoice::Required => None,
+    };
+    ChatOutputParser::with_policy(parse_tools, allowed, kwargs.parallel_tool_calls)
 }
